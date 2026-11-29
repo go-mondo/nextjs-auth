@@ -9,6 +9,8 @@ tokens.
 
 ## Install
 
+The SDK requires Node.js 24 or later. CI tests Node.js 24 and 26.
+
 ```sh
 pnpm add @go-mondo/nextjs-auth
 ```
@@ -21,6 +23,47 @@ import supporting public types from `@go-mondo/nextjs-auth/config`,
 `@go-mondo/nextjs-auth/session`, `@go-mondo/nextjs-auth/oauth`, or
 `@go-mondo/nextjs-auth/errors`. Hooks are exported from
 `@go-mondo/nextjs-auth/hooks`.
+
+## Standalone server and React frontend
+
+A static React frontend can use the same OIDC login flow with a small same-origin
+Node server. Set the environment values below on that server.
+Create the handler once and mount it on the five configured auth routes.
+
+```ts
+import { createAuthHandler } from '@go-mondo/nextjs-auth/server';
+
+export const handle = createAuthHandler({
+  authorization: { scope: 'openid profile email offline_access' },
+});
+
+// In a server route that receives a Fetch Request:
+export async function GET(request: Request) {
+  return handle(request);
+}
+export const POST = GET;
+```
+
+Pass the public request URL and its Cookie header through your HTTP adapter.
+Forward the returned status, body, Location, and each Set-Cookie header.
+For API Gateway HTTP API payload v2, put `response.headers.getSetCookie()`
+in the Lambda response's `cookies` array. Disable CDN caching on these routes.
+The default standalone session response contains the user and session timestamps.
+Calling the session route touches idle expiry by default. Sealed cookies and
+OIDC configuration are compatible with the existing Next adapter.
+
+In the React app, install React and TanStack Query to use the hooks. The server
+entry point can be installed on its own. Browser routes default to the same-origin
+`/auth/*` paths and can also be passed explicitly.
+
+```ts
+import { createAccessTokenProvider, redirectToLogin } from '@go-mondo/nextjs-auth/hooks';
+
+const tokens = createAccessTokenProvider({ route: '/auth/access-token' });
+export const login = () => redirectToLogin({ route: '/auth/login' });
+export const getWorkspaceToken = (resource: string) =>
+  tokens.getAccessToken({ resource });
+```
 
 ## Environment
 

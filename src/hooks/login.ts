@@ -4,6 +4,9 @@ import { getPublicLoginRoute } from '../config/routes';
  * Options for building or performing a login redirect.
  */
 export type LoginRedirectOptions = {
+  /** Mounted login route. Defaults to the configured public login route. */
+  route?: string;
+
   /**
    * Route to redirect to after a successful login. Defaults to the current
    * browser app path plus query string.
@@ -58,7 +61,7 @@ const URL_PARSE_BASE = 'https://nextjs-auth.local';
  */
 export function buildLoginUrl(options: LoginRedirectOptions = {}): string {
   const { returnTo } = options;
-  const route = getPublicLoginRoute();
+  const route = options.route ?? getPublicLoginRoute();
   const url = new URL(route, URL_PARSE_BASE);
 
   if (returnTo !== undefined) {

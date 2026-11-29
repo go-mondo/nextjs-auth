@@ -1,4 +1,3 @@
-import { NextResponse } from 'next/server.js';
 import type { MondoInstance } from '../core/instance';
 import type { Session } from '../session/model';
 import { sessionStoreFactory } from '../session/stores/stateless-store';
@@ -41,7 +40,7 @@ export const sessionHandlerFactory =
   (options?: SessionOptions<UserClaims>) =>
   async (_req: Request): Promise<Response> => {
     return await handler<UserClaims>(
-      sessionStoreFactory<UserClaims>(instance.config),
+      sessionStoreFactory<UserClaims>(instance.config, instance.cookies),
       options,
     );
   };
@@ -66,5 +65,5 @@ async function handler<UserClaims extends Claims>(
     );
   }
 
-  return NextResponse.json(result);
+  return Response.json(result);
 }

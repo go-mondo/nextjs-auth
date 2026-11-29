@@ -2,11 +2,13 @@ import type { SerializeOptions } from 'cookie';
 import { getIronSession, type IronSession } from 'iron-session';
 import type { Config } from '../../config/types';
 import { getSecrets, type Secrets } from '../../crypto/secrets';
-import { type CookieStore, cookieFactory } from '../../http/cookies';
+import type {
+  CookieProvider,
+  CookieStore,
+  CookieWrite,
+} from '../../http/cookies';
 import { Session } from '../model';
 import type {
-  AnyRequest,
-  AnyResponse,
   Claims,
   SessionAuthentication,
   SessionAuthorization,
@@ -26,16 +28,13 @@ type IronSessionPayload<Payload> = {
  * Creates the default stateless session store.
  *
  * @param config - Validated auth configuration.
- * @param request - Optional request used to read cookies outside
- * `next/headers`.
- * @param response - Optional response used to write `Set-Cookie` headers.
+ * @param cookies - Cookie access for this operation.
  */
 export function sessionStoreFactory<UserClaims extends Claims>(
   config: Config,
-  request?: AnyRequest,
-  response?: AnyResponse,
+  cookies: CookieProvider,
 ): SessionStoreInterface<UserClaims> {
-  return new NewStatelessSessionStore(config, request, response);
+  return new NewStatelessSessionStore(config, cookies);
 }
 
 /**
@@ -50,12 +49,7 @@ export class NewStatelessSessionStore<
 
   constructor(
     config: Config,
-    request: AnyRequest | undefined = undefined,
-    response: AnyResponse | undefined = undefined,
-    private readonly cookieStore: (
-      config: Config,
-    ) => CookieStore | Promise<CookieStore> = () =>
-      cookieFactory(request, response),
+    private readonly cookieStore: CookieProvider,
   ) {
     super(config);
 
@@ -83,7 +77,15 @@ export class NewStatelessSessionStore<
   }
 
   async _set(payload: Session<UserClaims>): Promise<void> {
-    const [session, authorization, authentication] = await this.getAllCookies();
+    // Seal and size-check all three parts before publishing any session cookie.
+    const destination = await this.cookieStore();
+    const pending: CookieWrite[] = [];
+    const [session, authorization, authentication] = await this.getAllCookies({
+      get: (name) => destination.get(name),
+      set: (...args) => {
+        pending.push(args);
+      },
+    });
 
     const {
       user,
@@ -103,6 +105,7 @@ export class NewStatelessSessionStore<
       authorization.save(),
       authentication.save(),
     ]);
+    for (const cookie of pending) destination.set(...cookie);
   }
 
   async _delete(): Promise<void> {
@@ -115,20 +118,22 @@ export class NewStatelessSessionStore<
     ]);
   }
 
-  private async getAllCookies() {
+  private async getAllCookies(store?: CookieStore) {
+    const cookies = store ?? (await this.cookieStore());
     return await Promise.all([
-      this.getCookie<SessionInterface<UserClaims>>('Session'),
-      this.getCookie<SessionAuthorization>('Authorization'),
-      this.getCookie<SessionAuthentication>('Authentication'),
+      this.getCookie<SessionInterface<UserClaims>>('Session', cookies),
+      this.getCookie<SessionAuthorization>('Authorization', cookies),
+      this.getCookie<SessionAuthentication>('Authentication', cookies),
     ]);
   }
 
   private async getCookie<S extends SessionPart>(
     type: CookieType,
+    cookies: CookieStore,
   ): Promise<IronSession<Partial<IronSessionPayload<S | undefined | null>>>> {
     const ironSession = await getIronSession<
       IronSessionPayload<S | undefined | null>
-    >(await this.cookieStore(this.config), {
+    >(cookies, {
       cookieName: `${this.cookieName}.${type}`,
       password: this.secrets,
       cookieOptions: this.cookieOptions,

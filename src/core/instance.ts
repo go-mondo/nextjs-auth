@@ -1,23 +1,8 @@
-import { getConfig } from '../config/config';
-import type { Config, PartialConfig } from '../config/types';
+import type { Config } from '../config/types';
+import type { CookieProvider } from '../http/cookies';
 
-/**
- * Runtime state shared by route handlers and server helpers.
- */
+/** Configuration and cookie access for an auth operation. */
 export type MondoInstance = {
-  /** Validated auth configuration for this client instance. */
   config: Config;
-};
-
-/**
- * Validates configuration and creates the runtime auth instance.
- *
- * @param params - Optional explicit config. Environment variables provide the
- * remaining values.
- */
-export const initInstance = (params?: PartialConfig): MondoInstance => {
-  const config = getConfig(params);
-  return {
-    config,
-  };
+  cookies: CookieProvider;
 };

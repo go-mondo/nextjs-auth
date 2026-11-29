@@ -59,7 +59,10 @@ describe('sessionHandlerFactory', () => {
 function handler(
   options?: Parameters<ReturnType<typeof sessionHandlerFactory>>[0],
 ) {
-  return sessionHandlerFactory({ config: createTestConfig() })(options);
+  return sessionHandlerFactory({
+    cookies: vi.fn(),
+    config: createTestConfig(),
+  })(options);
 }
 
 function mockStore(session: Session | undefined) {

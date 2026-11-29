@@ -1,4 +1,3 @@
-import { NextResponse } from 'next/server.js';
 import {
   type AccessTokenResult,
   type GetAccessTokenOptions,
@@ -56,10 +55,10 @@ export const accessTokenHandlerFactory =
           ...staticOptions,
           ...(requestOptions ?? {}),
         });
-        return NextResponse.json(transform?.(token) ?? token);
+        return Response.json(transform?.(token) ?? token);
       } catch (error) {
         if (error instanceof AccessTokenError) {
-          return NextResponse.json(
+          return Response.json(
             {
               error: error.code,
               error_description: error.message,

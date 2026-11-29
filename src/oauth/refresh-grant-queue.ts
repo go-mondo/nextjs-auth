@@ -1,4 +1,4 @@
-import type { MondoInstance } from '../core/instance';
+import type { Config } from '../config/types';
 
 /**
  * Seconds a rotated refresh token is remembered after its grants settle, so a
@@ -19,7 +19,7 @@ type RefreshTokenLineage = {
 
 type RefreshGrantQueue = Map<string, RefreshTokenLineage>;
 
-const queues = new WeakMap<MondoInstance, RefreshGrantQueue>();
+const queues = new WeakMap<Config, RefreshGrantQueue>();
 
 /**
  * Runs refresh grants for one refresh token one at a time.
@@ -29,7 +29,7 @@ const queues = new WeakMap<MondoInstance, RefreshGrantQueue>();
  * use the refresh token the previous grant returned. This only coordinates
  * requests handled by the same server instance.
  *
- * @param instance - Auth client instance that owns the queue.
+ * @param config - Auth client instance that owns the queue.
  * @param refreshToken - Refresh token stored in the caller's session.
  * @param grant - Performs the refresh grant with the token to use.
  * @returns The grant's tokens and the refresh token to persist.
@@ -37,11 +37,11 @@ const queues = new WeakMap<MondoInstance, RefreshGrantQueue>();
 export async function queueRefreshGrant<
   Tokens extends { refresh_token?: string },
 >(
-  instance: MondoInstance,
+  config: Config,
   refreshToken: string,
   grant: (refreshToken: string) => Promise<Tokens>,
 ): Promise<{ tokens: Tokens; refreshToken: string }> {
-  const queue = getQueue(instance);
+  const queue = getQueue(config);
   const lineage = queue.get(refreshToken) ?? {
     latest: Promise.resolve(refreshToken),
     keys: new Set([refreshToken]),
@@ -83,11 +83,11 @@ export async function queueRefreshGrant<
   return result;
 }
 
-function getQueue(instance: MondoInstance): RefreshGrantQueue {
-  let queue = queues.get(instance);
+function getQueue(config: Config): RefreshGrantQueue {
+  let queue = queues.get(config);
   if (!queue) {
     queue = new Map();
-    queues.set(instance, queue);
+    queues.set(config, queue);
   }
 
   return queue;

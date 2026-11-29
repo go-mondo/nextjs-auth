@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { text } from 'node:stream/consumers';
+import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestConfig } from '../test-utils';
 
 const mocks = vi.hoisted(() => ({
@@ -8,10 +11,6 @@ const mocks = vi.hoisted(() => ({
   fromTokenEndpointResponse: vi.fn(),
   sessionStoreFactory: vi.fn(),
   transactionStoreFactory: vi.fn(),
-}));
-
-vi.mock('../http/cookies', () => ({
-  cookieFactory: mocks.cookieFactory,
 }));
 
 vi.mock('../transactions/store', () => ({
@@ -90,6 +89,52 @@ describe('callbackHandlerFactory', () => {
     expect(response.headers.get('location')).toBe(
       'https://app.example.com/profile',
     );
+  });
+
+  it('follows a successful form_post callback to a GET-only landing page', async () => {
+    const callback = handler();
+    const server = createServer(async (req, res) => {
+      if (req.url === '/apps') {
+        res.writeHead(req.method === 'GET' ? 200 : 405).end();
+        return;
+      }
+      const response = await callback(
+        new Request('https://app.example.com/auth/callback', {
+          method: req.method,
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: await text(req),
+        }),
+      );
+      res
+        .writeHead(response.status, Object.fromEntries(response.headers))
+        .end();
+    });
+    server.listen(0, '127.0.0.1');
+    try {
+      await once(server, 'listening');
+      const address = server.address();
+      assert(address && typeof address === 'object');
+      const origin = `http://127.0.0.1:${address.port}`;
+      mocks.transactionStoreFactory.mockReturnValue({
+        read: vi.fn().mockResolvedValue({
+          code_verifier: 'verifier',
+          nonce: 'nonce',
+          state: 'state',
+          return_to: new URL('/apps', origin).href,
+        }),
+      });
+      mocks.sessionStoreFactory.mockReturnValue({ set: vi.fn() });
+      const landing = await fetch(new URL('/auth/callback', origin), {
+        method: 'POST',
+        body: new URLSearchParams({ code: 'abc', state: 'state' }),
+      });
+      expect(landing.redirected).toBe(true);
+      expect(landing.url).toBe(new URL('/apps', origin).href);
+      expect(landing.status).toBe(200);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 
   it('redirects to the configured base URL when returnTo is missing', async () => {
@@ -206,7 +251,7 @@ describe('callbackHandlerFactory', () => {
     expect(mocks.discoverOIDC).not.toHaveBeenCalled();
     expect(mocks.authorizationCodeGrant).not.toHaveBeenCalled();
     expect(sessionStore.set).not.toHaveBeenCalled();
-    expect(response.status).toBe(307);
+    expect(response.status).toBe(303);
     expect(response.headers.get('location')).toBe(
       'https://app.example.com/auth/denied?error=access_denied',
     );
@@ -301,6 +346,24 @@ describe('callbackHandlerFactory', () => {
     );
   });
 
+  it('sends a failed POST callback to its configured error page with a GET redirect', async () => {
+    mocks.transactionStoreFactory.mockReturnValue({
+      read: vi.fn().mockResolvedValue(undefined),
+    });
+    const response = await handler(undefined, {
+      routes: { callbackError: '/auth/problem' },
+    })(
+      new Request('https://app.example.com/auth/callback', {
+        method: 'POST',
+        body: new URLSearchParams({ code: 'expired', state: 'old' }),
+      }),
+    );
+    expect(response.status).toBe(303);
+    expect(response.headers.get('location')).toBe(
+      'https://app.example.com/auth/problem?error=callback_error',
+    );
+  });
+
   it('wraps missing transaction state as a callback handler error', async () => {
     mocks.transactionStoreFactory.mockReturnValue({
       read: vi.fn().mockResolvedValue(undefined),
@@ -326,5 +389,8 @@ function handler(
   options?: Parameters<ReturnType<typeof callbackHandlerFactory>>[0],
   config?: Parameters<typeof createTestConfig>[0],
 ) {
-  return callbackHandlerFactory({ config: createTestConfig(config) })(options);
+  return callbackHandlerFactory({
+    cookies: mocks.cookieFactory,
+    config: createTestConfig(config),
+  })(options);
 }

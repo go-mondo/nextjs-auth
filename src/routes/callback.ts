@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server.js';
+import { redirect } from '../http/url';
 import type * as oidc from 'openid-client';
 import type { MondoInstance } from '../core/instance';
 import {
@@ -10,7 +10,6 @@ import {
   MissingStateCookieError,
   MissingStateParamError,
 } from '../errors/state';
-import { cookieFactory } from '../http/cookies';
 import { discoverOIDC } from '../oauth/oidc';
 import { fromTokenEndpointResponse } from '../session/model';
 import { sessionStoreFactory } from '../session/stores/stateless-store';
@@ -53,15 +52,17 @@ export const callbackHandlerFactory =
   <UserClaims extends Claims>(instance: MondoInstance) =>
   (options?: CallbackOptions) =>
   async (req: Request): Promise<Response> => {
+    const redirectStatus = req.method === 'POST' ? 303 : 307;
     try {
-      const cookieStore = await cookieFactory();
+      const cookieStore = await instance.cookies();
       const requestUrl = await getCallbackRequestUrl(req);
 
       return await handler<UserClaims>(
         instance,
         requestUrl,
+        redirectStatus,
         transactionStoreFactory(instance.config, cookieStore),
-        sessionStoreFactory<UserClaims>(instance.config),
+        sessionStoreFactory<UserClaims>(instance.config, instance.cookies),
         options,
       );
     } catch (e) {
@@ -70,6 +71,7 @@ export const callbackHandlerFactory =
           instance.config,
           instance.config.routes.callbackError,
           'callback_error',
+          redirectStatus,
         );
       }
 
@@ -102,6 +104,7 @@ async function getCallbackRequestUrl(req: Request): Promise<URL> {
 async function handler<UserClaims extends Claims>(
   { config }: MondoInstance,
   requestUrl: URL,
+  redirectStatus: 303 | 307,
   transactionStore: TransactionStore,
   sessionStore: SessionStoreInterface<UserClaims>,
   options?: CallbackOptions,
@@ -112,14 +115,15 @@ async function handler<UserClaims extends Claims>(
     throw new MissingStateCookieError();
   }
 
+  verifyState(requestUrl, authVerification.state);
   const authorizationError = getAuthorizationError(requestUrl);
   if (authorizationError) {
-    verifyState(requestUrl, authVerification.state);
     if (config.routes.authorizationError) {
       return redirectToErrorRoute(
         config,
         config.routes.authorizationError,
         authorizationError.error,
+        redirectStatus,
       );
     }
     return authorizationErrorResponse(authorizationError);
@@ -145,7 +149,7 @@ async function handler<UserClaims extends Claims>(
     await sessionStore.set(session);
   }
 
-  return NextResponse.redirect(authVerification.return_to || config.baseURL);
+  return redirect(authVerification.return_to || config.baseURL, redirectStatus);
 }
 
 function getAuthorizationError(

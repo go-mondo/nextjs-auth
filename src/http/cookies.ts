@@ -1,5 +1,4 @@
 import { parse, serialize, type SerializeOptions } from 'cookie';
-import { cookies } from 'next/headers.js';
 
 interface CookieListItem
   extends Pick<SerializeOptions, 'domain' | 'path' | 'sameSite' | 'secure'> {
@@ -10,35 +9,20 @@ interface CookieListItem
 type ResponseCookie = CookieListItem &
   Pick<SerializeOptions, 'httpOnly' | 'maxAge' | 'priority'>;
 
+export type CookieWrite =
+  | [name: string, value: string, options?: Partial<ResponseCookie>]
+  | [options: ResponseCookie];
+
 /**
  * Minimal cookie API shared by `next/headers` cookies and request/response
  * adapters used in route handlers and proxy.
  */
 export interface CookieStore {
   get: (name: string) => { name: string; value: string } | undefined;
-  set: {
-    (name: string, value: string, cookie?: Partial<ResponseCookie>): void;
-    (options: ResponseCookie): void;
-  };
+  set(...args: CookieWrite): void;
 }
 
-/**
- * Returns a cookie store for the current execution context.
- *
- * Without a request it delegates to Next.js `cookies()`. With a request it
- * adapts Web `Request`/`Response` objects so session updates can append
- * `Set-Cookie` headers.
- */
-export async function cookieFactory(
-  req?: Request,
-  res?: Response,
-): Promise<CookieStore> {
-  if (req) {
-    return new HttpCookieStore(req, res);
-  }
-
-  return cookies();
-}
+export type CookieProvider = () => CookieStore | Promise<CookieStore>;
 
 /**
  * Cookie store adapter for Web `Request` and `Response` objects.
