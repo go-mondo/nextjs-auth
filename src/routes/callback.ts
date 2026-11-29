@@ -52,6 +52,7 @@ export const callbackHandlerFactory =
   <UserClaims extends Claims>(instance: MondoInstance) =>
   (options?: CallbackOptions) =>
   async (req: Request): Promise<Response> => {
+    const redirectStatus = req.method === 'POST' ? 303 : 307;
     try {
       const cookieStore = await instance.cookies();
       const requestUrl = await getCallbackRequestUrl(req);
@@ -59,6 +60,7 @@ export const callbackHandlerFactory =
       return await handler<UserClaims>(
         instance,
         requestUrl,
+        redirectStatus,
         transactionStoreFactory(instance.config, cookieStore),
         sessionStoreFactory<UserClaims>(instance.config, instance.cookies),
         options,
@@ -69,6 +71,7 @@ export const callbackHandlerFactory =
           instance.config,
           instance.config.routes.callbackError,
           'callback_error',
+          redirectStatus,
         );
       }
 
@@ -101,6 +104,7 @@ async function getCallbackRequestUrl(req: Request): Promise<URL> {
 async function handler<UserClaims extends Claims>(
   { config }: MondoInstance,
   requestUrl: URL,
+  redirectStatus: 303 | 307,
   transactionStore: TransactionStore,
   sessionStore: SessionStoreInterface<UserClaims>,
   options?: CallbackOptions,
@@ -111,14 +115,15 @@ async function handler<UserClaims extends Claims>(
     throw new MissingStateCookieError();
   }
 
+  verifyState(requestUrl, authVerification.state);
   const authorizationError = getAuthorizationError(requestUrl);
   if (authorizationError) {
-    verifyState(requestUrl, authVerification.state);
     if (config.routes.authorizationError) {
       return redirectToErrorRoute(
         config,
         config.routes.authorizationError,
         authorizationError.error,
+        redirectStatus,
       );
     }
     return authorizationErrorResponse(authorizationError);
@@ -144,7 +149,7 @@ async function handler<UserClaims extends Claims>(
     await sessionStore.set(session);
   }
 
-  return redirect(authVerification.return_to || config.baseURL);
+  return redirect(authVerification.return_to || config.baseURL, redirectStatus);
 }
 
 function getAuthorizationError(

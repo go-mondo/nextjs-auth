@@ -130,15 +130,57 @@ describe('standalone auth handler', () => {
     expect((await visit('/auth/session')).status).toBe(401);
   });
 
-  it('clears the transaction on a rejected callback and refuses unsupported methods', async () => {
+  it('publishes only transaction cleanup when a session cookie is too large', async () => {
+    const visit = browser(createAuthHandler(createTestConfig()));
+    const login = await visit('/auth/login');
+    const location = login.headers.get('location');
+    assert(location);
+    const state = new URL(location).searchParams.get('state');
+    assert(state);
+    vi.mocked(oidc.authorizationCodeGrant).mockResolvedValueOnce({
+      access_token: 'x'.repeat(8192),
+      token_type: 'bearer',
+      id_token: createIdToken(),
+      expires_in: 3600,
+    } as Awaited<ReturnType<typeof oidc.authorizationCodeGrant>>);
+    const failed = await visit(`/auth/callback?code=accepted&state=${state}`);
+    expect(failed.status).toBe(500);
+    expect(await failed.json()).toEqual({
+      error: 'ERR_CALLBACK_HANDLER_FAILURE',
+    });
+    const fields = failed.headers.getSetCookie();
+    expect(fields).toHaveLength(1);
+    expect(fields[0]).toContain('Verification=;');
+    expect(fields[0]).toContain('Max-Age=0');
+    expect((await visit('/auth/session')).status).toBe(401);
+  });
+
+  it('returns 400 for a code callback without its login transaction', async () => {
+    const visit = browser(createAuthHandler(createTestConfig()));
+    const failed = await visit('/auth/callback?code=expired&state=old');
+    expect(failed.status).toBe(400);
+    expect(await failed.json()).toEqual({
+      error: 'ERR_CALLBACK_HANDLER_FAILURE',
+    });
+  });
+
+  it.each([
+    'error=access_denied',
+    'code=accepted',
+  ])('clears the transaction for %s with mismatched state', async (result) => {
     const visit = browser(createAuthHandler(createTestConfig()));
     await visit('/auth/login');
-    const refused = await visit(
-      '/auth/callback?error=access_denied&state=wrong',
-    );
-    expect(refused.status).toBe(500);
+    const refused = await visit(`/auth/callback?${result}&state=wrong`);
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toEqual({
+      error: 'ERR_CALLBACK_HANDLER_FAILURE',
+    });
     expect(refused.headers.getSetCookie()).toHaveLength(1);
     expect(refused.headers.getSetCookie()[0]).toContain('Max-Age=0');
+  });
+
+  it('refuses unsupported methods', async () => {
+    const visit = browser(createAuthHandler(createTestConfig()));
     expect((await visit('/auth/logout', { method: 'DELETE' })).status).toBe(
       405,
     );

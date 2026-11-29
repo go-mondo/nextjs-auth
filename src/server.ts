@@ -43,7 +43,13 @@ export function createAuthHandler<UserClaims extends Claims = Claims>(
       (error: unknown) => {
         // Return pending cookie deletions even when a callback is refused.
         if (error instanceof AuthError) {
-          return Response.json({ error: error.code }, { status: 500 });
+          const status = error.status ?? 500;
+          const isErrorStatus =
+            Number.isInteger(status) && status >= 400 && status <= 599;
+          return Response.json(
+            { error: error.code },
+            { status: isErrorStatus ? status : 500 },
+          );
         }
         throw error;
       },

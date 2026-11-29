@@ -9,16 +9,29 @@ for (const peer of ['next', 'react', '@tanstack/react-query']) {
   assert.throws(() => sdk.resolve(peer), { code: 'MODULE_NOT_FOUND' });
 }
 
+// Supply discovery metadata locally while exercising the packaged OIDC import.
+const issuer = 'https://issuer.example.test';
+globalThis.fetch = async (url) => {
+  assert.equal(String(url), issuer + '/.well-known/openid-configuration');
+  return Response.json({
+    issuer,
+    authorization_endpoint: issuer + '/authorize',
+  });
+};
+
 const commonjs = require('@go-mondo/nextjs-auth/server');
 for (const create of [createAuthHandler, commonjs.createAuthHandler]) {
   const origin = 'https://app.example.test';
   const handle = create({
     baseURL: origin,
-    issuerBaseURL: 'https://issuer.example.test',
+    issuerBaseURL: issuer,
     clientId: 'test',
     clientSecret: 'test',
     secret: 'standalone-package-test-configuration',
   });
+  const login = await handle(new Request(new URL('/auth/login', origin)));
+  assert.equal(login.status, 307);
+  assert.equal(new URL(login.headers.get('location')).origin, issuer);
   const session = await handle(new Request(new URL('/auth/session', origin)));
   assert.equal(session.status, 401);
   const logout = await handle(new Request(new URL('/auth/logout', origin)));

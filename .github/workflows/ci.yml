@@ -33,6 +33,11 @@ jobs:
       - name: Run checks
         run: pnpm run check
 
+      - name: Select the minimum supported Node.js for the packed consumer
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20.0.0'
+
       - name: Verify the standalone package in a clean Node project
         run: |
           consumer="$(mktemp -d)"

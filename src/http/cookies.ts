@@ -9,16 +9,17 @@ interface CookieListItem
 type ResponseCookie = CookieListItem &
   Pick<SerializeOptions, 'httpOnly' | 'maxAge' | 'priority'>;
 
+export type CookieWrite =
+  | [name: string, value: string, options?: Partial<ResponseCookie>]
+  | [options: ResponseCookie];
+
 /**
  * Minimal cookie API shared by `next/headers` cookies and request/response
  * adapters used in route handlers and proxy.
  */
 export interface CookieStore {
   get: (name: string) => { name: string; value: string } | undefined;
-  set: {
-    (name: string, value: string, cookie?: Partial<ResponseCookie>): void;
-    (options: ResponseCookie): void;
-  };
+  set(...args: CookieWrite): void;
 }
 
 export type CookieProvider = () => CookieStore | Promise<CookieStore>;

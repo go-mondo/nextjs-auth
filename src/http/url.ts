@@ -63,9 +63,9 @@ function joinURL(base: string, path: string): string {
 }
 
 /** A mutable redirect response so adapters can attach session cookies. */
-export function redirect(url: string | URL): Response {
+export function redirect(url: string | URL, status: 303 | 307 = 307): Response {
   return new Response(null, {
-    status: 307,
+    status,
     headers: { location: new URL(url).href },
   });
 }

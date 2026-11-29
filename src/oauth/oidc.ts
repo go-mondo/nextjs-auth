@@ -1,4 +1,4 @@
-import * as oidc from 'openid-client';
+import type { Configuration } from 'openid-client';
 import type { Config } from '../config/types';
 
 /**
@@ -10,9 +10,8 @@ import type { Config } from '../config/types';
  *
  * @param config - Validated auth configuration.
  */
-export async function discoverOIDC(
-  config: Config,
-): Promise<oidc.Configuration> {
+export async function discoverOIDC(config: Config): Promise<Configuration> {
+  const oidc = await import('openid-client');
   const isLocalDevelopment =
     config.issuerBaseURL.includes('localhost') ||
     config.issuerBaseURL.includes('127.0.0.1');
