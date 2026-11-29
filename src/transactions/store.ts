@@ -30,8 +30,6 @@ export function transactionStoreFactory(
 ): TransactionStore {
   const sessionStore = new NewStatelessSessionStore<Claims>(
     config,
-    undefined,
-    undefined,
     () => cookieStore,
   );
 

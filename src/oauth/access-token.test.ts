@@ -334,7 +334,10 @@ describe('getAccessTokenFactory', () => {
           access_token: 'token-b',
           refresh_token: 'refresh-token-3',
         });
-      const getter = getAccessTokenFactory({ config: createTestConfig() });
+      const getter = getAccessTokenFactory({
+        config: createTestConfig(),
+        cookies: vi.fn(),
+      });
 
       const tokens = await Promise.all([
         getter({ resource: RESOURCE }),
@@ -393,7 +396,10 @@ const RESOURCE = 'https://api.example.com/workspaces/tenant_123';
 function getToken(
   options?: Parameters<ReturnType<typeof getAccessTokenFactory>>[0],
 ) {
-  return getAccessTokenFactory({ config: createTestConfig() })(options);
+  return getAccessTokenFactory({
+    config: createTestConfig(),
+    cookies: vi.fn(),
+  })(options);
 }
 
 function mockStore(session: Session | undefined) {

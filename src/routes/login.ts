@@ -1,6 +1,4 @@
-import { NextResponse } from 'next/server.js';
 import type { Config } from '../config/types';
-import { cookieFactory } from '../http/cookies';
 import { type HandlerErrorCause, LoginHandlerError } from '../errors/handlers';
 import type { MondoInstance } from '../core/instance';
 import {
@@ -14,7 +12,11 @@ import {
   type OverrideAuthorizationParams,
 } from '../oauth/types';
 import { discoverOIDC } from '../oauth/oidc';
-import { getAuthorizationRedirectURL, toSafeRedirect } from '../http/url';
+import {
+  getAuthorizationRedirectURL,
+  toSafeRedirect,
+  redirect,
+} from '../http/url';
 import { redirectToErrorRoute } from './error-route';
 
 type AuthorizationParams = OverrideAuthorizationParams;
@@ -55,7 +57,7 @@ export const loginHandlerFactory =
 
       return await handler(
         instance,
-        transactionStoreFactory(instance.config, await cookieFactory()),
+        transactionStoreFactory(instance.config, await instance.cookies()),
         buildOptions(
           instance.config,
           options,
@@ -119,7 +121,7 @@ async function handler(
     toAuthorizationUrlParameters(parameters),
   );
 
-  return NextResponse.redirect(authorizationUrl);
+  return redirect(authorizationUrl);
 }
 
 function toAuthorizationUrlParameters(
@@ -148,7 +150,7 @@ const buildOptions = (
   dangerousReturnTo?: string | undefined | null,
   requestOrigin?: string,
 ): LoginOptions => {
-  const options = opts || {};
+  const options = { ...opts };
 
   if (dangerousReturnTo) {
     const safeBaseUrl = new URL(

@@ -237,5 +237,7 @@ function post(body: unknown) {
 function handler(
   options?: Parameters<ReturnType<typeof accessTokenHandlerFactory>>[0],
 ) {
-  return accessTokenHandlerFactory({ config: {} as never })(options);
+  return accessTokenHandlerFactory({ cookies: vi.fn(), config: {} as never })(
+    options,
+  );
 }

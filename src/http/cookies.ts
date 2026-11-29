@@ -1,5 +1,4 @@
 import { parse, serialize, type SerializeOptions } from 'cookie';
-import { cookies } from 'next/headers.js';
 
 interface CookieListItem
   extends Pick<SerializeOptions, 'domain' | 'path' | 'sameSite' | 'secure'> {
@@ -22,23 +21,7 @@ export interface CookieStore {
   };
 }
 
-/**
- * Returns a cookie store for the current execution context.
- *
- * Without a request it delegates to Next.js `cookies()`. With a request it
- * adapts Web `Request`/`Response` objects so session updates can append
- * `Set-Cookie` headers.
- */
-export async function cookieFactory(
-  req?: Request,
-  res?: Response,
-): Promise<CookieStore> {
-  if (req) {
-    return new HttpCookieStore(req, res);
-  }
-
-  return cookies();
-}
+export type CookieProvider = () => CookieStore | Promise<CookieStore>;
 
 /**
  * Cookie store adapter for Web `Request` and `Response` objects.

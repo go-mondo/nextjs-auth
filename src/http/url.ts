@@ -61,3 +61,11 @@ export function pathOrURLToURL(
 function joinURL(base: string, path: string): string {
   return `${base.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`;
 }
+
+/** A mutable redirect response so adapters can attach session cookies. */
+export function redirect(url: string | URL): Response {
+  return new Response(null, {
+    status: 307,
+    headers: { location: new URL(url).href },
+  });
+}

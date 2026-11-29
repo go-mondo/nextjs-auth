@@ -76,7 +76,10 @@ export function getAccessTokenFactory<UserClaims extends Claims>(
   instance: MondoInstance,
 ): GetAccessToken {
   return async (options = {}) => {
-    const sessionStore = sessionStoreFactory<UserClaims>(instance.config);
+    const sessionStore = sessionStoreFactory<UserClaims>(
+      instance.config,
+      instance.cookies,
+    );
     const session = await sessionStore.get();
 
     if (!session?.user) {
@@ -179,7 +182,7 @@ async function runRefreshGrant(
 
   try {
     const result = await queueRefreshGrant(
-      instance,
+      instance.config,
       storedRefreshToken,
       async (refreshToken) =>
         oidc.refreshTokenGrant(
@@ -255,7 +258,10 @@ async function persistAuthorization<UserClaims extends Claims>(
   session.authorization = authorization;
 
   try {
-    await sessionStoreFactory<UserClaims>(instance.config).set(session);
+    await sessionStoreFactory<UserClaims>(
+      instance.config,
+      instance.cookies,
+    ).set(session);
   } catch (error) {
     throw new AccessTokenError(
       AccessTokenErrorCode.FAILED_SESSION_UPDATE,

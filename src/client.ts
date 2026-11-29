@@ -4,7 +4,12 @@ import {
   getAccessTokenFactory,
 } from './oauth/access-token';
 import type { PartialConfig } from './config/types';
-import { initInstance, type MondoInstance } from './core/instance';
+import type { MondoInstance } from './core/instance';
+import { getConfig } from './config/config';
+import { cookies } from 'next/headers.js';
+import { HttpCookieStore } from './http/cookies';
+import { dispatchAuth, type HandleAuthOptions } from './routes/dispatch';
+export type { HandleAuthOptions } from './routes/dispatch';
 import {
   type CallbackOptions,
   callbackHandlerFactory,
@@ -18,29 +23,6 @@ import {
 } from './routes/access-token';
 import { sessionStoreFactory } from './session/stores/stateless-store';
 import type { Claims } from './session/types';
-
-/**
- * Route-level options used by {@link MondoAuthClient.handleAuth}.
- *
- * Each property customizes the matching built-in route while keeping the same
- * default route mounting behavior.
- */
-export type HandleAuthOptions<UserClaims extends Claims = Claims> = {
-  /** Options applied to the login route. */
-  login?: LoginOptions;
-
-  /** Options applied to the callback route. */
-  callback?: CallbackOptions;
-
-  /** Options applied to the logout route. */
-  logout?: LogoutOptions;
-
-  /** Options applied to the session JSON route. */
-  session?: SessionOptions<UserClaims>;
-
-  /** Options applied to the access-token JSON route. */
-  accessToken?: AccessTokenOptions;
-};
 
 /**
  * Options for protecting requests from Next.js `proxy.ts`.
@@ -93,38 +75,8 @@ export class MondoAuthClient<UserClaims extends Claims = Claims> {
    * `src/app/auth/[...auth]/route.ts`.
    */
   handleAuth(options: HandleAuthOptions<UserClaims> = {}) {
-    return async (request: Request): Promise<Response> => {
-      const { pathname } = new URL(request.url);
-      const { routes } = this.config;
-
-      if (pathname === routes.login) {
-        return this.handleLogin(options.login)(request);
-      }
-
-      if (pathname === routes.callback) {
-        return this.handleCallback(options.callback)(request);
-      }
-
-      if (pathname === routes.logout) {
-        return this.handleLogout(options.logout)(request);
-      }
-
-      if (pathname === routes.session) {
-        return this.handleSession(options.session)(request);
-      }
-
-      if (pathname === routes.accessToken) {
-        return this.handleAccessToken(options.accessToken)(request);
-      }
-
-      return NextResponse.json(
-        {
-          error: 'NotFound',
-          error_description: `No Mondo auth route is configured for ${pathname}.`,
-        },
-        { status: 404 },
-      );
-    };
+    return async (request: Request) =>
+      dispatchAuth(this.getInstance(), request, options);
   }
 
   /**
@@ -166,7 +118,7 @@ export class MondoAuthClient<UserClaims extends Claims = Claims> {
    * Reads the current sealed-cookie session in server code.
    */
   getSession = async () => {
-    return sessionStoreFactory<UserClaims>(this.config).get();
+    return sessionStoreFactory<UserClaims>(this.config, cookies).get();
   };
 
   /**
@@ -198,8 +150,7 @@ export class MondoAuthClient<UserClaims extends Claims = Claims> {
     const response = NextResponse.next();
     const sessionStore = sessionStoreFactory<UserClaims>(
       this.config,
-      request,
-      response,
+      () => new HttpCookieStore(request, response),
     );
     const session = await sessionStore.get();
 
@@ -222,7 +173,7 @@ export class MondoAuthClient<UserClaims extends Claims = Claims> {
   };
 
   private getInstance(): MondoInstance {
-    this.instance ??= initInstance(this.configOverrides);
+    this.instance ??= { config: getConfig(this.configOverrides), cookies };
     return this.instance;
   }
 }

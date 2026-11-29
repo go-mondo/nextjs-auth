@@ -66,7 +66,9 @@ describe('logoutHandlerFactory', () => {
 function handler(
   options?: Parameters<ReturnType<typeof logoutHandlerFactory>>[0],
 ) {
-  return logoutHandlerFactory({ config: createTestConfig() })(options);
+  return logoutHandlerFactory({ cookies: vi.fn(), config: createTestConfig() })(
+    options,
+  );
 }
 
 function mockStore() {

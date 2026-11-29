@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server.js';
+import { redirect } from '../http/url';
 import type * as oidc from 'openid-client';
 import type { MondoInstance } from '../core/instance';
 import {
@@ -10,7 +10,6 @@ import {
   MissingStateCookieError,
   MissingStateParamError,
 } from '../errors/state';
-import { cookieFactory } from '../http/cookies';
 import { discoverOIDC } from '../oauth/oidc';
 import { fromTokenEndpointResponse } from '../session/model';
 import { sessionStoreFactory } from '../session/stores/stateless-store';
@@ -54,14 +53,14 @@ export const callbackHandlerFactory =
   (options?: CallbackOptions) =>
   async (req: Request): Promise<Response> => {
     try {
-      const cookieStore = await cookieFactory();
+      const cookieStore = await instance.cookies();
       const requestUrl = await getCallbackRequestUrl(req);
 
       return await handler<UserClaims>(
         instance,
         requestUrl,
         transactionStoreFactory(instance.config, cookieStore),
-        sessionStoreFactory<UserClaims>(instance.config),
+        sessionStoreFactory<UserClaims>(instance.config, instance.cookies),
         options,
       );
     } catch (e) {
@@ -145,7 +144,7 @@ async function handler<UserClaims extends Claims>(
     await sessionStore.set(session);
   }
 
-  return NextResponse.redirect(authVerification.return_to || config.baseURL);
+  return redirect(authVerification.return_to || config.baseURL);
 }
 
 function getAuthorizationError(

@@ -1,11 +1,10 @@
-import { NextResponse } from 'next/server.js';
 import type { Config } from '../config/types';
 import { type HandlerErrorCause, LogoutHandlerError } from '../errors/handlers';
 import type { MondoInstance } from '../core/instance';
 import { sessionStoreFactory } from '../session/stores/stateless-store';
 import type { SessionStoreInterface } from '../session/stores/types';
 import type { Claims } from '../session/types';
-import { pathOrURLToURL, toSafeRedirect } from '../http/url';
+import { pathOrURLToURL, toSafeRedirect, redirect } from '../http/url';
 
 /**
  * Options for clearing the local session and choosing the post-logout redirect.
@@ -49,7 +48,7 @@ export const logoutHandlerFactory =
 
       return await handler<UserClaims>(
         instance,
-        sessionStoreFactory<UserClaims>(instance.config),
+        sessionStoreFactory<UserClaims>(instance.config, instance.cookies),
         buildOptions(
           instance.config,
           options,
@@ -80,7 +79,7 @@ async function handler<UserClaims extends Claims>(
     );
   }
 
-  return NextResponse.redirect(returnURL);
+  return redirect(returnURL);
 }
 
 /**
@@ -94,7 +93,7 @@ const buildOptions = (
   opts?: LogoutOptions,
   dangerousReturnTo?: string | undefined | null,
 ): LogoutOptions => {
-  const options = opts || {};
+  const options = { ...opts };
 
   if (dangerousReturnTo) {
     const safeBaseUrl = new URL(config.baseURL);

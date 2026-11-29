@@ -33,6 +33,12 @@ describe('buildLoginUrl', () => {
     expect(url).toEqual('https://auth.example.com/login?returnTo=%2F');
   });
 
+  it('accepts a login route from browser configuration', () => {
+    expect(buildLoginUrl({ route: '/account/login', returnTo: '/apps' })).toBe(
+      '/account/login?returnTo=%2Fapps',
+    );
+  });
+
   it('includes explicit returnTo', () => {
     const url = buildLoginUrl({ returnTo: '/dashboard?tab=reports' });
     expect(url).toEqual('/auth/login?returnTo=%2Fdashboard%3Ftab%3Dreports');

@@ -21,7 +21,7 @@ describe('NewStatelessSessionStore', () => {
   });
 
   it('is created by the factory', () => {
-    expect(sessionStoreFactory(createTestConfig())).toBeInstanceOf(
+    expect(sessionStoreFactory(createTestConfig(), vi.fn())).toBeInstanceOf(
       NewStatelessSessionStore,
     );
   });
@@ -138,15 +138,10 @@ describe('NewStatelessSessionStore', () => {
 });
 
 function createStore() {
-  return new NewStatelessSessionStore(
-    createTestConfig(),
-    undefined,
-    undefined,
-    () => ({
-      get: vi.fn(),
-      set: vi.fn(),
-    }),
-  );
+  return new NewStatelessSessionStore(createTestConfig(), () => ({
+    get: vi.fn(),
+    set: vi.fn(),
+  }));
 }
 
 function createSession() {

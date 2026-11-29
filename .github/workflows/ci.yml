@@ -32,3 +32,13 @@ jobs:
 
       - name: Run checks
         run: pnpm run check
+
+      - name: Verify the standalone package in a clean Node project
+        run: |
+          consumer="$(mktemp -d)"
+          archive="$(npm pack --ignore-scripts --silent --pack-destination "$consumer")"
+          cp scripts/check-standalone.mjs "$consumer/"
+          cd "$consumer"
+          npm init -y --silent
+          npm install --ignore-scripts --no-audit --no-fund "./$archive"
+          node check-standalone.mjs

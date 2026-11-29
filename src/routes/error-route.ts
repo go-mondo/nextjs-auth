@@ -1,4 +1,4 @@
-import { NextResponse } from 'next/server.js';
+import { redirect } from '../http/url';
 import type { Config } from '../config/types';
 
 export function redirectToErrorRoute(
@@ -9,5 +9,5 @@ export function redirectToErrorRoute(
   const redirectUrl = new URL(route, config.baseURL);
   redirectUrl.searchParams.set('error', error);
 
-  return NextResponse.redirect(redirectUrl);
+  return redirect(redirectUrl);
 }

@@ -3,6 +3,7 @@ import { defineConfig } from 'tsup';
 export default defineConfig({
   entry: [
     'src/client.ts',
+    'src/server.ts',
     'src/config.ts',
     'src/errors.ts',
     'src/hooks.ts',

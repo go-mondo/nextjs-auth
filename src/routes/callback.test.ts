@@ -10,10 +10,6 @@ const mocks = vi.hoisted(() => ({
   transactionStoreFactory: vi.fn(),
 }));
 
-vi.mock('../http/cookies', () => ({
-  cookieFactory: mocks.cookieFactory,
-}));
-
 vi.mock('../transactions/store', () => ({
   transactionStoreFactory: mocks.transactionStoreFactory,
 }));
@@ -326,5 +322,8 @@ function handler(
   options?: Parameters<ReturnType<typeof callbackHandlerFactory>>[0],
   config?: Parameters<typeof createTestConfig>[0],
 ) {
-  return callbackHandlerFactory({ config: createTestConfig(config) })(options);
+  return callbackHandlerFactory({
+    cookies: mocks.cookieFactory,
+    config: createTestConfig(config),
+  })(options);
 }
