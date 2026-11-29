@@ -9,6 +9,8 @@ tokens.
 
 ## Install
 
+The SDK requires Node.js 24 or later. CI tests Node.js 24 and 26.
+
 ```sh
 pnpm add @go-mondo/nextjs-auth
 ```
@@ -25,7 +27,7 @@ import supporting public types from `@go-mondo/nextjs-auth/config`,
 ## Standalone server and React frontend
 
 A static React frontend can use the same OIDC login flow with a small same-origin
-Node server (Node 20+). Set the environment values below on that server.
+Node server. Set the environment values below on that server.
 Create the handler once and mount it on the five configured auth routes.
 
 ```ts

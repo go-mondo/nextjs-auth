@@ -11,7 +11,14 @@ permissions:
 
 jobs:
   check:
-    name: Check
+    name: ${{ matrix.name }}
+    strategy:
+      matrix:
+        include:
+          - node: 24
+            name: Check
+          - node: 26
+            name: Check (Node 26)
     runs-on: ubuntu-latest
 
     steps:
@@ -24,7 +31,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: ${{ matrix.node }}
           cache: pnpm
 
       - name: Install dependencies
@@ -34,9 +41,10 @@ jobs:
         run: pnpm run check
 
       - name: Select the minimum supported Node.js for the packed consumer
+        if: matrix.node == 24
         uses: actions/setup-node@v4
         with:
-          node-version: '20.0.0'
+          node-version: '24.0.0'
 
       - name: Verify the standalone package in a clean Node project
         run: |
