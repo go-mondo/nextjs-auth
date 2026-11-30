@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.0.0](https://github.com/go-mondo/nextjs-auth/compare/v0.7.0...v1.0.0) (2026-11-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* Node.js 24 is now the minimum supported runtime.
+
+### Features
+
+* support standalone Fetch auth handlers and require Node.js 24 ([#29](https://github.com/go-mondo/nextjs-auth/issues/29)) ([8b3f712](https://github.com/go-mondo/nextjs-auth/commit/8b3f71277037cbd5a37758ac29bd472b4b9121fe))
+
 ## [0.7.0](https://github.com/go-mondo/nextjs-auth/compare/v0.6.0...v0.7.0) (2026-10-22)
 
 
