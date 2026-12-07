@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.0.0](https://github.com/go-mondo/nextjs-auth/compare/v1.0.0...v2.0.0) (2026-12-07)
+
+
+### ⚠ BREAKING CHANGES
+
+* **logout:** `/auth/logout` no longer answers a GET. Log out with a form that POSTs to it. With `singleLogOut`, register the post-logout redirect URL with the provider.
+
+### Features
+
+* **logout:** log out by post only, revoke the refresh token, and sign out of the provider too ([#31](https://github.com/go-mondo/nextjs-auth/issues/31)) ([f68eb47](https://github.com/go-mondo/nextjs-auth/commit/f68eb473176203c9ceea6ca3de89c9db05f2640c))
+
 ## [1.0.0](https://github.com/go-mondo/nextjs-auth/compare/v0.7.0...v1.0.0) (2026-11-29)
 
 
