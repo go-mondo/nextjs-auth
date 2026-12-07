@@ -1,6 +1,6 @@
 {
   "name": "@go-mondo/nextjs-auth",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Next.js authentication helpers for Mondo Identity.",
   "license": "MIT",
   "type": "module",
