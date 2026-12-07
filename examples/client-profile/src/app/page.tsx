@@ -12,7 +12,9 @@ export default function HomePage() {
       <div style={{ display: 'flex', gap: 12, marginTop: 28 }}>
         <a href="/auth/login?returnTo=/profile">Log in</a>
         <a href="/profile">View client profile</a>
-        <a href="/auth/logout">Log out</a>
+        <form action="/auth/logout" method="post">
+          <button type="submit">Log out</button>
+        </form>
       </div>
     </main>
   );

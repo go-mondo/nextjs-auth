@@ -141,14 +141,18 @@ export const config = {
 };
 ```
 
-Link users to login and logout with normal anchors.
+Link users to login with a normal anchor. Logging out is a `POST`, from a form:
+a `GET` (a link or image on any site) is refused, so no other site can log a
+user out.
 
 ```tsx
 export function AuthLinks() {
   return (
     <nav>
       <a href="/auth/login">Log in</a>
-      <a href="/auth/logout">Log out</a>
+      <form action="/auth/logout" method="post">
+        <button type="submit">Log out</button>
+      </form>
     </nav>
   );
 }
@@ -545,7 +549,11 @@ By default, `auth.handleAuth()` handles:
 
 - `/auth/login`: starts the authorization-code login flow.
 - `/auth/callback`: verifies the callback and stores the session.
-- `/auth/logout`: clears the local application session.
+- `/auth/logout`: by `POST` only, clears the local application session and
+  revokes its refresh token at the provider. With `logout: { singleLogOut: true }`,
+  it also sends the browser through the provider's `end_session_endpoint`
+  (OpenID Connect RP-Initiated Logout) with the session's ID token, coming back
+  to the post-logout redirect route, which must be registered with the provider.
 - `/auth/session`: returns the current session as JSON.
 - `/auth/access-token`: returns or refreshes the current access token.
 
