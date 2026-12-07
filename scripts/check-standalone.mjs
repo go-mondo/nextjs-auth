@@ -34,7 +34,9 @@ for (const create of [createAuthHandler, commonjs.createAuthHandler]) {
   assert.equal(new URL(login.headers.get('location')).origin, issuer);
   const session = await handle(new Request(new URL('/auth/session', origin)));
   assert.equal(session.status, 401);
-  const logout = await handle(new Request(new URL('/auth/logout', origin)));
-  assert.equal(logout.status, 307);
+  const logout = await handle(
+    new Request(new URL('/auth/logout', origin), { method: 'POST' }),
+  );
+  assert.equal(logout.status, 303);
   assert.equal(logout.headers.getSetCookie().length, 3);
 }

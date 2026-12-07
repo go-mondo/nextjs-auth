@@ -94,7 +94,9 @@ export class MondoAuthClient<UserClaims extends Claims = Claims> {
   }
 
   /**
-   * Creates a route handler that clears the local session.
+   * Creates a route handler that logs out, answering only a `POST` from the app's own pages (a form, never a link).
+   * It clears the local session, revokes the session's refresh token at the provider, and with `singleLogOut`
+   * also signs the user out of the provider.
    */
   handleLogout(options?: LogoutOptions) {
     return logoutHandlerFactory<UserClaims>(this.getInstance())(options);

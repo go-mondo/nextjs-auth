@@ -3,7 +3,7 @@ import { assertBoolean } from '../assert';
 import type { Session } from '../model';
 import type { Claims } from '../types';
 import { epoch } from '../utils';
-import type { SessionStoreInterface } from './types';
+import type { SessionReadOptions, SessionStoreInterface } from './types';
 
 /**
  * Base session store behavior shared by concrete storage implementations.
@@ -22,16 +22,18 @@ export abstract class AbstractSessionStore<UserClaims extends Claims = Claims>
   /**
    * Reads and validates the current session.
    *
-   * @returns The session, or `undefined` when missing, expired, or malformed.
+   * @returns The session, or `undefined` when missing, malformed, or expired (unless `includeExpired`).
    */
-  public async get(): Promise<Session<UserClaims> | undefined> {
+  public async get(
+    options?: SessionReadOptions,
+  ): Promise<Session<UserClaims> | undefined> {
     const { absoluteDuration, idleDuration } = this.config.session;
     const now = epoch();
 
     try {
       const session = await this._get();
 
-      if (session) {
+      if (session && !options?.includeExpired) {
         assertBoolean(
           session.expiresAt > now,
           'it is expired based on the effective session expiry',
@@ -50,14 +52,12 @@ export abstract class AbstractSessionStore<UserClaims extends Claims = Claims>
             'it is expired based on current absoluteDuration rules',
           );
         }
-
-        return session;
       }
+
+      return session;
     } catch {
       return undefined;
     }
-
-    return undefined;
   }
 
   /**

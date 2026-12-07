@@ -5,7 +5,9 @@ export default function ProfilePage() {
     <main style={{ margin: '48px auto', maxWidth: 860, padding: 24 }}>
       <nav style={{ display: 'flex', gap: 12, marginBottom: 32 }}>
         <a href="/">Home</a>
-        <a href="/auth/logout">Log out</a>
+        <form action="/auth/logout" method="post">
+          <button type="submit">Log out</button>
+        </form>
       </nav>
       <ProfileClient />
     </main>

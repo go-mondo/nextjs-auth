@@ -1,7 +1,7 @@
+import * as oidc from 'openid-client';
 import { assert, describe, expect, it, vi } from 'vitest';
 import { createAuthHandler } from './server';
 import { createIdToken, createTestConfig } from './test-utils';
-import * as oidc from 'openid-client';
 
 // Exercise real SDK routes, PKCE generation, cookie encryption and refresh
 // persistence. Stub only the exchanges that require an external issuer.
@@ -9,6 +9,7 @@ vi.mock('openid-client', async (load) => ({
   ...(await load<typeof import('openid-client')>()),
   authorizationCodeGrant: vi.fn(),
   refreshTokenGrant: vi.fn(),
+  tokenRevocation: vi.fn(),
 }));
 vi.mock('./oauth/oidc', async () => {
   const { Configuration } = await import('openid-client');
@@ -124,9 +125,12 @@ describe('standalone auth handler', () => {
       accessToken: 'sign-in',
     });
 
-    expect((await visit('/auth/logout')).headers.getSetCookie()).toHaveLength(
-      3,
-    );
+    const logout = await visit('/auth/logout', { method: 'POST' });
+    expect(logout.headers.getSetCookie()).toHaveLength(3);
+    // The latest refresh token the session held is revoked with it
+    expect(
+      vi.mocked(oidc.tokenRevocation).mock.calls.map((call) => call[1]),
+    ).toEqual(['second']);
     expect((await visit('/auth/session')).status).toBe(401);
   });
 
