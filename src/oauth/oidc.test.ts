@@ -33,6 +33,27 @@ describe('discoverOIDC', () => {
     );
   });
 
+  it('discovers each configuration once', async () => {
+    const config = createTestConfig();
+
+    const first = await discoverOIDC(config);
+    const second = await discoverOIDC(config);
+
+    expect(second).toBe(first);
+    expect(mocks.discovery).toHaveBeenCalledTimes(1);
+  });
+
+  it('discovers again after a failed discovery', async () => {
+    const config = createTestConfig();
+    mocks.discovery.mockRejectedValueOnce(new Error('unreachable'));
+
+    await expect(discoverOIDC(config)).rejects.toThrow('unreachable');
+    await expect(discoverOIDC(config)).resolves.toEqual({
+      issuer: 'https://id.example.com',
+    });
+    expect(mocks.discovery).toHaveBeenCalledTimes(2);
+  });
+
   it('allows insecure requests for localhost issuers', async () => {
     await discoverOIDC(
       createTestConfig({ issuerBaseURL: 'http://localhost:3001' }),

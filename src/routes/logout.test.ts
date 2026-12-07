@@ -83,15 +83,52 @@ describe('logoutHandlerFactory', () => {
     expect(revoked).toEqual([]);
   });
 
-  it("takes a post from the app's own page", async () => {
+  it.each([
+    ['its origin', { origin: 'https://app.example.com' }],
+    ['fetch metadata', { 'sec-fetch-site': 'same-origin' }],
+    // A page whose referrer policy is no-referrer
+    [
+      'fetch metadata and a null origin',
+      { origin: 'null', 'sec-fetch-site': 'same-origin' },
+    ],
+  ])("takes a post from the app's own page, by %s", async (_, headers) => {
+    const store = mockStore();
+
+    const response = await handler()(logout('', headers));
+
+    expect(response.status).toBe(303);
+    expect(store.delete).toHaveBeenCalledTimes(1);
+  });
+
+  // A preview deployment or another of the app's hosts, as login allows.
+  it("takes a post from the page of the request's own host", async () => {
     const store = mockStore();
 
     const response = await handler()(
-      logout('', { origin: 'https://app.example.com' }),
+      new Request('https://preview.example.dev/auth/logout', {
+        method: 'POST',
+        headers: { origin: 'https://preview.example.dev' },
+      }),
     );
 
     expect(response.status).toBe(303);
     expect(store.delete).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['cross-site fetch metadata', { 'sec-fetch-site': 'cross-site' }],
+    [
+      'same-site fetch metadata',
+      { origin: 'https://other.example.com', 'sec-fetch-site': 'same-site' },
+    ],
+    ['a null origin without fetch metadata', { origin: 'null' }],
+  ])('refuses a post with %s, ending nothing', async (_, headers) => {
+    const store = mockStore(session({ refreshToken: 'refresh-1' }));
+
+    const response = await handler()(logout('', headers));
+
+    expect(response.status).toBe(403);
+    expect(store.delete).not.toHaveBeenCalled();
   });
 
   it("revokes the session's refresh token at the provider", async () => {
@@ -105,6 +142,16 @@ describe('logoutHandlerFactory', () => {
     const body = new URLSearchParams(revoked[0]?.body);
     expect(body.get('token')).toBe('refresh-1');
     expect(body.get('token_type_hint')).toBe('refresh_token');
+  });
+
+  // Its refresh token may still be valid at the provider.
+  it('reads the session past its expiry', async () => {
+    const store = mockStore(session({ refreshToken: 'refresh-1' }));
+
+    await handler()(logout());
+
+    expect(store.get).toHaveBeenCalledWith({ includeExpired: true });
+    expect(revoked).toHaveLength(1);
   });
 
   it('still logs out when the provider refuses the revocation', async () => {
@@ -138,16 +185,105 @@ describe('logoutHandlerFactory', () => {
     });
   });
 
+  // The provider only returns to registered URIs.
+  it("sends a single logout back to the registered URI, not the request's returnTo", async () => {
+    mockStore(session({ idToken: 'id-token-1' }));
+
+    const response = await handler({ singleLogOut: true })(
+      logout('?returnTo=/settings'),
+    );
+
+    const location = new URL(response.headers.get('location') ?? '');
+    expect(location.searchParams.get('post_logout_redirect_uri')).toBe(
+      'https://app.example.com/',
+    );
+  });
+
+  // RP-Initiated Logout allows client_id in place of id_token_hint.
   it.each([
-    ['without single logout', {}, session({ idToken: 'id-token-1' })],
-    ['without an ID token', { singleLogOut: true }, session()],
-    ['without a session', { singleLogOut: true }, undefined],
-  ])('logs out of the app alone %s', async (_, options, stored) => {
+    ['without an ID token', session()],
+    ['without a session', undefined],
+  ])('sends a single logout %s by client ID', async (_, stored) => {
     mockStore(stored);
 
-    const response = await handler(options)(logout());
+    const response = await handler({ singleLogOut: true })(logout());
+
+    const location = new URL(response.headers.get('location') ?? '');
+    expect(location.origin + location.pathname).toBe(
+      'https://id.example.com/oauth/logout',
+    );
+    expect(Object.fromEntries(location.searchParams)).toEqual({
+      post_logout_redirect_uri: 'https://app.example.com/',
+      client_id: 'client-id',
+    });
+  });
+
+  it('logs out of the app alone without single logout', async () => {
+    mockStore(session({ idToken: 'id-token-1' }));
+
+    const response = await handler()(logout());
 
     expect(response.headers.get('location')).toBe('https://app.example.com/');
+  });
+
+  it('logs out of the app alone when the provider has no end session endpoint', async () => {
+    mockStore(session({ idToken: 'id-token-1', refreshToken: 'refresh-1' }));
+    mocks.discoverOIDC.mockResolvedValue(
+      provider(200, { end_session_endpoint: undefined }),
+    );
+
+    const response = await handler({ singleLogOut: true })(
+      logout('?returnTo=/settings'),
+    );
+
+    expect(revoked).toHaveLength(1);
+    expect(response.status).toBe(303);
+    expect(response.headers.get('location')).toBe(
+      'https://app.example.com/settings',
+    );
+  });
+
+  it('logs out of the app alone when the provider cannot be discovered', async () => {
+    const store = mockStore(
+      session({ idToken: 'id-token-1', refreshToken: 'refresh-1' }),
+    );
+    mocks.discoverOIDC.mockRejectedValue(new Error('discovery failed'));
+
+    const response = await handler({ singleLogOut: true })(logout());
+
+    expect(store.delete).toHaveBeenCalledTimes(1);
+    expect(response.status).toBe(303);
+    expect(response.headers.get('location')).toBe('https://app.example.com/');
+  });
+
+  it("doesn't wait on a provider that hangs", async () => {
+    vi.useFakeTimers();
+    try {
+      mockStore(session({ idToken: 'id-token-1', refreshToken: 'refresh-1' }));
+      const hanging = provider();
+      let started!: () => void;
+      const revoking = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      hanging[oidc.customFetch] = () => {
+        started();
+        return new Promise<Response>(() => {});
+      };
+      mocks.discoverOIDC.mockResolvedValue(hanging);
+
+      const pending = handler({ singleLogOut: true })(logout());
+      await revoking;
+      await vi.advanceTimersByTimeAsync(5_000);
+      const response = await pending;
+
+      // Revocation is abandoned; single logout still goes through the provider.
+      expect(response.status).toBe(303);
+      expect(new URL(response.headers.get('location') ?? '').pathname).toBe(
+        '/oauth/logout',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -163,13 +299,17 @@ function logout(search = '', headers: Record<string, string> = {}) {
   return new Request(LOGOUT + search, { method: 'POST', headers });
 }
 
-/** The provider, with its endpoints, its revocation endpoint answering `status`. */
-function provider(status = 200): oidc.Configuration {
+/** The provider, with its endpoints (but for any `metadata` overrides), its revocation endpoint answering `status`. */
+function provider(
+  status = 200,
+  metadata: Partial<oidc.ServerMetadata> = {},
+): oidc.Configuration {
   const configuration = new oidc.Configuration(
     {
       issuer: 'https://id.example.com',
       end_session_endpoint: 'https://id.example.com/oauth/logout',
       revocation_endpoint: 'https://id.example.com/oauth/revoke',
+      ...metadata,
     },
     'client-id',
     'client-secret',

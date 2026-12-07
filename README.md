@@ -553,7 +553,9 @@ By default, `auth.handleAuth()` handles:
   revokes its refresh token at the provider. With `logout: { singleLogOut: true }`,
   it also sends the browser through the provider's `end_session_endpoint`
   (OpenID Connect RP-Initiated Logout) with the session's ID token, coming back
-  to the post-logout redirect route, which must be registered with the provider.
+  to the post-logout redirect route, which must be registered with the provider
+  (a `returnTo` query value applies only to an app-only logout). A provider that
+  can't be reached, or has no `end_session_endpoint`, gets an app-only logout.
 - `/auth/session`: returns the current session as JSON.
 - `/auth/access-token`: returns or refreshes the current access token.
 

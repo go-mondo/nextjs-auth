@@ -46,6 +46,19 @@ describe('AbstractSessionStore', () => {
     await expect(store.get()).resolves.toBeUndefined();
   });
 
+  it('returns expired sessions when asked to include them', async () => {
+    const session = createSession({
+      updatedAt: epoch() - 61,
+      expiresAt: epoch() - 1,
+    });
+    const store = new MemorySessionStore(
+      createTestConfig({ session: { idleDuration: 60 } }),
+      session,
+    );
+
+    await expect(store.get({ includeExpired: true })).resolves.toBe(session);
+  });
+
   it('hides sessions past idle duration', async () => {
     const store = new MemorySessionStore(
       createTestConfig({ session: { idleDuration: 60 } }),

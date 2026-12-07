@@ -1,4 +1,3 @@
-import type { Configuration } from 'openid-client';
 import type { Config } from '../config/types';
 import type { MondoInstance } from '../core/instance';
 import { type HandlerErrorCause, LogoutHandlerError } from '../errors/handlers';
@@ -13,14 +12,17 @@ import type { Claims } from '../session/types';
  */
 export interface LogoutOptions {
   /**
-   * Application path to return to after logout.
+   * Application path to return to after logout. A request's `returnTo` query value overrides it for an app-only
+   * logout, but not for single logout: the provider only returns to registered URIs.
    */
   returnTo?: string;
 
   /**
    * If set to `true`, the logout also signs the user out of the identity provider: the browser is sent to its
-   * end session endpoint (OpenID Connect RP-Initiated Logout 1.0) with the session's ID token, and comes back to
-   * `returnTo`, which must be one of the app's registered post-logout redirect URIs.
+   * end session endpoint (OpenID Connect RP-Initiated Logout 1.0) with the session's ID token when it has one, and
+   * comes back to `returnTo` (or the post-logout redirect route), which must be one of the app's registered
+   * post-logout redirect URIs. A provider that can't be reached, or has no end session endpoint, gets an app-only
+   * logout instead.
    * If set to `false`, the user will only be logged out from the application.
    * Defaults to `false`.
    */
@@ -56,11 +58,8 @@ export const logoutHandlerFactory =
       return await handler<UserClaims>(
         instance,
         sessionStoreFactory<UserClaims>(instance.config, instance.cookies),
-        buildOptions(
-          instance.config,
-          options,
-          url.searchParams.get('returnTo'),
-        ),
+        options,
+        safeReturnTo(instance.config, url.searchParams.get('returnTo')),
       );
     } catch (e) {
       throw new LogoutHandlerError(e as HandlerErrorCause);
@@ -77,8 +76,7 @@ function refusal(config: Config, req: Request): Response | undefined {
       headers: { allow: 'POST', 'cache-control': 'no-store' },
     });
   }
-  const origin = req.headers.get('origin');
-  if (origin !== null && origin !== new URL(config.baseURL).origin) {
+  if (!fromOwnPage(config, req)) {
     return new Response(null, {
       status: 403,
       headers: { 'cache-control': 'no-store' },
@@ -87,74 +85,112 @@ function refusal(config: Config, req: Request): Response | undefined {
   return undefined;
 }
 
+/**
+ * Whether the request came from the app's own pages, or from no browser at all.
+ *
+ * A browser's `Sec-Fetch-Site` answers for any host the app is served on, and still does when the page's referrer
+ * policy makes the browser send `Origin: null`. A browser without it is held to `Origin`, which must be the request's
+ * own origin (as login allows: preview deployments, other hosts) or the configured base URL's.
+ */
+function fromOwnPage(config: Config, req: Request): boolean {
+  const site = req.headers.get('sec-fetch-site');
+  if (site !== null) return site === 'same-origin' || site === 'none';
+
+  const origin = req.headers.get('origin');
+  return (
+    origin === null ||
+    origin === new URL(req.url).origin ||
+    origin === new URL(config.baseURL).origin
+  );
+}
+
+/** How long logout waits on the provider (discovery and revocation together) before redirecting without it. */
+const PROVIDER_DEADLINE_MS = 5_000;
+
 async function handler<UserClaims extends Claims>(
   { config }: MondoInstance,
   sessionCache: SessionStoreInterface<UserClaims>,
   options?: LogoutOptions,
+  requestReturnTo?: string,
 ): Promise<Response> {
-  const returnURL = pathOrURLToURL(
+  const registeredReturnURL = pathOrURLToURL(
     config,
     options?.returnTo || config.routes.postLogoutRedirect,
   );
+  const returnURL = requestReturnTo
+    ? pathOrURLToURL(config, requestReturnTo)
+    : registeredReturnURL;
 
-  const session = await sessionCache.get();
+  // An expired session's tokens may still be valid at the provider.
+  const session = await sessionCache.get({ includeExpired: true });
   await sessionCache.delete();
 
   const refreshToken = session?.authorization?.refreshToken;
-  const idToken = options?.singleLogOut
-    ? session?.authentication?.idToken
-    : undefined;
-  if (!refreshToken && !idToken) return redirect(returnURL, 303);
+  if (!refreshToken && !options?.singleLogOut) {
+    return redirect(returnURL, 303);
+  }
 
-  const oidc = await import('openid-client');
-  const provider = await discoverOIDC(config);
-  if (refreshToken) await revoke(oidc, provider, refreshToken);
-  if (!idToken) return redirect(returnURL, 303);
-
-  return redirect(
-    oidc.buildEndSessionUrl(provider, {
-      id_token_hint: idToken,
-      post_logout_redirect_uri: returnURL.href,
-    }),
-    303,
-  );
-}
-
-/**
- * Revokes `refreshToken` (RFC 7009), so it can't outlive the session it was issued to. The session is already gone
- * from the browser, so a provider that can't be reached doesn't keep the user logged in.
- */
-async function revoke(
-  oidc: typeof import('openid-client'),
-  provider: Configuration,
-  refreshToken: string,
-): Promise<void> {
+  // The session is already gone from the browser, so the provider is best effort: one that fails or is slow doesn't
+  // keep the user logged in, or waiting.
+  const deadline = startDeadline(PROVIDER_DEADLINE_MS);
   try {
-    await oidc.tokenRevocation(provider, refreshToken, {
-      token_type_hint: 'refresh_token',
-    });
-  } catch {
-    // Best effort: see above.
+    const oidc = await import('openid-client');
+    const provider = await deadline.race(discoverOIDC(config));
+    if (!provider) return redirect(returnURL, 303);
+
+    // Revoked (RFC 7009) so it can't outlive the session it was issued to.
+    if (refreshToken) {
+      await deadline.race(
+        oidc.tokenRevocation(provider, refreshToken, {
+          token_type_hint: 'refresh_token',
+        }),
+      );
+    }
+
+    if (
+      !options?.singleLogOut ||
+      !provider.serverMetadata().end_session_endpoint
+    ) {
+      return redirect(returnURL, 303);
+    }
+
+    const idToken = session?.authentication?.idToken;
+    return redirect(
+      oidc.buildEndSessionUrl(provider, {
+        ...(idToken && { id_token_hint: idToken }),
+        post_logout_redirect_uri: registeredReturnURL.href,
+      }),
+      303,
+    );
+  } finally {
+    deadline.clear();
   }
 }
 
 /**
- * Merges static logout options with a request `returnTo` value.
- *
- * The query string value is treated as untrusted input and must resolve to the
- * configured application origin.
+ * A deadline that work can be raced against: `race` settles with the work's value, or `undefined` once the work
+ * fails or the deadline passes.
  */
-const buildOptions = (
+function startDeadline(ms: number) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const passed = new Promise<undefined>((resolve) => {
+    timer = setTimeout(resolve, ms, undefined);
+  });
+  return {
+    race: <T>(work: Promise<T>): Promise<T | undefined> =>
+      Promise.race([work.catch(() => undefined), passed]),
+    clear: () => clearTimeout(timer),
+  };
+}
+
+/**
+ * Resolves a request's `returnTo` query value, untrusted input that must resolve to the configured application
+ * origin.
+ */
+const safeReturnTo = (
   config: Config,
-  opts?: LogoutOptions,
-  dangerousReturnTo?: string | undefined | null,
-): LogoutOptions => {
-  const options = { ...opts };
-
-  if (dangerousReturnTo) {
-    const safeBaseUrl = new URL(config.baseURL);
-    options.returnTo = toSafeRedirect(dangerousReturnTo, safeBaseUrl);
-  }
-
-  return options;
-};
+  dangerousReturnTo: string | null,
+): string | undefined =>
+  dangerousReturnTo
+    ? toSafeRedirect(dangerousReturnTo, new URL(config.baseURL))
+    : undefined;
