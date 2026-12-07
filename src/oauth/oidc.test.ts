@@ -61,6 +61,31 @@ describe('discoverOIDC', () => {
     }
   });
 
+  it('keeps the provider discovered before when discovering it again fails, trying again a minute later', async () => {
+    vi.useFakeTimers();
+    try {
+      const config = createTestConfig();
+      const first = await discoverOIDC(config);
+
+      vi.advanceTimersByTime(10 * 60 * 1_000);
+      mocks.discovery.mockRejectedValueOnce(new Error('unreachable'));
+      await expect(discoverOIDC(config)).resolves.toBe(first);
+      expect(mocks.discovery).toHaveBeenCalledTimes(2);
+
+      vi.advanceTimersByTime(60 * 1_000 - 1);
+      await expect(discoverOIDC(config)).resolves.toBe(first);
+      expect(mocks.discovery).toHaveBeenCalledTimes(2);
+
+      const second = { issuer: 'https://id.example.com', fresh: true };
+      mocks.discovery.mockResolvedValueOnce(second);
+      vi.advanceTimersByTime(1);
+      await expect(discoverOIDC(config)).resolves.toBe(second);
+      expect(mocks.discovery).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('discovers again after a failed discovery', async () => {
     const config = createTestConfig();
     mocks.discovery.mockRejectedValueOnce(new Error('unreachable'));

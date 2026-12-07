@@ -12,12 +12,17 @@ const discovered = new WeakMap<
 
 const DISCOVERY_TTL_MS = 10 * 60 * 1_000;
 
+/** How soon a provider kept after a failed rediscovery is discovered again. */
+const DISCOVERY_RETRY_MS = 60 * 1_000;
+
 /**
  * Discovers the provider metadata and returns an `openid-client`
  * configuration for the current auth client.
  *
- * The result is shared by every request using `config` for ten minutes; a
- * failed discovery isn't kept, so the next request tries again.
+ * The result is shared by every request using `config` for ten minutes. If
+ * discovering it again then fails, the provider discovered before is kept for
+ * another minute; a failed first discovery isn't kept, so the next request
+ * tries again.
  *
  * Localhost issuers are allowed to use insecure HTTP so local identity-provider
  * development remains possible.
@@ -32,6 +37,13 @@ export function discoverOIDC(config: Config): Promise<Configuration> {
     provider: discover(config),
     expiresAt: Date.now() + DISCOVERY_TTL_MS,
   };
+  if (cached) {
+    // The provider discovered before still works: a brief outage at expiry shouldn't fail every route.
+    entry.provider = entry.provider.catch(() => {
+      entry.expiresAt = Date.now() + DISCOVERY_RETRY_MS;
+      return cached.provider;
+    });
+  }
   discovered.set(config, entry);
   entry.provider.catch(() => {
     if (discovered.get(config) === entry) discovered.delete(config);

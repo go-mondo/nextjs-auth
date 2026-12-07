@@ -123,9 +123,11 @@ async function handler<UserClaims extends Claims>(
     options?.returnTo || config.routes.postLogoutRedirect,
     requestOrigin,
   );
-  const returnURL = requestReturnTo
-    ? pathOrURLToURL(config, requestReturnTo, requestOrigin)
-    : registeredReturnURL;
+  // Single logout always returns to the registered URI, even when it falls back to an app-only logout.
+  const returnURL =
+    requestReturnTo && !options?.singleLogOut
+      ? new URL(requestReturnTo)
+      : registeredReturnURL;
 
   // An expired session's tokens may still be valid at the provider.
   const session = await sessionCache.get({ includeExpired: true });

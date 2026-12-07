@@ -262,7 +262,8 @@ describe('logoutHandlerFactory', () => {
     expect(response.headers.get('location')).toBe('https://app.example.com/');
   });
 
-  it('logs out of the app alone when the provider has no end session endpoint', async () => {
+  // Where single logout lands doesn't depend on whether the provider was there.
+  it("logs out of the app alone when the provider has no end session endpoint, ignoring the request's returnTo", async () => {
     mockStore(session({ idToken: 'id-token-1', refreshToken: 'refresh-1' }));
     mocks.discoverOIDC.mockResolvedValue(
       provider(200, { end_session_endpoint: undefined }),
@@ -274,9 +275,7 @@ describe('logoutHandlerFactory', () => {
 
     expect(revoked).toHaveLength(1);
     expect(response.status).toBe(303);
-    expect(response.headers.get('location')).toBe(
-      'https://app.example.com/settings',
-    );
+    expect(response.headers.get('location')).toBe('https://app.example.com/');
   });
 
   it("logs out of the app alone when openid-client refuses the provider's end session endpoint", async () => {
