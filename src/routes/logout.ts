@@ -58,8 +58,9 @@ export const logoutHandlerFactory =
       return await handler<UserClaims>(
         instance,
         sessionStoreFactory<UserClaims>(instance.config, instance.cookies),
+        url.origin,
         options,
-        safeReturnTo(instance.config, url.searchParams.get('returnTo')),
+        safeReturnTo(url.origin, url.searchParams.get('returnTo')),
       );
     } catch (e) {
       throw new LogoutHandlerError(e as HandlerErrorCause);
@@ -88,13 +89,15 @@ function refusal(config: Config, req: Request): Response | undefined {
 /**
  * Whether the request came from the app's own pages, or from no browser at all.
  *
- * A browser's `Sec-Fetch-Site` answers for any host the app is served on, and still does when the page's referrer
- * policy makes the browser send `Origin: null`. A browser without it is held to `Origin`, which must be the request's
- * own origin (as login allows: preview deployments, other hosts) or the configured base URL's.
+ * A browser's `Sec-Fetch-Site` settles a same-origin or cross-site request for any host the app is served on, and
+ * still does when the page's referrer policy makes the browser send `Origin: null`. Otherwise (a same-site page, or
+ * a browser without fetch metadata) `Origin` must be the request's own origin (as login allows: preview
+ * deployments, other hosts) or the configured base URL's.
  */
 function fromOwnPage(config: Config, req: Request): boolean {
   const site = req.headers.get('sec-fetch-site');
-  if (site !== null) return site === 'same-origin' || site === 'none';
+  if (site === 'same-origin' || site === 'none') return true;
+  if (site === 'cross-site') return false;
 
   const origin = req.headers.get('origin');
   return (
@@ -110,15 +113,18 @@ const PROVIDER_DEADLINE_MS = 5_000;
 async function handler<UserClaims extends Claims>(
   { config }: MondoInstance,
   sessionCache: SessionStoreInterface<UserClaims>,
+  requestOrigin: string,
   options?: LogoutOptions,
   requestReturnTo?: string,
 ): Promise<Response> {
+  // Relative to the host the user logged out on, as login does (preview deployments, other hosts).
   const registeredReturnURL = pathOrURLToURL(
     config,
     options?.returnTo || config.routes.postLogoutRedirect,
+    requestOrigin,
   );
   const returnURL = requestReturnTo
-    ? pathOrURLToURL(config, requestReturnTo)
+    ? pathOrURLToURL(config, requestReturnTo, requestOrigin)
     : registeredReturnURL;
 
   // An expired session's tokens may still be valid at the provider.
@@ -155,13 +161,17 @@ async function handler<UserClaims extends Claims>(
     }
 
     const idToken = session?.authentication?.idToken;
-    return redirect(
-      oidc.buildEndSessionUrl(provider, {
+    let endSessionURL: URL;
+    try {
+      endSessionURL = oidc.buildEndSessionUrl(provider, {
         ...(idToken && { id_token_hint: idToken }),
         post_logout_redirect_uri: registeredReturnURL.href,
-      }),
-      303,
-    );
+      });
+    } catch {
+      // An endpoint openid-client won't use, such as http:// off localhost.
+      return redirect(returnURL, 303);
+    }
+    return redirect(endSessionURL, 303);
   } finally {
     deadline.clear();
   }
@@ -184,13 +194,12 @@ function startDeadline(ms: number) {
 }
 
 /**
- * Resolves a request's `returnTo` query value, untrusted input that must resolve to the configured application
- * origin.
+ * Resolves a request's `returnTo` query value, untrusted input that must resolve to the request's own origin.
  */
 const safeReturnTo = (
-  config: Config,
+  requestOrigin: string,
   dangerousReturnTo: string | null,
 ): string | undefined =>
   dangerousReturnTo
-    ? toSafeRedirect(dangerousReturnTo, new URL(config.baseURL))
+    ? toSafeRedirect(dangerousReturnTo, new URL(requestOrigin))
     : undefined;

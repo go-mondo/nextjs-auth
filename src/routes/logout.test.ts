@@ -101,13 +101,49 @@ describe('logoutHandlerFactory', () => {
   });
 
   // A preview deployment or another of the app's hosts, as login allows.
-  it("takes a post from the page of the request's own host", async () => {
+  it("takes a post from the page of the request's own host, returning to that host", async () => {
     const store = mockStore();
 
     const response = await handler()(
-      new Request('https://preview.example.dev/auth/logout', {
+      new Request('https://preview.example.dev/auth/logout?returnTo=/bye', {
         method: 'POST',
         headers: { origin: 'https://preview.example.dev' },
+      }),
+    );
+
+    expect(response.status).toBe(303);
+    expect(store.delete).toHaveBeenCalledTimes(1);
+    expect(response.headers.get('location')).toBe(
+      'https://preview.example.dev/bye',
+    );
+  });
+
+  it("sends a single logout from another host back to that host's registered URI", async () => {
+    mockStore(session({ idToken: 'id-token-1' }));
+
+    const response = await handler({ singleLogOut: true })(
+      new Request('https://preview.example.dev/auth/logout', {
+        method: 'POST',
+      }),
+    );
+
+    const location = new URL(response.headers.get('location') ?? '');
+    expect(location.searchParams.get('post_logout_redirect_uri')).toBe(
+      'https://preview.example.dev/',
+    );
+  });
+
+  // Auth routes on a sibling host of the app's pages.
+  it("takes a same-site post from the base URL's page", async () => {
+    const store = mockStore();
+
+    const response = await handler()(
+      new Request('https://auth.example.com/auth/logout', {
+        method: 'POST',
+        headers: {
+          origin: 'https://app.example.com',
+          'sec-fetch-site': 'same-site',
+        },
       }),
     );
 
@@ -241,6 +277,18 @@ describe('logoutHandlerFactory', () => {
     expect(response.headers.get('location')).toBe(
       'https://app.example.com/settings',
     );
+  });
+
+  it("logs out of the app alone when openid-client refuses the provider's end session endpoint", async () => {
+    mockStore(session({ idToken: 'id-token-1' }));
+    mocks.discoverOIDC.mockResolvedValue(
+      provider(200, { end_session_endpoint: 'http://id.example.com/logout' }),
+    );
+
+    const response = await handler({ singleLogOut: true })(logout());
+
+    expect(response.status).toBe(303);
+    expect(response.headers.get('location')).toBe('https://app.example.com/');
   });
 
   it('logs out of the app alone when the provider cannot be discovered', async () => {

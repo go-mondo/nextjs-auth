@@ -43,6 +43,24 @@ describe('discoverOIDC', () => {
     expect(mocks.discovery).toHaveBeenCalledTimes(1);
   });
 
+  it('discovers again once the discovery is ten minutes old', async () => {
+    vi.useFakeTimers();
+    try {
+      const config = createTestConfig();
+
+      await discoverOIDC(config);
+      vi.advanceTimersByTime(10 * 60 * 1_000 - 1);
+      await discoverOIDC(config);
+      expect(mocks.discovery).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(1);
+      await discoverOIDC(config);
+      expect(mocks.discovery).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('discovers again after a failed discovery', async () => {
     const config = createTestConfig();
     mocks.discovery.mockRejectedValueOnce(new Error('unreachable'));
