@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.1](https://github.com/go-mondo/nextjs-auth/compare/v2.0.0...v2.0.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **session:** split a session part over the cookie limit across cookies ([#34](https://github.com/go-mondo/nextjs-auth/issues/34)) ([dfd54b5](https://github.com/go-mondo/nextjs-auth/commit/dfd54b5c4fcf7a77c42b6215754c56e20dbc5d7e))
+
 ## [2.0.0](https://github.com/go-mondo/nextjs-auth/compare/v1.0.0...v2.0.0) (2026-12-07)
 
 
