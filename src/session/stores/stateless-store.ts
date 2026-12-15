@@ -9,7 +9,12 @@ import type {
   SessionInterface,
 } from '../types';
 import { AbstractSessionStore } from './abstract-store';
-import { SealedCookies, type SealedCookieWrites } from './sealed-cookies';
+import {
+  cookieHeaderBytes,
+  SESSION_COOKIE_HEADER_LIMIT_BYTES,
+  SealedCookies,
+  type SealedCookieWrites,
+} from './sealed-cookies';
 import type { SessionStoreInterface } from './types';
 
 type CookieType = 'Session' | 'Authorization' | 'Authentication';
@@ -98,12 +103,20 @@ export class NewStatelessSessionStore<
       Authentication: authentication,
     };
 
-    const writes = await Promise.all(
-      COOKIE_TYPES.map((type) =>
-        this.sealed.plan(cookies, this.name(type), parts[type]),
-      ),
-    );
-    this.write(cookies, writes.flat());
+    const writes = (
+      await Promise.all(
+        COOKIE_TYPES.map((type) =>
+          this.sealed.plan(cookies, this.name(type), parts[type]),
+        ),
+      )
+    ).flat();
+    const bytes = cookieHeaderBytes(writes);
+    if (bytes > SESSION_COOKIE_HEADER_LIMIT_BYTES) {
+      throw new Error(
+        `The session's cookies need ${bytes} bytes of a request's Cookie header, more than ${SESSION_COOKIE_HEADER_LIMIT_BYTES}.`,
+      );
+    }
+    this.write(cookies, writes);
   }
 
   async _delete(): Promise<void> {

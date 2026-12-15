@@ -142,7 +142,7 @@ describe('standalone auth handler', () => {
     const state = new URL(location).searchParams.get('state');
     assert(state);
     vi.mocked(oidc.authorizationCodeGrant).mockResolvedValueOnce({
-      access_token: 'x'.repeat(8192),
+      access_token: 'x'.repeat(6000),
       token_type: 'bearer',
       id_token: createIdToken(),
       expires_in: 3600,

@@ -6,7 +6,11 @@ import type { CookieStore } from '../../http/cookies';
 import { createTestConfig, testSecret } from '../../test-utils';
 import { Session } from '../model';
 import { epoch } from '../utils';
-import { COOKIE_LIMIT_BYTES, SEAL_TTL_SECONDS } from './sealed-cookies';
+import {
+  COOKIE_LIMIT_BYTES,
+  SEAL_TTL_SECONDS,
+  SESSION_COOKIE_HEADER_LIMIT_BYTES,
+} from './sealed-cookies';
 import {
   NewStatelessSessionStore,
   sessionStoreFactory,
@@ -157,22 +161,44 @@ describe('NewStatelessSessionStore', () => {
     ]);
   });
 
-  it('clears the one cookie, and any pieces past the new count, when a part grows', async () => {
+  it('clears the one cookie, and any pieces past the new count, when a part is split', async () => {
     const jar = new Jar();
     await createStore(jar).set(
-      createSession({ refreshToken: 'r'.repeat(10000) }),
+      createSession({ refreshToken: 'r'.repeat(6000) }),
     );
     jar.set(NAMES.authorization, 'stale');
 
     await createStore(jar).set(
-      createSession({ refreshToken: 'r'.repeat(6000) }),
+      createSession({ refreshToken: 'r'.repeat(3000) }),
     );
 
     expect(jar.has(NAMES.authorization)).toBe(false);
-    expect(jar.has(`${NAMES.authorization}.2`)).toBe(true);
-    expect(jar.has(`${NAMES.authorization}.3`)).toBe(false);
+    expect(jar.has(`${NAMES.authorization}.1`)).toBe(true);
+    expect(jar.has(`${NAMES.authorization}.2`)).toBe(false);
     await expect(createStore(jar).get()).resolves.toMatchObject({
-      authorization: { refreshToken: 'r'.repeat(6000) },
+      authorization: { refreshToken: 'r'.repeat(3000) },
+    });
+  });
+
+  it('reads only the pieces written together when a later write had fewer', async () => {
+    // A response with three pieces lands first, then one with two that never saw the third.
+    const jar = new Jar();
+    await createStore(jar).set(
+      createSession({ refreshToken: 'r'.repeat(6000) }),
+    );
+    const other = new Jar();
+    const shorter = createSession({ refreshToken: 's'.repeat(3000) });
+    await createStore(other).set(shorter);
+    for (const name of other.names()) {
+      jar.set(name, other.get(name)?.value ?? '');
+    }
+    expect(other.has(`${NAMES.authorization}.1`)).toBe(true);
+    expect(other.has(`${NAMES.authorization}.2`)).toBe(false);
+    // A leftover piece that starts with a digit, which once read as the seal's version.
+    jar.set(`${NAMES.authorization}.2`, '7leftover');
+
+    await expect(createStore(jar).get()).resolves.toMatchObject({
+      authorization: shorter.authorization,
     });
   });
 
@@ -192,6 +218,40 @@ describe('NewStatelessSessionStore', () => {
     });
   });
 
+  it('refuses a session whose cookies together pass the Cookie header limit, leaving every cookie as it was', async () => {
+    const jar = new Jar();
+    const before = createSession();
+    await createStore(jar).set(before);
+    jar.writes.length = 0;
+
+    // Four pieces, within the per-part bound, but more than a request's Cookie header should carry.
+    await expect(
+      createStore(jar).set(createSession({ refreshToken: 'r'.repeat(10000) })),
+    ).rejects.toThrow(
+      new RegExp(`more than ${SESSION_COOKIE_HEADER_LIMIT_BYTES}`),
+    );
+
+    expect(jar.writes).toEqual([]);
+    await expect(createStore(jar).get()).resolves.toMatchObject({
+      authorization: before.authorization,
+    });
+  });
+
+  it('keeps a split session within the Cookie header limit', async () => {
+    const jar = new Jar();
+    await createStore(jar).set(
+      createSession({ refreshToken: 'r'.repeat(6000) }),
+    );
+
+    const header = jar
+      .names()
+      .map((name) => `${name}=${jar.get(name)?.value}`)
+      .join('; ');
+    expect(header.length).toBeLessThanOrEqual(
+      SESSION_COOKIE_HEADER_LIMIT_BYTES,
+    );
+  });
+
   it('deletes every cookie and piece of a session', async () => {
     const jar = new Jar();
     await createStore(jar).set(
@@ -202,6 +262,19 @@ describe('NewStatelessSessionStore', () => {
 
     expect(jar.names()).toEqual([]);
     await expect(createStore(jar).get()).resolves.toBeUndefined();
+  });
+
+  it('deletes the pieces past one the browser dropped', async () => {
+    const jar = new Jar();
+    await createStore(jar).set(
+      createSession({ refreshToken: 'r'.repeat(6000) }),
+    );
+    expect(jar.has(`${NAMES.authorization}.2`)).toBe(true);
+    jar.remove(`${NAMES.authorization}.1`);
+
+    await createStore(jar).delete();
+
+    expect(jar.names()).toEqual([]);
   });
 });
 

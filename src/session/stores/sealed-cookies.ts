@@ -10,10 +10,21 @@ export const SEAL_TTL_SECONDS = 14 * 24 * 3600;
 export const COOKIE_LIMIT_BYTES = 4096;
 
 /**
- * The most pieces a sealed value is split into. Ten pieces hold about 40 KB, far past any real session, and the
- * bound keeps a request's `Cookie` header within what servers and CDNs accept.
+ * The most pieces a sealed value is split into, and so how far a read or a clear looks for them. The
+ * {@link SESSION_COOKIE_HEADER_LIMIT_BYTES} budget refuses a session well before any part reaches it.
  */
 export const MAX_PIECES = 10;
+
+/**
+ * The most bytes a session's cookies may take in a request's `Cookie` header, every part and piece together. It's
+ * what three unsplit cookies could already reach, and it leaves room under Node's default 16 KB request header limit
+ * for the rest of a request. A session past it would get every request refused with 431 until its cookies were
+ * cleared by hand, so it's refused when it's written instead.
+ */
+export const SESSION_COOKIE_HEADER_LIMIT_BYTES = 12 * 1024;
+
+/** The first piece leads with the last piece's index and a `.`: one digit, since there are at most 10 pieces. */
+const LAST_INDEX_PREFIX_LENGTH = 2;
 
 /**
  * A sealed value's cookie writes, planned before any is made, so that a value that can't be stored leaves every
@@ -79,9 +90,12 @@ export class SealedCookies {
       ];
     }
 
-    // Each piece's name is as long as the last one's at most, so every piece fits when the last one does.
+    // Each piece's name is as long as the last one's at most, so every piece fits when the last one does. The first
+    // piece also carries the last piece's index, so a read joins only pieces written together.
     const room =
-      COOKIE_LIMIT_BYTES - this.size(piece(name, MAX_PIECES - 1), '');
+      COOKIE_LIMIT_BYTES -
+      this.size(piece(name, MAX_PIECES - 1), '') -
+      LAST_INDEX_PREFIX_LENGTH;
     const pieces: string[] = [];
     for (let start = 0; start < seal.length; start += room) {
       pieces.push(seal.slice(start, start + room));
@@ -91,6 +105,7 @@ export class SealedCookies {
         `The sealed ${name} cookie needs ${pieces.length} cookies of ${COOKIE_LIMIT_BYTES} bytes, more than ${MAX_PIECES}.`,
       );
     }
+    pieces[0] = `${pieces.length - 1}.${pieces[0]}`;
 
     return [
       ...pieces.map(
@@ -119,23 +134,32 @@ export class SealedCookies {
     if (whole) {
       return whole;
     }
-    const held = this.piecesHeld(cookies, name);
-    if (held.length === 0) {
+    // Read only as many pieces as the first one names: pieces past them may be left from another write.
+    const first = /^(\d)\.(.+)$/.exec(cookies.get(piece(name, 0))?.value ?? '');
+    if (!first) {
       return undefined;
     }
-    return held
-      .map((index) => cookies.get(piece(name, index))?.value ?? '')
-      .join('');
+    const values = [first[2] as string];
+    for (let index = 1; index <= Number(first[1]); index++) {
+      const value = cookies.get(piece(name, index))?.value;
+      if (!value) {
+        return undefined;
+      }
+      values.push(value);
+    }
+    return values.join('');
   }
 
-  /** The pieces of `name` that `cookies` holds, from `name.0` up to the first one missing. */
+  /**
+   * The pieces of `name` that `cookies` holds, every one from `name.0` to the last possible: a piece the browser
+   * dropped leaves a gap, and the pieces past it still have to be cleared.
+   */
   private piecesHeld(cookies: CookieStore, name: string): number[] {
     const held: number[] = [];
     for (let index = 0; index < MAX_PIECES; index++) {
-      if (!cookies.get(piece(name, index))?.value) {
-        break;
+      if (cookies.get(piece(name, index))?.value) {
+        held.push(index);
       }
-      held.push(index);
     }
     return held;
   }
@@ -151,4 +175,14 @@ export class SealedCookies {
 
 function piece(name: string, index: number): string {
   return `${name}.${index}`;
+}
+
+/** The bytes that `writes` add to a request's `Cookie` header once a browser holds them: `name=value`, `; ` apart. */
+export function cookieHeaderBytes(writes: SealedCookieWrites): number {
+  const held = writes.filter(([, value]) => value !== '');
+  return held.reduce(
+    (total, [name, value], index) =>
+      total + (index > 0 ? 2 : 0) + name.length + 1 + value.length,
+    0,
+  );
 }

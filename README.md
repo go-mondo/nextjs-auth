@@ -583,8 +583,13 @@ A browser keeps cookies of at most 4,096 bytes. A part whose seal doesn't fit,
 usually `Authorization` when the access token lists many granted scopes, is
 split across numbered cookies (`__Host-Mondo.Authorization.0`, `.1`, and so on)
 and joined again when it's read. When it shrinks back to one cookie, or the
-session ends, the pieces are cleared. A part needing more than 10 cookies is
-refused, and sign-in fails without changing the session.
+session ends, the pieces are cleared. A session whose cookies together would
+take more than 12 KB of a request's `Cookie` header is refused, and sign-in
+fails without changing the session: past that, servers start refusing every
+request until the cookies are cleared. Node's default request header limit is
+16 KB. nginx keeps each request header line within 8 KB by default, so behind
+nginx raise `large_client_header_buffers` (and `proxy_buffer_size` for the
+`Set-Cookie` headers on the way back) if sessions are split.
 
 Cookies are HTTP-only by default. The default names use the `__Host-` prefix,
 which requires secure, host-only cookies with `Path=/`. If you need domain-wide
