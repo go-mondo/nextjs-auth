@@ -579,6 +579,13 @@ This keeps the session stateless and tamper-proof while avoiding a server-side
 session database. Login transaction verification is stored in
 `__Host-Mondo.Verification`.
 
+A browser keeps cookies of at most 4,096 bytes. A part whose seal doesn't fit,
+usually `Authorization` when the access token lists many granted scopes, is
+split across numbered cookies (`__Host-Mondo.Authorization.0`, `.1`, and so on)
+and joined again when it's read. When it shrinks back to one cookie, or the
+session ends, the pieces are cleared. A part needing more than 10 cookies is
+refused, and sign-in fails without changing the session.
+
 Cookies are HTTP-only by default. The default names use the `__Host-` prefix,
 which requires secure, host-only cookies with `Path=/`. If you need domain-wide
 cookies for subdomains, configure non-`__Host-` names such as `__Secure-Mondo`

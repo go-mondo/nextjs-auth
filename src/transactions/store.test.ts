@@ -63,21 +63,10 @@ describe('TransactionStore', () => {
   });
 
   it('clears session cookies before saving verification data', async () => {
-    const cookies = [
-      createCookie(),
-      createCookie(),
-      createCookie(),
-      createCookie(),
-    ];
-    mocks.getIronSession
-      .mockResolvedValueOnce(cookies[0])
-      .mockResolvedValueOnce(cookies[1])
-      .mockResolvedValueOnce(cookies[2])
-      .mockResolvedValueOnce(cookies[3]);
-    const store = transactionStoreFactory(
-      createTestConfig(),
-      createCookieStore(),
-    );
+    const cookie = createCookie();
+    mocks.getIronSession.mockResolvedValueOnce(cookie);
+    const cookieStore = createCookieStore();
+    const store = transactionStoreFactory(createTestConfig(), cookieStore);
 
     await store.save({
       code_verifier: 'verifier',
@@ -85,17 +74,25 @@ describe('TransactionStore', () => {
       state: 'state',
     });
 
-    expect(cookies[0]!.destroy).toHaveBeenCalledTimes(1);
-    expect(cookies[1]!.destroy).toHaveBeenCalledTimes(1);
-    expect(cookies[2]!.destroy).toHaveBeenCalledTimes(1);
-    expect(cookies[3]).toMatchObject({
+    expect(
+      cookieStore.set.mock.calls.map(([name, value, options]) => [
+        name,
+        value,
+        options?.maxAge,
+      ]),
+    ).toEqual([
+      ['__Host-Mondo.Session', '', 0],
+      ['__Host-Mondo.Authorization', '', 0],
+      ['__Host-Mondo.Authentication', '', 0],
+    ]);
+    expect(cookie).toMatchObject({
       code_verifier: 'verifier',
       nonce: 'nonce',
       state: 'state',
     });
-    expect(cookies[3]!.save).toHaveBeenCalledTimes(1);
-    expect(cookies[0]!.destroy.mock.invocationCallOrder[0]).toBeLessThan(
-      cookies[3]!.save.mock.invocationCallOrder[0]!,
+    expect(cookie.save).toHaveBeenCalledTimes(1);
+    expect(cookieStore.set.mock.invocationCallOrder[0]).toBeLessThan(
+      cookie.save.mock.invocationCallOrder[0]!,
     );
   });
 
@@ -149,6 +146,8 @@ function createCookie(values: Record<string, unknown> = {}) {
 function createCookieStore() {
   return {
     get: vi.fn(),
-    set: vi.fn(),
+    set: vi.fn<
+      (name: string, value: string, options?: { maxAge?: number }) => void
+    >(),
   };
 }
