@@ -1,0 +1,188 @@
+import { type SerializeOptions, serialize } from 'cookie';
+import { sealData, unsealData } from 'iron-session';
+import type { Secrets } from '../../crypto/secrets';
+import type { CookieStore } from '../../http/cookies';
+
+/** How long a seal is valid: `iron-session`'s default, which these cookies have always used. */
+export const SEAL_TTL_SECONDS = 14 * 24 * 3600;
+
+/** A browser keeps a cookie of at most this many bytes, name, value and attributes together (RFC 6265 §6.1). */
+export const COOKIE_LIMIT_BYTES = 4096;
+
+/**
+ * The most pieces a sealed value is split into, and so how far a read or a clear looks for them. The
+ * {@link SESSION_COOKIE_HEADER_LIMIT_BYTES} budget refuses a session well before any part reaches it.
+ */
+export const MAX_PIECES = 10;
+
+/**
+ * The most bytes a session's cookies may take in a request's `Cookie` header, every part and piece together. It's
+ * what three unsplit cookies could already reach, and it leaves room under Node's default 16 KB request header limit
+ * for the rest of a request. A session past it would get every request refused with 431 until its cookies were
+ * cleared by hand, so it's refused when it's written instead.
+ */
+export const SESSION_COOKIE_HEADER_LIMIT_BYTES = 12 * 1024;
+
+/** The first piece leads with the last piece's index and a `.`: one digit, since there are at most 10 pieces. */
+const LAST_INDEX_PREFIX_LENGTH = 2;
+
+/**
+ * A sealed value's cookie writes, planned before any is made, so that a value that can't be stored leaves every
+ * cookie as it was.
+ */
+export type SealedCookieWrites = Array<
+  [name: string, value: string, options: SerializeOptions]
+>;
+
+/**
+ * Cookies sealed as `iron-session` seals them, under `name` when the seal fits in one cookie and otherwise split
+ * across `name.0`, `name.1` and so on (#33). A value that fits is written exactly as `iron-session` wrote it, so
+ * cookies already out keep reading.
+ */
+export class SealedCookies {
+  private readonly options: SerializeOptions;
+
+  constructor(
+    private readonly secrets: Secrets,
+    options: SerializeOptions,
+  ) {
+    // `iron-session`'s own expiry, a minute short of the seal's, unless the caller set one.
+    this.options = {
+      maxAge: SEAL_TTL_SECONDS - 60,
+      ...options,
+      httpOnly: true,
+    };
+  }
+
+  /** The value sealed under `name`, or `undefined` when there's none or its seal is bad or expired. */
+  async read<T>(cookies: CookieStore, name: string): Promise<T | undefined> {
+    const seal = this.sealFrom(cookies, name);
+    if (!seal) {
+      return undefined;
+    }
+    const { data } = await unsealData<{ data?: T }>(seal, {
+      password: this.secrets,
+      ttl: SEAL_TTL_SECONDS,
+    });
+    return data ?? undefined;
+  }
+
+  /**
+   * The writes that store `data` under `name`, clearing whichever form `cookies` holds that they don't use.
+   *
+   * @throws When the seal needs more than {@link MAX_PIECES} cookies.
+   */
+  async plan(
+    cookies: CookieStore,
+    name: string,
+    data: unknown,
+  ): Promise<SealedCookieWrites> {
+    const seal = await sealData(
+      { data },
+      { password: this.secrets, ttl: SEAL_TTL_SECONDS },
+    );
+    const held = this.piecesHeld(cookies, name);
+
+    if (this.size(name, seal) <= COOKIE_LIMIT_BYTES) {
+      return [
+        [name, seal, this.options],
+        ...this.clearing(held.map((index) => piece(name, index))),
+      ];
+    }
+
+    // Each piece's name is as long as the last one's at most, so every piece fits when the last one does. The first
+    // piece also carries the last piece's index, so a read joins only pieces written together.
+    const room =
+      COOKIE_LIMIT_BYTES -
+      this.size(piece(name, MAX_PIECES - 1), '') -
+      LAST_INDEX_PREFIX_LENGTH;
+    const pieces: string[] = [];
+    for (let start = 0; start < seal.length; start += room) {
+      pieces.push(seal.slice(start, start + room));
+    }
+    if (pieces.length > MAX_PIECES) {
+      throw new Error(
+        `The sealed ${name} cookie needs ${pieces.length} cookies of ${COOKIE_LIMIT_BYTES} bytes, more than ${MAX_PIECES}.`,
+      );
+    }
+    pieces[0] = `${pieces.length - 1}.${pieces[0]}`;
+
+    return [
+      ...pieces.map(
+        (value, index) =>
+          [piece(name, index), value, this.options] as SealedCookieWrites[0],
+      ),
+      ...this.clearing([
+        ...(cookies.get(name) ? [name] : []),
+        ...held
+          .filter((index) => index >= pieces.length)
+          .map((index) => piece(name, index)),
+      ]),
+    ];
+  }
+
+  /** The writes that clear `name` and every piece of it. */
+  clear(cookies: CookieStore, name: string): SealedCookieWrites {
+    return this.clearing([
+      name,
+      ...this.piecesHeld(cookies, name).map((index) => piece(name, index)),
+    ]);
+  }
+
+  private sealFrom(cookies: CookieStore, name: string): string | undefined {
+    const whole = cookies.get(name)?.value;
+    if (whole) {
+      return whole;
+    }
+    // Read only as many pieces as the first one names: pieces past them may be left from another write.
+    const first = /^(\d)\.(.+)$/.exec(cookies.get(piece(name, 0))?.value ?? '');
+    if (!first) {
+      return undefined;
+    }
+    const values = [first[2] as string];
+    for (let index = 1; index <= Number(first[1]); index++) {
+      const value = cookies.get(piece(name, index))?.value;
+      if (!value) {
+        return undefined;
+      }
+      values.push(value);
+    }
+    return values.join('');
+  }
+
+  /**
+   * The pieces of `name` that `cookies` holds, every one from `name.0` to the last possible: a piece the browser
+   * dropped leaves a gap, and the pieces past it still have to be cleared.
+   */
+  private piecesHeld(cookies: CookieStore, name: string): number[] {
+    const held: number[] = [];
+    for (let index = 0; index < MAX_PIECES; index++) {
+      if (cookies.get(piece(name, index))?.value) {
+        held.push(index);
+      }
+    }
+    return held;
+  }
+
+  private clearing(names: string[]): SealedCookieWrites {
+    return names.map((name) => [name, '', { ...this.options, maxAge: 0 }]);
+  }
+
+  private size(name: string, value: string): number {
+    return serialize(name, value, this.options).length;
+  }
+}
+
+function piece(name: string, index: number): string {
+  return `${name}.${index}`;
+}
+
+/** The bytes that `writes` add to a request's `Cookie` header once a browser holds them: `name=value`, `; ` apart. */
+export function cookieHeaderBytes(writes: SealedCookieWrites): number {
+  const held = writes.filter(([, value]) => value !== '');
+  return held.reduce(
+    (total, [name, value], index) =>
+      total + (index > 0 ? 2 : 0) + name.length + 1 + value.length,
+    0,
+  );
+}

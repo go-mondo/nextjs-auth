@@ -134,6 +134,29 @@ describe('standalone auth handler', () => {
     expect((await visit('/auth/session')).status).toBe(401);
   });
 
+  it('splits a session part over the cookie limit across cookies, and signs in', async () => {
+    const visit = browser(createAuthHandler(createTestConfig()));
+    const login = await visit('/auth/login');
+    const location = login.headers.get('location');
+    assert(location);
+    const state = new URL(location).searchParams.get('state');
+    assert(state);
+    vi.mocked(oidc.authorizationCodeGrant).mockResolvedValueOnce({
+      access_token: 'x'.repeat(6000),
+      token_type: 'bearer',
+      id_token: createIdToken(),
+      expires_in: 3600,
+    } as Awaited<ReturnType<typeof oidc.authorizationCodeGrant>>);
+    const signedIn = await visit(`/auth/callback?code=accepted&state=${state}`);
+    expect(signedIn.status).toBe(307);
+    const fields = signedIn.headers.getSetCookie();
+    expect(
+      fields.some((field) => field.startsWith('__Host-Mondo.Authorization.1=')),
+    ).toBe(true);
+    for (const field of fields) expect(field.length).toBeLessThanOrEqual(4096);
+    expect((await visit('/auth/session')).status).toBe(200);
+  });
+
   it('publishes only transaction cleanup when a session cookie is too large', async () => {
     const visit = browser(createAuthHandler(createTestConfig()));
     const login = await visit('/auth/login');
@@ -142,7 +165,7 @@ describe('standalone auth handler', () => {
     const state = new URL(location).searchParams.get('state');
     assert(state);
     vi.mocked(oidc.authorizationCodeGrant).mockResolvedValueOnce({
-      access_token: 'x'.repeat(8192),
+      access_token: 'x'.repeat(60000),
       token_type: 'bearer',
       id_token: createIdToken(),
       expires_in: 3600,
