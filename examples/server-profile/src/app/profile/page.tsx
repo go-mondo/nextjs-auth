@@ -1,7 +1,12 @@
+import { redirect } from 'next/navigation';
 import { auth } from '@/lib/auth';
 
 export default async function ProfilePage() {
+  // Always enforce authentication at data access points in addition to proxy.ts.
   const session = await auth.getSession();
+  if (!session) {
+    redirect('/auth/login?returnTo=%2Fprofile');
+  }
 
   return (
     <main style={{ margin: '48px auto', maxWidth: 860, padding: 24 }}>
@@ -16,7 +21,7 @@ export default async function ProfilePage() {
         Rendered on the server
       </p>
       <h1 style={{ fontSize: 40, margin: '12px 0' }}>
-        {session?.user.name ?? session?.user.email ?? 'Signed in user'}
+        {session.user.name ?? session.user.email ?? 'Signed in user'}
       </h1>
       <p style={{ color: '#334155', lineHeight: 1.6 }}>
         These claims came from <code>auth.getSession()</code> in a server
@@ -33,7 +38,7 @@ export default async function ProfilePage() {
           padding: 20,
         }}
       >
-        {JSON.stringify(session?.user, null, 2)}
+        {JSON.stringify(session.user, null, 2)}
       </pre>
     </main>
   );
