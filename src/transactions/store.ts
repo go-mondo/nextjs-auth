@@ -1,4 +1,4 @@
-import { timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { type SerializeOptions, serialize } from 'cookie';
 import { sealData, unsealData } from 'iron-session';
 import type { Config } from '../config/types';
@@ -38,7 +38,7 @@ type TransactionEnvelope = {
   purpose: 'Transaction';
   iss: string;
   cid: string;
-  items: StoredTransaction[];
+  item: StoredTransaction;
 };
 
 export type ConsumeTransactionResult =
@@ -84,9 +84,12 @@ export type TransactionStoreBinding = {
  * Short-lived store for PKCE, nonce, state, response mode, and `returnTo`
  * verification data.
  *
- * Supports bounded concurrent sign-ins (bounded by both entry count and
- * serialized cookie size) and enforces an explicit short lifetime on every
- * pending transaction without clearing an existing session.
+ * Each login transaction is stored in an independently addressed cookie
+ * (`${cookieName}.${txId}`) derived from `state`, so simultaneous login starts
+ * across multiple tabs never overwrite each other's cookies. Sequential starts
+ * prune expired cookies and cap active cookies at
+ * {@link MAX_CONCURRENT_TRANSACTIONS}, and every write is bounded by
+ * {@link COOKIE_LIMIT_BYTES}.
  */
 export class TransactionStore {
   private readonly sealSecrets: Secrets;
@@ -116,17 +119,15 @@ export class TransactionStore {
   }
 
   /**
-   * Saves a short-lived login transaction in the sealed verification cookie,
-   * preserving up to {@link MAX_CONCURRENT_TRANSACTIONS} active concurrent
-   * transactions, pruning expired or oldest entries so the serialized cookie
-   * stays within {@link COOKIE_LIMIT_BYTES}.
+   * Saves a short-lived login transaction in its own sealed verification cookie
+   * (`${cookieName}.${txId}`), pruning expired cookies and expiring the oldest
+   * entries when sequential starts exceed {@link MAX_CONCURRENT_TRANSACTIONS}.
    *
-   * @throws A 400 error if even the newest transaction alone exceeds the browser
-   * cookie size limit.
+   * @throws A 400 error if the serialized transaction cookie exceeds
+   * {@link COOKIE_LIMIT_BYTES}.
    */
   async save(value: AuthVerification): Promise<void> {
     const now = epoch();
-    const existing = await this.loadActiveTransactions(now);
 
     const entry: StoredTransaction = {
       code_verifier: value.code_verifier,
@@ -140,67 +141,113 @@ export class TransactionStore {
       expires_at: value.expires_at ?? now + this.ttl,
     };
 
-    const next = [
-      ...existing.filter((item) => item.state !== entry.state),
-      entry,
-    ].slice(-MAX_CONCURRENT_TRANSACTIONS);
+    const targetName = this.txCookieName(entry.state);
+    const writeOptions: SerializeOptions = {
+      ...this.cookieOptions,
+      httpOnly: true,
+      maxAge: this.ttl,
+    };
 
-    await this.writeEnvelope(next);
+    const envelope: TransactionEnvelope = {
+      v: 1,
+      purpose: 'Transaction',
+      iss: this.issuer,
+      cid: this.clientId,
+      item: entry,
+    };
+
+    const sealed = await sealData(envelope, {
+      password: this.sealSecrets,
+      ttl: this.ttl,
+    });
+
+    const serializedBytes = serialize(targetName, sealed, writeOptions).length;
+    if (serializedBytes > COOKIE_LIMIT_BYTES) {
+      throw Object.assign(
+        new Error(
+          `The login transaction cookie needs ${serializedBytes} bytes, more than the ${COOKIE_LIMIT_BYTES}-byte browser limit.`,
+        ),
+        { status: 400, statusCode: 400 },
+      );
+    }
+
+    // Prune expired cookies and cap sequential active cookies to MAX_CONCURRENT_TRANSACTIONS.
+    const { active, invalidNames } = await this.scanTransactions(now);
+    for (const badName of invalidNames) {
+      if (badName !== targetName) {
+        this.clearCookie(badName);
+      }
+    }
+
+    const otherActive = active
+      .filter((existing) => existing.name !== targetName)
+      .sort((a, b) => a.item.expires_at - b.item.expires_at);
+
+    const overflowCount =
+      otherActive.length - (MAX_CONCURRENT_TRANSACTIONS - 1);
+    for (let index = 0; index < overflowCount; index++) {
+      const oldest = otherActive[index];
+      if (oldest) {
+        this.clearCookie(oldest.name);
+      }
+    }
+
+    this.cookieStore.set(targetName, sealed, writeOptions);
   }
 
   /**
    * Non-destructively checks whether at least one valid, non-expired pending
-   * login transaction is present in the verification cookie.
+   * login transaction is present in the verification cookies.
    */
   async hasActiveTransactions(): Promise<boolean> {
-    const active = await this.loadActiveTransactions(epoch());
+    const { active } = await this.scanTransactions(epoch());
     return active.length > 0;
   }
 
   /**
    * Consumes the pending transaction matching `state`.
    *
-   * - When matched, removes that transaction and keeps any remaining valid
-   *   concurrent transactions (or clears the cookie when none remain).
-   * - When no valid transactions exist, clears any stale cookie and returns
-   *   `missing`.
-   * - When valid transactions exist but none match `state`, retains the active
-   *   entries for unrelated tabs and returns `mismatch`.
+   * - When matched, removes ONLY that transaction's cookie so concurrent tabs
+   *   are unaffected.
+   * - When no valid transactions exist, clears any stale/expired verification
+   *   cookies and returns `missing`.
+   * - When other valid transactions exist but none match `state`, retains those
+   *   active cookies and returns `mismatch`.
    */
   async consume(state: string): Promise<ConsumeTransactionResult> {
     const now = epoch();
-    const active = await this.loadActiveTransactions(now);
+    const targetName = this.txCookieName(state);
+    const rawTarget = this.cookieStore.get(targetName)?.value;
 
-    if (active.length === 0) {
-      this.destroy();
-      return { status: 'missing' };
+    if (rawTarget) {
+      const parsed = await this.unsealTransaction(rawTarget, now);
+      this.clearCookie(targetName);
+      if (parsed && safeEqual(parsed.state, state)) {
+        return {
+          status: 'ok',
+          transaction: toAuthVerification(parsed),
+        };
+      }
     }
 
-    const matchedIndex = active.findIndex((item) =>
-      safeEqual(item.state, state),
-    );
-    if (matchedIndex === -1) {
+    const { active, invalidNames } = await this.scanTransactions(now);
+    for (const badName of invalidNames) {
+      if (badName !== targetName) {
+        this.clearCookie(badName);
+      }
+    }
+
+    const remainingActive = active.filter((entry) => entry.name !== targetName);
+    if (remainingActive.length > 0) {
       return { status: 'mismatch' };
     }
 
-    const matched = active[matchedIndex] as StoredTransaction;
-    const remaining = active.filter((_, index) => index !== matchedIndex);
-
-    if (remaining.length > 0) {
-      await this.writeEnvelope(remaining);
-    } else {
-      this.destroy();
-    }
-
-    return {
-      status: 'ok',
-      transaction: toAuthVerification(matched),
-    };
+    return { status: 'missing' };
   }
 
   /**
-   * Reads and consumes the most recent active transaction (or the transaction
-   * matching `state` when supplied).
+   * Reads and consumes the transaction matching `state`, or the most recent
+   * active transaction when `state` is omitted.
    */
   async read(state?: string): Promise<AuthVerification | undefined> {
     if (state !== undefined) {
@@ -209,30 +256,88 @@ export class TransactionStore {
     }
 
     const now = epoch();
-    const active = await this.loadActiveTransactions(now);
-    this.destroy();
-
-    const latest = active.at(-1);
-    return latest ? toAuthVerification(latest) : undefined;
-  }
-
-  /** Clears the transaction verification cookie. */
-  destroy(): void {
-    this.cookieStore.set(this.cookieName, '', {
-      ...this.cookieOptions,
-      httpOnly: true,
-      maxAge: 0,
-    });
-  }
-
-  private async loadActiveTransactions(
-    now: number,
-  ): Promise<StoredTransaction[]> {
-    const raw = this.cookieStore.get(this.cookieName)?.value;
-    if (!raw) {
-      return [];
+    const { active, invalidNames } = await this.scanTransactions(now);
+    for (const badName of invalidNames) {
+      this.clearCookie(badName);
     }
 
+    if (active.length === 0) {
+      return undefined;
+    }
+
+    active.sort((a, b) => a.item.expires_at - b.item.expires_at);
+    const latest = active.at(-1);
+    if (!latest) {
+      return undefined;
+    }
+
+    this.clearCookie(latest.name);
+    return toAuthVerification(latest.item);
+  }
+
+  /** Clears all verification cookies (both addressed and base name). */
+  destroy(): void {
+    const names = new Set<string>([this.cookieName]);
+    for (const { name } of this.getCandidateCookies()) {
+      names.add(name);
+    }
+    for (const name of names) {
+      this.clearCookie(name);
+    }
+  }
+
+  private txCookieName(state: string): string {
+    const id = createHash('sha256').update(state).digest('hex').slice(0, 12);
+    return `${this.cookieName}.${id}`;
+  }
+
+  private getCandidateCookies(): Array<{ name: string; value: string }> {
+    const prefix = `${this.cookieName}.`;
+
+    if (typeof this.cookieStore.getAll === 'function') {
+      return this.cookieStore
+        .getAll()
+        .filter(
+          (entry) =>
+            entry.value.length > 0 &&
+            (entry.name === this.cookieName || entry.name.startsWith(prefix)),
+        );
+    }
+
+    const base = this.cookieStore.get(this.cookieName);
+    return base?.value ? [base] : [];
+  }
+
+  private async scanTransactions(now: number): Promise<{
+    active: Array<{ name: string; item: StoredTransaction }>;
+    invalidNames: string[];
+  }> {
+    const candidates = this.getCandidateCookies();
+    const active: Array<{ name: string; item: StoredTransaction }> = [];
+    const invalidNames: string[] = [];
+
+    const results = await Promise.all(
+      candidates.map(async (entry) => ({
+        name: entry.name,
+        item: await this.unsealTransaction(entry.value, now),
+      })),
+    );
+
+    for (const result of results) {
+      if (result.item) {
+        active.push({ name: result.name, item: result.item });
+      } else {
+        invalidNames.push(result.name);
+      }
+    }
+
+    return { active, invalidNames };
+  }
+
+  private async unsealTransaction(
+    raw: string,
+    now: number,
+  ): Promise<StoredTransaction | undefined> {
     try {
       const envelope = await unsealData<TransactionEnvelope>(raw, {
         password: this.unsealSecrets,
@@ -244,74 +349,38 @@ export class TransactionStore {
         envelope.purpose !== 'Transaction' ||
         envelope.iss !== this.issuer ||
         envelope.cid !== this.clientId ||
-        !Array.isArray(envelope.items)
+        !envelope.item
       ) {
-        return [];
+        return undefined;
       }
 
-      return envelope.items.filter(
-        (item): item is StoredTransaction =>
-          Boolean(item) &&
-          typeof item.code_verifier === 'string' &&
-          item.code_verifier.length > 0 &&
-          typeof item.nonce === 'string' &&
-          item.nonce.length > 0 &&
-          typeof item.state === 'string' &&
-          item.state.length > 0 &&
-          typeof item.expires_at === 'number' &&
-          Number.isFinite(item.expires_at) &&
-          item.expires_at > now,
-      );
+      const item = envelope.item;
+      if (
+        typeof item.code_verifier !== 'string' ||
+        item.code_verifier.length === 0 ||
+        typeof item.nonce !== 'string' ||
+        item.nonce.length === 0 ||
+        typeof item.state !== 'string' ||
+        item.state.length === 0 ||
+        typeof item.expires_at !== 'number' ||
+        !Number.isFinite(item.expires_at) ||
+        item.expires_at <= now
+      ) {
+        return undefined;
+      }
+
+      return item;
     } catch {
-      return [];
+      return undefined;
     }
   }
 
-  private async writeEnvelope(items: StoredTransaction[]): Promise<void> {
-    const writeOptions: SerializeOptions = {
+  private clearCookie(name: string): void {
+    this.cookieStore.set(name, '', {
       ...this.cookieOptions,
       httpOnly: true,
-      maxAge: this.ttl,
-    };
-
-    let candidate = [...items];
-    while (candidate.length > 0) {
-      const envelope: TransactionEnvelope = {
-        v: 1,
-        purpose: 'Transaction',
-        iss: this.issuer,
-        cid: this.clientId,
-        items: candidate,
-      };
-
-      const sealed = await sealData(envelope, {
-        password: this.sealSecrets,
-        ttl: this.ttl,
-      });
-
-      const serializedBytes = serialize(
-        this.cookieName,
-        sealed,
-        writeOptions,
-      ).length;
-
-      if (serializedBytes <= COOKIE_LIMIT_BYTES) {
-        this.cookieStore.set(this.cookieName, sealed, writeOptions);
-        return;
-      }
-
-      if (candidate.length === 1) {
-        throw Object.assign(
-          new Error(
-            `The login transaction cookie needs ${serializedBytes} bytes, more than the ${COOKIE_LIMIT_BYTES}-byte browser limit.`,
-          ),
-          { status: 400, statusCode: 400 },
-        );
-      }
-
-      // Drop the oldest pending transaction until the serialized cookie fits.
-      candidate = candidate.slice(1);
-    }
+      maxAge: 0,
+    });
   }
 }
 

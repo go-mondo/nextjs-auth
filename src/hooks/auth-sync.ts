@@ -3,7 +3,8 @@
  *
  * Uses `BroadcastChannel` when available and falls back to `localStorage`
  * `storage` events so logout and identity changes invalidate cached access
- * tokens and user profiles across every open tab on the same origin.
+ * tokens and user profiles across every open tab on the same origin, with
+ * event-nonce deduplication across transports.
  */
 
 export type AuthStateChangeReason = 'logout' | 'identity-change' | 'clear';
@@ -19,16 +20,29 @@ export type AuthStateChangeListener = (event: AuthStateChangeEvent) => void;
 export const AUTH_SYNC_CHANNEL_NAME = 'mondo-auth:state';
 export const AUTH_SYNC_STORAGE_KEY = 'mondo-auth:state-event';
 
+const MAX_SEEN_NONCES = 200;
+
 type StoredSyncPayload = AuthStateChangeEvent & {
   nonce: string;
 };
 
 const listeners = new Set<AuthStateChangeListener>();
+const seenNonces = new Set<string>();
 let channel: BroadcastChannel | undefined;
 let storageListener: ((event: StorageEvent) => void) | undefined;
 let lastTrackedSubject: string | null | undefined;
-let sessionTerminatedNotified = false;
+let terminalTokenFailureLatched = false;
+let latchedSubject: string | null | undefined;
+let observedSignedOutSinceLatch = false;
+let authGeneration = 0;
 let eventCounter = 0;
+
+/**
+ * Monotonic generation incremented on every auth state invalidation event.
+ */
+export function getAuthGeneration(): number {
+  return authGeneration;
+}
 
 /**
  * Subscribes to authentication state invalidation events originating in this
@@ -59,11 +73,19 @@ export function notifyAuthStateChange(
   reason: AuthStateChangeReason = 'logout',
   subject: string | null = null,
 ): void {
+  authGeneration += 1;
+
   if (reason === 'logout') {
+    if (!terminalTokenFailureLatched) {
+      latchedSubject = lastTrackedSubject;
+      observedSignedOutSinceLatch = false;
+    }
     lastTrackedSubject = null;
-    sessionTerminatedNotified = true;
+    terminalTokenFailureLatched = true;
   } else if (reason === 'identity-change') {
-    sessionTerminatedNotified = false;
+    terminalTokenFailureLatched = false;
+    latchedSubject = undefined;
+    observedSignedOutSinceLatch = false;
     if (subject !== undefined) {
       lastTrackedSubject = subject;
     }
@@ -75,11 +97,14 @@ export function notifyAuthStateChange(
     timestamp: Date.now(),
   };
 
+  const nonce = `${event.timestamp}-${++eventCounter}-${Math.random().toString(36).slice(2)}`;
+  recordNonce(nonce);
+
   emitLocal(event);
 
   const payload: StoredSyncPayload = {
     ...event,
-    nonce: `${event.timestamp}-${++eventCounter}-${Math.random().toString(36).slice(2)}`,
+    nonce,
   };
 
   if (typeof BroadcastChannel !== 'undefined') {
@@ -111,30 +136,38 @@ export function notifyAuthStateChange(
  * method="post" onSubmit={onLogoutFormSubmit}>`).
  *
  * Broadcasts a `'logout'` event synchronously before the browser submits the
- * form and follows the 303 redirect, so other open tabs clear cached tokens
- * and profiles immediately. Does not prevent the native form submission.
+ * form and follows the 303 redirect, so other open tabs cancel and clear cached
+ * tokens and profiles without refetching the outgoing account while the POST
+ * is still in flight. Does not prevent the native form submission.
  */
 export function onLogoutFormSubmit(): void {
   notifyAuthStateChange('logout', null);
 }
 
 /**
- * Marks that this tab observed an active authenticated response (e.g., a 200
- * from `/auth/session` or `/auth/access-token`), allowing a subsequent
- * definitive 401 session failure to emit a fresh logout invalidation.
+ * Rearms terminal token-failure notifications after a successful access-token
+ * response. Note that a 200 from `/auth/session` for the same subject does NOT
+ * call this, because a revoked refresh token can coexist with a valid local
+ * session cookie.
  */
-export function markSessionActive(): void {
-  sessionTerminatedNotified = false;
+export function markTokenAcquired(): void {
+  terminalTokenFailureLatched = false;
+  latchedSubject = undefined;
+  observedSignedOutSinceLatch = false;
 }
 
 /**
- * Broadcasts a deduplicated `'logout'` invalidation when a route returns a
- * definitive session-termination failure (such as `401 ERR_MISSING_SESSION` or
- * `401 ERR_INVALID_REFRESH_TOKEN`), even for token-only clients that never
+ * Broadcasts a latched `'logout'` invalidation when a route returns a
+ * definitive session or refresh-token failure (such as `401 ERR_MISSING_SESSION`
+ * or `401 ERR_INVALID_REFRESH_TOKEN`), even for token-only clients that never
  * loaded a user profile.
+ *
+ * Stays latched until either a token is successfully acquired or a genuine
+ * session transition occurs, preventing refetch loops when a revoked refresh
+ * token coexists with a valid local session cookie.
  */
 export function notifySessionTerminated(): void {
-  if (sessionTerminatedNotified && lastTrackedSubject === null) {
+  if (terminalTokenFailureLatched) {
     return;
   }
 
@@ -150,26 +183,53 @@ export function trackUserSubject(subject: string | null | undefined): void {
   const normalized =
     typeof subject === 'string' && subject.length > 0 ? subject : null;
 
-  if (normalized !== null) {
-    sessionTerminatedNotified = false;
+  if (normalized === null) {
+    if (lastTrackedSubject !== undefined && lastTrackedSubject !== null) {
+      lastTrackedSubject = null;
+      notifySessionTerminated();
+    } else {
+      lastTrackedSubject = null;
+    }
+    if (terminalTokenFailureLatched) {
+      observedSignedOutSinceLatch = true;
+    }
+    return;
   }
 
-  if (lastTrackedSubject === undefined) {
+  if (terminalTokenFailureLatched) {
+    if (observedSignedOutSinceLatch) {
+      terminalTokenFailureLatched = false;
+      latchedSubject = undefined;
+      observedSignedOutSinceLatch = false;
+      lastTrackedSubject = normalized;
+      return;
+    }
+
+    if (latchedSubject === undefined || latchedSubject === null) {
+      latchedSubject = normalized;
+      lastTrackedSubject = normalized;
+      return;
+    }
+
+    if (normalized === latchedSubject) {
+      lastTrackedSubject = normalized;
+      return;
+    }
+
+    terminalTokenFailureLatched = false;
+    latchedSubject = undefined;
+    observedSignedOutSinceLatch = false;
+    lastTrackedSubject = normalized;
+    notifyAuthStateChange('identity-change', normalized);
+    return;
+  }
+
+  if (lastTrackedSubject === undefined || lastTrackedSubject === null) {
     lastTrackedSubject = normalized;
     return;
   }
 
-  if (lastTrackedSubject !== null && normalized === null) {
-    lastTrackedSubject = null;
-    notifySessionTerminated();
-    return;
-  }
-
-  if (
-    lastTrackedSubject !== null &&
-    normalized !== null &&
-    lastTrackedSubject !== normalized
-  ) {
+  if (lastTrackedSubject !== normalized) {
     lastTrackedSubject = normalized;
     notifyAuthStateChange('identity-change', normalized);
     return;
@@ -183,7 +243,24 @@ export function trackUserSubject(subject: string | null | undefined): void {
  */
 export function resetTrackedUserSubject(): void {
   lastTrackedSubject = undefined;
-  sessionTerminatedNotified = false;
+  terminalTokenFailureLatched = false;
+  latchedSubject = undefined;
+  observedSignedOutSinceLatch = false;
+  seenNonces.clear();
+}
+
+function recordNonce(nonce: string): boolean {
+  if (seenNonces.has(nonce)) {
+    return false;
+  }
+  seenNonces.add(nonce);
+  if (seenNonces.size > MAX_SEEN_NONCES) {
+    const oldest = seenNonces.values().next().value;
+    if (oldest !== undefined) {
+      seenNonces.delete(oldest);
+    }
+  }
+  return true;
 }
 
 function emitLocal(event: AuthStateChangeEvent): void {
@@ -196,16 +273,27 @@ function emitLocal(event: AuthStateChangeEvent): void {
   }
 }
 
+function handleRemotePayload(raw: unknown): void {
+  const parsed = parseSyncPayload(raw);
+  if (!parsed) {
+    return;
+  }
+
+  if (parsed.nonce && !recordNonce(parsed.nonce)) {
+    return;
+  }
+
+  authGeneration += 1;
+  applyRemoteSubject(parsed.event);
+  emitLocal(parsed.event);
+}
+
 function attachCrossTabListeners(): void {
   if (!channel && typeof BroadcastChannel !== 'undefined') {
     try {
       channel = new BroadcastChannel(AUTH_SYNC_CHANNEL_NAME);
       channel.onmessage = (messageEvent: MessageEvent<unknown>) => {
-        const parsed = parseSyncEvent(messageEvent.data);
-        if (parsed) {
-          applyRemoteSubject(parsed);
-          emitLocal(parsed);
-        }
+        handleRemotePayload(messageEvent.data);
       };
     } catch {
       channel = undefined;
@@ -226,11 +314,7 @@ function attachCrossTabListeners(): void {
       }
 
       try {
-        const parsed = parseSyncEvent(JSON.parse(storageEvent.newValue));
-        if (parsed) {
-          applyRemoteSubject(parsed);
-          emitLocal(parsed);
-        }
+        handleRemotePayload(JSON.parse(storageEvent.newValue));
       } catch {
         // Ignore malformed storage entries.
       }
@@ -261,15 +345,23 @@ function detachCrossTabListeners(): void {
 
 function applyRemoteSubject(event: AuthStateChangeEvent): void {
   if (event.reason === 'logout') {
+    if (!terminalTokenFailureLatched) {
+      latchedSubject = lastTrackedSubject;
+      observedSignedOutSinceLatch = false;
+    }
     lastTrackedSubject = null;
-    sessionTerminatedNotified = true;
+    terminalTokenFailureLatched = true;
   } else if (event.reason === 'identity-change') {
+    terminalTokenFailureLatched = false;
+    latchedSubject = undefined;
+    observedSignedOutSinceLatch = false;
     lastTrackedSubject = event.subject ?? null;
-    sessionTerminatedNotified = false;
   }
 }
 
-function parseSyncEvent(value: unknown): AuthStateChangeEvent | undefined {
+function parseSyncPayload(
+  value: unknown,
+): { event: AuthStateChangeEvent; nonce?: string } | undefined {
   if (!value || typeof value !== 'object') {
     return undefined;
   }
@@ -284,15 +376,18 @@ function parseSyncEvent(value: unknown): AuthStateChangeEvent | undefined {
   }
 
   return {
-    reason: candidate.reason,
-    subject:
-      typeof candidate.subject === 'string' || candidate.subject === null
-        ? candidate.subject
-        : undefined,
-    timestamp:
-      typeof candidate.timestamp === 'number' &&
-      Number.isFinite(candidate.timestamp)
-        ? candidate.timestamp
-        : Date.now(),
+    event: {
+      reason: candidate.reason,
+      subject:
+        typeof candidate.subject === 'string' || candidate.subject === null
+          ? candidate.subject
+          : undefined,
+      timestamp:
+        typeof candidate.timestamp === 'number' &&
+        Number.isFinite(candidate.timestamp)
+          ? candidate.timestamp
+          : Date.now(),
+    },
+    nonce: typeof candidate.nonce === 'string' ? candidate.nonce : undefined,
   };
 }

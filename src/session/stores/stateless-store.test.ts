@@ -41,7 +41,7 @@ describe('NewStatelessSessionStore', () => {
       NAMES.authorization,
       NAMES.authentication,
     ]);
-    for (const write of jar.writes) {
+    for (const write of jar.writes.filter((entry) => entry.value !== '')) {
       expect(write.options).toMatchObject({
         httpOnly: true,
         path: '/',
@@ -282,13 +282,19 @@ describe('NewStatelessSessionStore', () => {
     );
     expect(
       jar.writes
-        .filter((write) => write.options?.maxAge === 0)
+        .filter(
+          (write) =>
+            write.options?.maxAge === 0 &&
+            write.name.startsWith(`${NAMES.authorization}.`),
+        )
         .map((write) => write.name),
-    ).toEqual([
-      `${NAMES.authorization}.0`,
-      `${NAMES.authorization}.1`,
-      `${NAMES.authorization}.2`,
-    ]);
+    ).toEqual(
+      expect.arrayContaining([
+        `${NAMES.authorization}.0`,
+        `${NAMES.authorization}.1`,
+        `${NAMES.authorization}.2`,
+      ]),
+    );
   });
 
   it('clears the one cookie, and any pieces past the new count, when a part is split', async () => {
@@ -433,6 +439,62 @@ describe('NewStatelessSessionStore', () => {
     expect(browserJar.has(NAMES.authorization)).toBe(false);
     await expect(createStore(browserJar).get()).resolves.toMatchObject({
       authorization: { refreshToken: 'r'.repeat(6000) },
+    });
+  });
+
+  it('expires unseen numbered cookies when a cross-site form_post replacement shrinks from chunks to a whole cookie or fewer chunks', async () => {
+    // Login 1 wrote a 3-chunk Authorization (`.0`, `.1`, `.2`) into the browser jar.
+    const browserJar = new Jar();
+    await createStore(browserJar).set(
+      createSession({ refreshToken: 'a'.repeat(6000) }),
+    );
+    expect(browserJar.has(`${NAMES.authorization}.0`)).toBe(true);
+    expect(browserJar.has(`${NAMES.authorization}.1`)).toBe(true);
+    expect(browserJar.has(`${NAMES.authorization}.2`)).toBe(true);
+
+    // Case 1: Split-to-whole replacement during cross-site `form_post` (callback sees empty jar).
+    const splitToWholeCallback = new Jar();
+    await createStore(splitToWholeCallback).set(
+      createSession({ refreshToken: 'short-new-token' }),
+    );
+    for (const write of splitToWholeCallback.writes) {
+      browserJar.set(write.name, write.value, write.options);
+    }
+
+    expect(browserJar.has(NAMES.authorization)).toBe(true);
+    expect(browserJar.has(`${NAMES.authorization}.0`)).toBe(false);
+    expect(browserJar.has(`${NAMES.authorization}.1`)).toBe(false);
+    expect(browserJar.has(`${NAMES.authorization}.2`)).toBe(false);
+    const cookieHeaderAfterWhole = browserJar
+      .names()
+      .map((name) => `${name}=${browserJar.get(name)?.value}`)
+      .join('; ');
+    expect(cookieHeaderAfterWhole.length).toBeLessThanOrEqual(
+      SESSION_COOKIE_HEADER_LIMIT_BYTES,
+    );
+    await expect(createStore(browserJar).get()).resolves.toMatchObject({
+      authorization: { refreshToken: 'short-new-token' },
+    });
+
+    // Case 2: Fewer-chunks transition (3 chunks -> 2 chunks) during cross-site `form_post`.
+    await createStore(browserJar).set(
+      createSession({ refreshToken: 'b'.repeat(6000) }),
+    );
+    expect(browserJar.has(`${NAMES.authorization}.2`)).toBe(true);
+
+    const fewerChunksCallback = new Jar();
+    await createStore(fewerChunksCallback).set(
+      createSession({ refreshToken: 'c'.repeat(3000) }),
+    );
+    for (const write of fewerChunksCallback.writes) {
+      browserJar.set(write.name, write.value, write.options);
+    }
+
+    expect(browserJar.has(`${NAMES.authorization}.0`)).toBe(true);
+    expect(browserJar.has(`${NAMES.authorization}.1`)).toBe(true);
+    expect(browserJar.has(`${NAMES.authorization}.2`)).toBe(false);
+    await expect(createStore(browserJar).get()).resolves.toMatchObject({
+      authorization: { refreshToken: 'c'.repeat(3000) },
     });
   });
 

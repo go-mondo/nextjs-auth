@@ -83,7 +83,11 @@ describe('standalone auth handler', () => {
     });
     expect(callback.status).toBe(303);
     expect(callback.headers.get('location')).toBe(`${origin}/apps/123`);
-    expect(callback.headers.getSetCookie()).toHaveLength(4);
+    // 3 active session cookies + 1 cleared transaction cookie + unseen chunk clears
+    const activeCallbackCookies = callback.headers
+      .getSetCookie()
+      .filter((cookie) => !cookie.includes('Max-Age=0'));
+    expect(activeCallbackCookies).toHaveLength(3);
 
     const session = await visit('/auth/session');
     expect(Object.keys(await session.json()).sort()).toEqual([
@@ -257,7 +261,7 @@ describe('standalone auth handler', () => {
     });
     const fields = failed.headers.getSetCookie();
     expect(fields).toHaveLength(1);
-    expect(fields[0]).toContain('Verification=;');
+    expect(fields[0]).toContain('Verification.');
     expect(fields[0]).toContain('Max-Age=0');
     expect((await visit('/auth/session')).status).toBe(401);
   });

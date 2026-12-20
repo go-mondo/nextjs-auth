@@ -441,8 +441,9 @@ describe('getAccessTokenFactory', () => {
     expect(session.authorization?.accessToken).toBe('expired-token');
   });
 
-  it('treats invalid or NaN token lifetimes as expired and refreshes', async () => {
-    const session = createSession({
+  it('rejects already-expired and invalid-lifetime refresh results (ordinary and resource) while preserving refresh-token rotation', async () => {
+    // 1. Stored session with NaN expiresAt triggers a refresh; invalid expires_in from provider is rejected.
+    const badLifetimeSession = createSession({
       authorization: {
         accessToken: 'bad-lifetime-token',
         expiresAt: Number.NaN,
@@ -450,17 +451,65 @@ describe('getAccessTokenFactory', () => {
         refreshToken: 'refresh-1',
       },
     });
-    mockStore(session);
-    mocks.refreshTokenGrant.mockResolvedValue({
-      access_token: 'fresh-token',
+    const store1 = mockStore(badLifetimeSession);
+    mocks.refreshTokenGrant.mockResolvedValueOnce({
+      access_token: 'invalid-expiry-token',
       expires_in: 'invalid-number',
+      refresh_token: 'refresh-2',
       scope: 'openid',
     });
 
-    const result = await getToken();
-    expect(result.accessToken).toBe('fresh-token');
-    // Invalid expires_in fails closed to 0 (immediately expired)
-    expect(result.expiresAt).toBe(0);
+    await expect(getToken()).rejects.toMatchObject({
+      code: AccessTokenErrorCode.FAILED_REFRESH_GRANT,
+    });
+    expect(store1.set).toHaveBeenCalledWith(badLifetimeSession);
+    expect(badLifetimeSession.authorization?.refreshToken).toBe('refresh-2');
+    expect(badLifetimeSession.authorization?.accessToken).toBe(
+      'bad-lifetime-token',
+    );
+
+    // 2. Forced ordinary refresh returning expires_in: 0 rejects and does NOT overwrite a valid sign-in token.
+    const validSession = createSession({
+      authorization: {
+        accessToken: 'still-valid-sign-in-token',
+        expiresAt: epoch() + 1800,
+        scope: 'openid email',
+        refreshToken: 'refresh-a',
+      },
+    });
+    const store2 = mockStore(validSession);
+    mocks.refreshTokenGrant.mockResolvedValueOnce({
+      access_token: 'expired-on-arrival',
+      expires_in: 0,
+      refresh_token: 'refresh-b',
+      scope: 'openid email',
+    });
+
+    await expect(getToken({ refresh: true })).rejects.toMatchObject({
+      code: AccessTokenErrorCode.FAILED_REFRESH_GRANT,
+    });
+    expect(store2.set).toHaveBeenCalledWith(validSession);
+    expect(validSession.authorization?.accessToken).toBe(
+      'still-valid-sign-in-token',
+    );
+    expect(validSession.authorization?.refreshToken).toBe('refresh-b');
+
+    // 3. Resource grant returning expires_in: 0 rejects while preserving rotated refresh token.
+    const resourceSession = createSession();
+    const store3 = mockStore(resourceSession);
+    mocks.refreshTokenGrant.mockResolvedValueOnce({
+      access_token: 'expired-resource-token',
+      expires_in: 0,
+      refresh_token: 'refresh-resource-rotated',
+    });
+
+    await expect(getToken({ resource: RESOURCE })).rejects.toMatchObject({
+      code: AccessTokenErrorCode.FAILED_REFRESH_GRANT,
+    });
+    expect(store3.set).toHaveBeenCalledWith(resourceSession);
+    expect(resourceSession.authorization?.refreshToken).toBe(
+      'refresh-resource-rotated',
+    );
   });
 });
 

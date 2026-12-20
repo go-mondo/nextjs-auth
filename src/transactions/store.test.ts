@@ -1,6 +1,6 @@
 import { serialize } from 'cookie';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { CookieStore } from '../http/cookies';
+import { type CookieStore, HttpCookieStore } from '../http/cookies';
 import { COOKIE_LIMIT_BYTES } from '../session/stores/sealed-cookies';
 import { createTestConfig } from '../test-utils';
 import {
@@ -38,8 +38,8 @@ describe('TransactionStore', () => {
     expect(jar.get('__Host-Mondo.Session')?.value).toBe(
       'existing-session-cookie',
     );
-    const write = jar.writes.find(
-      (entry) => entry.name === '__Host-Mondo.Verification',
+    const write = jar.writes.find((entry) =>
+      entry.name.startsWith('__Host-Mondo.Verification.'),
     );
     expect(write?.options).toMatchObject({
       httpOnly: true,
@@ -60,8 +60,10 @@ describe('TransactionStore', () => {
         response_mode: 'query',
       }),
     });
-    // Consuming the only transaction clears the verification cookie.
-    expect(jar.get('__Host-Mondo.Verification')).toBeUndefined();
+    // Consuming the only transaction clears its verification cookie.
+    expect(jar.getAll()).toEqual([
+      { name: '__Host-Mondo.Session', value: 'existing-session-cookie' },
+    ]);
   });
 
   it('expires abandoned login transactions once their short TTL elapses', async () => {
@@ -106,14 +108,106 @@ describe('TransactionStore', () => {
       status: 'ok',
       transaction: { state: 'state-2', return_to: '/tab-2' },
     });
-    expect(jar.get('__Host-Mondo.Verification')).toBeDefined();
+    expect(jar.getAll()).toHaveLength(1);
 
-    // Complete tab 1 next; cookie is now destroyed.
+    // Complete tab 1 next; all transaction cookies are now cleared.
     await expect(store.consume('state-1')).resolves.toMatchObject({
       status: 'ok',
       transaction: { state: 'state-1', return_to: '/tab-1' },
     });
-    expect(jar.get('__Host-Mondo.Verification')).toBeUndefined();
+    expect(jar.getAll()).toEqual([]);
+  });
+
+  it('preserves both logins when two tabs start simultaneously from separate empty request snapshots', async () => {
+    const config = createTestConfig();
+
+    // Two concurrent requests both start from an empty browser cookie jar.
+    const res1 = new Response();
+    const res2 = new Response();
+    const store1 = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/login'),
+        res1,
+      ),
+    );
+    const store2 = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/login'),
+        res2,
+      ),
+    );
+
+    await Promise.all([
+      store1.save({
+        code_verifier: 'verifier-tab-1',
+        nonce: 'nonce-tab-1',
+        state: 'state-tab-1',
+        return_to: '/tab-1',
+      }),
+      store2.save({
+        code_verifier: 'verifier-tab-2',
+        nonce: 'nonce-tab-2',
+        state: 'state-tab-2',
+        return_to: '/tab-2',
+      }),
+    ]);
+
+    // Apply BOTH responses' Set-Cookie headers into one browser cookie header.
+    const browserCookies = new Map<string, string>();
+    for (const response of [res1, res2]) {
+      for (const field of response.headers.getSetCookie()) {
+        const pair = field.split(';')[0] ?? '';
+        const eq = pair.indexOf('=');
+        const name = pair.slice(0, eq);
+        const value = pair.slice(eq + 1);
+        if (value) browserCookies.set(name, value);
+        else browserCookies.delete(name);
+      }
+    }
+
+    const cookieHeader = () =>
+      [...browserCookies].map(([k, v]) => `${k}=${v}`).join('; ');
+
+    // First tab's callback succeeds and removes only its own cookie.
+    const cbRes1 = new Response();
+    const cbStore1 = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/callback', {
+          headers: { cookie: cookieHeader() },
+        }),
+        cbRes1,
+      ),
+    );
+    await expect(cbStore1.consume('state-tab-1')).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { state: 'state-tab-1', return_to: '/tab-1' },
+    });
+
+    // Apply cbRes1 Set-Cookie cleanup, then verify tab 2 STILL completes cleanly!
+    for (const field of cbRes1.headers.getSetCookie()) {
+      const pair = field.split(';')[0] ?? '';
+      const eq = pair.indexOf('=');
+      const name = pair.slice(0, eq);
+      const value = pair.slice(eq + 1);
+      if (!value) browserCookies.delete(name);
+    }
+
+    const cbStore2 = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/callback', {
+          headers: { cookie: cookieHeader() },
+        }),
+        new Response(),
+      ),
+    );
+    await expect(cbStore2.consume('state-tab-2')).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { state: 'state-tab-2', return_to: '/tab-2' },
+    });
   });
 
   it('evicts the oldest transaction when concurrent logins exceed the cap and preserves remaining sign-ins on stale callbacks', async () => {
@@ -244,6 +338,13 @@ class MemoryCookieStore implements CookieStore {
   get(name: string) {
     const value = this.cookies.get(name);
     return value === undefined ? undefined : { name, value };
+  }
+
+  getAll() {
+    return [...this.cookies.entries()].map(([name, value]) => ({
+      name,
+      value,
+    }));
   }
 
   set(...args: unknown[]): void {

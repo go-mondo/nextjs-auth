@@ -19,6 +19,7 @@ export type CookieWrite =
  */
 export interface CookieStore {
   get: (name: string) => { name: string; value: string } | undefined;
+  getAll?: () => Array<{ name: string; value: string }>;
   set(...args: CookieWrite): void;
 }
 
@@ -37,6 +38,13 @@ export class HttpCookieStore implements CookieStore {
     const value = parse(this.req.headers.get('cookie') ?? '')[cookieName];
 
     return value === undefined ? undefined : { name: cookieName, value };
+  }
+
+  getAll(): Array<{ name: string; value: string }> {
+    const parsed = parse(this.req.headers.get('cookie') ?? '');
+    return Object.entries(parsed)
+      .filter((entry): entry is [string, string] => entry[1] !== undefined)
+      .map(([name, value]) => ({ name, value }));
   }
 
   set(name: string, value: string, cookie?: Partial<ResponseCookie>): void;

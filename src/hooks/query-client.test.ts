@@ -44,6 +44,7 @@ const { createAccessTokenProvider, useAccessToken } = await import(
 );
 const {
   AUTH_SYNC_CHANNEL_NAME,
+  AUTH_SYNC_STORAGE_KEY,
   notifyAuthStateChange,
   onLogoutFormSubmit,
   resetTrackedUserSubject,
@@ -77,91 +78,38 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     vi.unstubAllGlobals();
   });
 
-  it('clears the previous profile immediately on logout and handles the subsequent 401 refetch cleanly', async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => ({
-          user: { tnt: 't1', sub: 'user_1', email: 'alice@example.com' },
-        }),
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 401,
-        json: async () => ({ error: 'SessionNotFound' }),
-      });
-    vi.stubGlobal('fetch', fetchMock);
-
-    useUserProfile();
-    const options = harness.lastQueryOptions as QueryObserverOptions<
-      UserProfile<Record<string, unknown>> | null,
-      Error,
-      UserProfile<Record<string, unknown>> | undefined
-    >;
-    const observer = new QueryObserver(queryClient, options);
-    const unsubscribe = observer.subscribe(() => {});
-
-    // Wait for initial signed-in fetch
-    await vi.waitFor(() => {
-      expect(observer.getCurrentResult().data).toEqual({
-        tnt: 't1',
-        sub: 'user_1',
-        email: 'alice@example.com',
-      });
-    });
-
-    // Logout must immediately clear the cached profile (even before refetch settles)
-    notifyAuthStateChange('logout', null);
-    expect(observer.getCurrentResult().data).toBeUndefined();
-
-    // Subsequent 401 refetch resolves to `null` internally -> `undefined` externally with no Query v5 error
-    await vi.waitFor(() => {
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      const current = observer.getCurrentResult();
-      expect(current.fetchStatus).toBe('idle');
-      expect(current.status).toBe('success');
-      expect(current.error).toBeNull();
-      expect(current.data).toBeUndefined();
-    });
-
-    unsubscribe();
-  });
-
-  it('resets mounted token queries (including custom queryKey) on logout and account change without parent rerender, even alongside useUserProfile', async () => {
+  it('clears mounted profile and token immediately on logout without refetching the outgoing account while logout POST is pending', async () => {
     const now = Math.floor(Date.now() / 1000);
-    let resolveRefetch!: (value: unknown) => void;
-
-    let activeUser = 'user_1';
-    const fetchMock = vi.fn((url: string) => {
-      if (url === '/auth/session') {
-        return Promise.resolve({
-          ok: true,
-          status: 200,
-          json: async () => ({ user: { tnt: 't1', sub: activeUser } }),
-        });
-      }
-      if (
-        fetchMock.mock.calls.filter(([u]) => u === '/auth/access-token')
-          .length === 1
-      ) {
+    // Simulate a server whose cookies have NOT been cleared yet (logout POST still in flight).
+    const fetchMock = vi.fn(
+      (
+        url: string,
+      ): Promise<{
+        ok: boolean;
+        status: number;
+        json: () => Promise<unknown>;
+      }> => {
+        if (url === '/auth/session') {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({
+              user: { tnt: 't1', sub: 'user_a', email: 'alice@example.com' },
+            }),
+          });
+        }
         return Promise.resolve({
           ok: true,
           status: 200,
           json: async () => ({
-            accessToken: 'token-user-1',
+            accessToken: 'token-user-a',
             expiresAt: now + 300,
           }),
         });
-      }
-      return new Promise((resolve) => {
-        resolveRefetch = resolve;
-      });
-    });
+      },
+    );
     vi.stubGlobal('fetch', fetchMock);
 
-    // Mount profile listener FIRST to verify it does not detach the active token observer.
     useUserProfile();
     const profileObserver = new QueryObserver(
       queryClient,
@@ -173,9 +121,7 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     );
     const unsubProfile = profileObserver.subscribe(() => {});
 
-    // Mount access-token hook with a CUSTOM queryKey.
-    const customKey = ['custom-app', 'api-token'] as const;
-    useAccessToken({ queryKey: customKey });
+    useAccessToken();
     const tokenObserver = new QueryObserver(
       queryClient,
       harness.lastQueryOptions as QueryObserverOptions<
@@ -187,53 +133,393 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     const unsubToken = tokenObserver.subscribe(() => {});
 
     await vi.waitFor(() => {
+      expect(profileObserver.getCurrentResult().data?.email).toBe(
+        'alice@example.com',
+      );
       expect(tokenObserver.getCurrentResult().data?.accessToken).toBe(
-        'token-user-1',
+        'token-user-a',
       );
     });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
 
-    // Trigger identity change without rerendering any parent component.
-    activeUser = 'user_2';
-    notifyAuthStateChange('identity-change', 'user_2');
+    // Tab 1 submits the logout form BEFORE the server POST finishes clearing cookies.
+    onLogoutFormSubmit();
 
-    // Mounted observer immediately drops the previous token and starts refetching.
+    // Both mounted observers immediately drop user A's data.
+    expect(profileObserver.getCurrentResult().data).toBeUndefined();
     expect(tokenObserver.getCurrentResult().data).toBeUndefined();
-    await vi.waitFor(() => {
-      expect(
-        fetchMock.mock.calls.filter(([u]) => u === '/auth/access-token'),
-      ).toHaveLength(2);
-    });
 
-    resolveRefetch({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        accessToken: 'token-user-2',
-        expiresAt: now + 300,
-      }),
-    });
+    // Wait a macrotask to confirm ZERO refetches occurred while logout POST is pending.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(profileObserver.getCurrentResult().data).toBeUndefined();
+    expect(tokenObserver.getCurrentResult().data).toBeUndefined();
 
-    await vi.waitFor(() => {
-      expect(tokenObserver.getCurrentResult().data?.accessToken).toBe(
-        'token-user-2',
-      );
+    // A later explicit refetch once the server has cleared the session settles cleanly at undefined.
+    fetchMock.mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: 'SessionNotFound' }),
     });
+    await profileObserver.refetch();
+    expect(profileObserver.getCurrentResult().status).toBe('success');
+    expect(profileObserver.getCurrentResult().error).toBeNull();
+    expect(profileObserver.getCurrentResult().data).toBeUndefined();
 
     unsubToken();
     unsubProfile();
+  });
+
+  it('does not loop when ERR_INVALID_REFRESH_TOKEN coexists with a 200 /auth/session response', async () => {
+    let sessionCalls = 0;
+    let tokenCalls = 0;
+
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/auth/session') {
+        sessionCalls += 1;
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ user: { tnt: 't1', sub: 'user_a' } }),
+        });
+      }
+      tokenCalls += 1;
+      return Promise.resolve({
+        ok: false,
+        status: 401,
+        json: async () => ({
+          error: 'ERR_INVALID_REFRESH_TOKEN',
+          error_description:
+            'The refresh token is invalid, expired, or revoked.',
+        }),
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    useUserProfile();
+    const profileObserver = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        UserProfile<Record<string, unknown>> | null,
+        Error,
+        UserProfile<Record<string, unknown>> | undefined
+      >,
+    );
+    const unsubProfile = profileObserver.subscribe(() => {});
+
+    useAccessToken();
+    const tokenObserver = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        AccessTokenResult,
+        Error,
+        AccessTokenResult
+      >,
+    );
+    const unsubToken = tokenObserver.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(sessionCalls).toBe(1);
+      expect(tokenCalls).toBe(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // Must NOT refetch either endpoint in a loop!
+    expect(sessionCalls).toBe(1);
+    expect(tokenCalls).toBe(1);
+
+    // Even if /auth/session is manually refetched for the SAME user_a,
+    // terminal refresh failure stays latched and does not trigger another logout broadcast.
+    const events: string[] = [];
+    const unsub = subscribeAuthStateChange((e) => events.push(e.reason));
+    try {
+      await profileObserver.refetch();
+      await tokenObserver.refetch();
+      expect(events).toEqual([]);
+    } finally {
+      unsub();
+      unsubToken();
+      unsubProfile();
+    }
+  });
+
+  it('invalidates cached auth queries (default, custom key, and profile) while unmounted so staleTime Infinity remounts fetch fresh data', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    let currentUser = 'user_a';
+    let currentToken = 'token-user-a';
+
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/auth/session') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ user: { tnt: 't1', sub: currentUser } }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ accessToken: currentToken, expiresAt: now + 300 }),
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const customTokenKey = ['custom-app', 'workspace-token'] as const;
+
+    // Mount profile + custom-key token hooks with staleTime: Infinity
+    useUserProfile({ staleTime: Number.POSITIVE_INFINITY });
+    const profileOptions = harness.lastQueryOptions as QueryObserverOptions<
+      UserProfile<Record<string, unknown>> | null,
+      Error,
+      UserProfile<Record<string, unknown>> | undefined
+    >;
+    const profileObs1 = new QueryObserver(queryClient, profileOptions);
+    const unsubProfile1 = profileObs1.subscribe(() => {});
+
+    useAccessToken({
+      queryKey: customTokenKey,
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const tokenOptions = harness.lastQueryOptions as QueryObserverOptions<
+      AccessTokenResult,
+      Error,
+      AccessTokenResult
+    >;
+    const tokenObs1 = new QueryObserver(queryClient, tokenOptions);
+    const unsubToken1 = tokenObs1.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(profileObs1.getCurrentResult().data?.sub).toBe('user_a');
+      expect(tokenObs1.getCurrentResult().data?.accessToken).toBe(
+        'token-user-a',
+      );
+    });
+
+    // Unmount ALL observers (simulating navigation away while QueryClient stays alive).
+    unsubProfile1();
+    unsubToken1();
+
+    // Switch identity while unmounted!
+    currentUser = 'user_b';
+    currentToken = 'token-user-b';
+    notifyAuthStateChange('identity-change', 'user_b');
+
+    // Remount with staleTime: Infinity -> MUST NOT return user A's cached profile or token!
+    const profileObs2 = new QueryObserver(queryClient, profileOptions);
+    const tokenObs2 = new QueryObserver(queryClient, tokenOptions);
+    const unsubProfile2 = profileObs2.subscribe(() => {});
+    const unsubToken2 = tokenObs2.subscribe(() => {});
+
+    expect(profileObs2.getCurrentResult().data).toBeUndefined();
+    expect(tokenObs2.getCurrentResult().data).toBeUndefined();
+
+    await vi.waitFor(() => {
+      expect(profileObs2.getCurrentResult().data?.sub).toBe('user_b');
+      expect(tokenObs2.getCurrentResult().data?.accessToken).toBe(
+        'token-user-b',
+      );
+    });
+
+    unsubProfile2();
+    unsubToken2();
+  });
+
+  it('keeps disabled (enabled: false) mounted token observers attached through logout and identity-change while clearing stale data', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const fetchMock = vi.fn((url: string) => {
+      if (url === '/auth/session') {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ user: { tnt: 't1', sub: 'user_a' } }),
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          accessToken: 'manual-token',
+          expiresAt: now + 300,
+        }),
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Mount profile hook FIRST.
+    useUserProfile();
+    const profileObserver = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        UserProfile<Record<string, unknown>> | null,
+        Error,
+        UserProfile<Record<string, unknown>> | undefined
+      >,
+    );
+    const unsubProfile = profileObserver.subscribe(() => {});
+
+    // Mount disabled token hook and manually refetch it.
+    useAccessToken({ enabled: false });
+    const tokenOptions = harness.lastQueryOptions as QueryObserverOptions<
+      AccessTokenResult,
+      Error,
+      AccessTokenResult
+    >;
+    const disabledTokenObserver = new QueryObserver(queryClient, tokenOptions);
+    const unsubToken = disabledTokenObserver.subscribe(() => {});
+
+    await disabledTokenObserver.refetch();
+    expect(disabledTokenObserver.getCurrentResult().data?.accessToken).toBe(
+      'manual-token',
+    );
+
+    // Logout must keep the disabled observer attached AND drop its cached token!
+    notifyAuthStateChange('logout', null);
+    expect(disabledTokenObserver.getCurrentResult().data).toBeUndefined();
+    const cachedQuery = queryClient
+      .getQueryCache()
+      .find({ queryKey: tokenOptions.queryKey, exact: true });
+    expect(cachedQuery?.getObserversCount()).toBe(1);
+
+    unsubToken();
+    unsubProfile();
+  });
+
+  it('resets a shared resource token query exactly once per auth change across multiple mounted observers and deduplicates BroadcastChannel + storage delivery', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const resource = 'https://api.example.com/workspaces/shared';
+    let tokenFetchCount = 0;
+    const seenSignals: Array<AbortSignal | undefined> = [];
+
+    const storageHandlers: Array<(e: StorageEvent) => void> = [];
+    const channels: Array<{
+      name: string;
+      onmessage: ((event: MessageEvent<unknown>) => void) | null;
+      closed: boolean;
+    }> = [];
+
+    class MockChannel {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+      closed = false;
+      constructor(readonly name: string) {
+        channels.push(this);
+      }
+      postMessage(data: unknown) {
+        for (const peer of channels) {
+          if (peer !== this && !peer.closed && peer.name === this.name) {
+            peer.onmessage?.({ data } as MessageEvent<unknown>);
+          }
+        }
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+
+    vi.stubGlobal('BroadcastChannel', MockChannel);
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn((type: string, fn: (e: StorageEvent) => void) => {
+        if (type === 'storage') storageHandlers.push(fn);
+      }),
+      removeEventListener: vi.fn(
+        (type: string, fn: (e: StorageEvent) => void) => {
+          if (type === 'storage') {
+            const i = storageHandlers.indexOf(fn);
+            if (i !== -1) storageHandlers.splice(i, 1);
+          }
+        },
+      ),
+      localStorage: { setItem: vi.fn() },
+    });
+
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      tokenFetchCount += 1;
+      seenSignals.push(init?.signal ?? undefined);
+      const count = tokenFetchCount;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          accessToken: `resource-token-${count}`,
+          expiresAt: now + 300,
+          resource,
+        }),
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Mount TWO consumers sharing the exact same resource query key.
+    useAccessToken({ resource });
+    const opts1 = harness.lastQueryOptions as QueryObserverOptions<
+      AccessTokenResult,
+      Error,
+      AccessTokenResult
+    >;
+    const obs1 = new QueryObserver(queryClient, opts1);
+    const unsub1 = obs1.subscribe(() => {});
+
+    useAccessToken({ resource });
+    const opts2 = harness.lastQueryOptions as QueryObserverOptions<
+      AccessTokenResult,
+      Error,
+      AccessTokenResult
+    >;
+    const obs2 = new QueryObserver(queryClient, opts2);
+    const unsub2 = obs2.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(obs1.getCurrentResult().data?.accessToken).toBe(
+        'resource-token-1',
+      );
+      expect(obs2.getCurrentResult().data?.accessToken).toBe(
+        'resource-token-1',
+      );
+    });
+    expect(tokenFetchCount).toBe(1);
+    expect(seenSignals[0]).toBeInstanceOf(AbortSignal);
+
+    // Deliver the SAME remote identity-change event over BOTH BroadcastChannel and storage!
+    const sharedPayload = {
+      reason: 'identity-change',
+      subject: 'user_b',
+      timestamp: Date.now(),
+      nonce: 'shared-event-nonce-1',
+    };
+    const remotePeer = new MockChannel(AUTH_SYNC_CHANNEL_NAME);
+    remotePeer.postMessage(sharedPayload);
+    for (const handler of storageHandlers) {
+      handler({
+        key: AUTH_SYNC_STORAGE_KEY,
+        newValue: JSON.stringify(sharedPayload),
+      } as StorageEvent);
+    }
+
+    await vi.waitFor(() => {
+      expect(obs1.getCurrentResult().data?.accessToken).toBe(
+        'resource-token-2',
+      );
+      expect(obs2.getCurrentResult().data?.accessToken).toBe(
+        'resource-token-2',
+      );
+    });
+
+    // Exactly ONE additional fetch (total = 2), NOT 3 or 4!
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(tokenFetchCount).toBe(2);
+
+    remotePeer.close();
+    unsub1();
+    unsub2();
   });
 
   it('invalidates token-only clients on terminal 401 ERR_MISSING_SESSION and deduplicates repeated notifications', async () => {
     const now = Math.floor(Date.now() / 1000);
     const fetchMock = vi
       .fn()
-      // Scope A succeeds
       .mockResolvedValueOnce({
         ok: true,
         status: 200,
         json: async () => ({ accessToken: 'token-a', expiresAt: now + 300 }),
       })
-      // Scope B returns terminal 401 ERR_MISSING_SESSION
       .mockResolvedValueOnce({
         ok: false,
         status: 401,
@@ -242,7 +528,6 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
           error_description: 'A session is required.',
         }),
       })
-      // Scope A must now hit the server again (and also gets 401 -> deduplicated notification)
       .mockResolvedValueOnce({
         ok: false,
         status: 401,
@@ -260,7 +545,6 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
 
     const provider = createAccessTokenProvider();
 
-    // Never call fetchUserProfile — token-only client!
     await expect(
       provider.getAccessToken({ scopes: ['scope:a'] }),
     ).resolves.toMatchObject({ accessToken: 'token-a' });
@@ -269,13 +553,11 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
       provider.getAccessToken({ scopes: ['scope:b'] }),
     ).rejects.toThrow('A session is required.');
 
-    // Cached token for scope:a MUST have been evicted.
     await expect(
       provider.getAccessToken({ scopes: ['scope:a'] }),
     ).rejects.toThrow('A session is required.');
 
     expect(fetchMock).toHaveBeenCalledTimes(3);
-    // Repeated terminal 401s deduplicate to a single logout broadcast.
     expect(logoutEvents).toEqual(['logout']);
 
     provider.dispose();
@@ -324,17 +606,12 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
       });
     vi.stubGlobal('fetch', fetchMock);
 
-    // Tab 1 holds an imperative access-token provider with a cached token.
     const tab1Provider = createAccessTokenProvider();
     await expect(tab1Provider.getAccessToken()).resolves.toMatchObject({
       accessToken: 'tab1-token',
     });
 
-    // Tab 2 runs in a fresh module context (simulated by a separate BroadcastChannel peer
-    // invoking the logout form's onSubmit handler without manually injecting events).
     const tab2Channel = new CrossTabChannel(AUTH_SYNC_CHANNEL_NAME);
-    // Simulate form submission in Tab 2 calling onLogoutFormSubmit (which broadcasts on the channel).
-    // Disconnect Tab 1's local channel delivery by having Tab 2's channel relay the real payload:
     let capturedPayload: unknown;
     const origPost = CrossTabChannel.prototype.postMessage;
     const spy = vi
@@ -348,7 +625,6 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     expect(capturedPayload).toMatchObject({ reason: 'logout', subject: null });
     spy.mockRestore();
 
-    // Verify Tab 1's provider evicted its cached token and must hit the server again.
     await expect(tab1Provider.getAccessToken()).rejects.toThrow();
     expect(fetchMock).toHaveBeenCalledTimes(2);
 

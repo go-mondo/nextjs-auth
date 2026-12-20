@@ -149,6 +149,23 @@ async function refreshAccessToken<UserClaims extends Claims>(
     type: tokens.token_type ?? authorization.type,
   };
 
+  // Reject already-expired or invalid-lifetime refresh results (zero skew)
+  // before returning or overwriting a valid session token, while preserving
+  // any legitimate refresh-token rotation.
+  if (isTokenExpired(refreshedAuthorization.expiresAt, 0, now)) {
+    if (refreshToken !== authorization.refreshToken) {
+      await persistAuthorization(instance, session, {
+        ...authorization,
+        refreshToken,
+      });
+    }
+
+    throw new AccessTokenError(
+      AccessTokenErrorCode.FAILED_REFRESH_GRANT,
+      'The refresh grant returned an already-expired access token.',
+    );
+  }
+
   // Verify required scopes on every refresh, including resource grants.
   // Always persist a legitimate refresh-token rotation first so the session
   // does not lose its active refresh token.

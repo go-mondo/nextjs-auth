@@ -11,6 +11,10 @@ describe('HttpCookieStore', () => {
 
     expect(store.get('session')).toEqual({ name: 'session', value: 'abc123' });
     expect(store.get('missing')).toBeUndefined();
+    expect(store.getAll()).toEqual([
+      { name: 'first', value: 'one' },
+      { name: 'session', value: 'abc123' },
+    ]);
   });
 
   it('appends serialized cookies to the response', () => {

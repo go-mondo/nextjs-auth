@@ -508,7 +508,12 @@ const Schema = z
           .describe('Cookie options for temporary login transaction state.'),
       })
       .superRefine((transaction, context) => {
-        validateCookieConfig(transaction.name, transaction.cookie, context, '');
+        validateCookieConfig(
+          transaction.name,
+          transaction.cookie,
+          context,
+          '.0123456789ab',
+        );
       })
       .describe('Short-lived state used to verify authorization callbacks.'),
   })

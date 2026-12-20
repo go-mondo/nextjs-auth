@@ -96,17 +96,24 @@ export class SealedCookies {
     cookies: CookieStore,
     name: string,
     data: unknown,
+    planOptions?: { clearUnseenPieces?: boolean },
   ): Promise<SealedCookieWrites> {
     const seal = await sealData(
       { data },
       { password: this.sealSecrets, ttl: this.ttl },
     );
     const held = this.piecesHeld(cookies, name);
+    const clearUnseen = planOptions?.clearUnseenPieces === true;
 
     if (this.size(name, seal) <= COOKIE_LIMIT_BYTES) {
+      const pieceIndicesToClear = clearUnseen
+        ? Array.from({ length: MAX_PIECES }, (_, index) => index)
+        : held;
       return [
         [name, seal, this.options],
-        ...this.clearing(held.map((index) => piece(name, index))),
+        ...this.clearing(
+          pieceIndicesToClear.map((index) => piece(name, index)),
+        ),
       ];
     }
 
@@ -133,30 +140,41 @@ export class SealedCookies {
     }
     pieces[0] = `${pieces.length - 1}.${pieces[0]}`;
 
+    const trailingIndicesToClear = clearUnseen
+      ? Array.from(
+          { length: MAX_PIECES - pieces.length },
+          (_, offset) => pieces.length + offset,
+        )
+      : held.filter((index) => index >= pieces.length);
+
     return [
       ...pieces.map(
         (value, index) =>
           [piece(name, index), value, this.options] as SealedCookieWrites[0],
       ),
-      // Always expire the unsuffixed cookie when writing chunks: on a cross-site
-      // `form_post` callback the browser omits existing `SameSite=Lax` cookies,
-      // so an unseen whole cookie would otherwise shadow the new chunks on the
-      // next GET and fail the login SID check.
+      // Always expire the unsuffixed cookie when writing chunks (and any unused
+      // numbered slots on full login replacement): on a cross-site `form_post`
+      // callback the browser omits existing `SameSite=Lax` cookies, so unseen
+      // cookies from a prior session would otherwise shadow new chunks or bloat
+      // the next Cookie header past server limits.
       ...this.clearing([
         name,
-        ...held
-          .filter((index) => index >= pieces.length)
-          .map((index) => piece(name, index)),
+        ...trailingIndicesToClear.map((index) => piece(name, index)),
       ]),
     ];
   }
 
   /** The writes that clear `name` and every piece of it. */
-  clear(cookies: CookieStore, name: string): SealedCookieWrites {
-    return this.clearing([
-      name,
-      ...this.piecesHeld(cookies, name).map((index) => piece(name, index)),
-    ]);
+  clear(
+    cookies: CookieStore,
+    name: string,
+    clearOptions?: { clearUnseenPieces?: boolean },
+  ): SealedCookieWrites {
+    const indices =
+      clearOptions?.clearUnseenPieces === true
+        ? Array.from({ length: MAX_PIECES }, (_, index) => index)
+        : this.piecesHeld(cookies, name);
+    return this.clearing([name, ...indices.map((index) => piece(name, index))]);
   }
 
   private sealFrom(cookies: CookieStore, name: string): string | undefined {

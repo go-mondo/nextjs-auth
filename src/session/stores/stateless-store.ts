@@ -197,24 +197,31 @@ export class NewStatelessSessionStore<
         cookies,
         this.name('Session'),
         this.wrap('Session', sid, sessionData, partsMeta),
+        { clearUnseenPieces: true },
       ),
       authorization
         ? this.sealed.plan(
             cookies,
             this.name('Authorization'),
             this.wrap('Authorization', sid, authorization),
+            { clearUnseenPieces: true },
           )
         : Promise.resolve(
-            this.sealed.clear(cookies, this.name('Authorization')),
+            this.sealed.clear(cookies, this.name('Authorization'), {
+              clearUnseenPieces: true,
+            }),
           ),
       authentication
         ? this.sealed.plan(
             cookies,
             this.name('Authentication'),
             this.wrap('Authentication', sid, authentication),
+            { clearUnseenPieces: true },
           )
         : Promise.resolve(
-            this.sealed.clear(cookies, this.name('Authentication')),
+            this.sealed.clear(cookies, this.name('Authentication'), {
+              clearUnseenPieces: true,
+            }),
           ),
     ]);
 

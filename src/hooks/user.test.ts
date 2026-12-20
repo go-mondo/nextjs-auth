@@ -5,6 +5,7 @@ import { notifyAuthStateChange, resetTrackedUserSubject } from './auth-sync';
 import { fetchUserProfile, useUserProfile } from './user';
 
 const queryClientMock = vi.hoisted(() => ({
+  cancelQueries: vi.fn(),
   invalidateQueries: vi.fn(),
   removeQueries: vi.fn(),
   setQueryData: vi.fn(),
@@ -33,6 +34,7 @@ describe('fetchUserProfile', () => {
     delete process.env.NEXT_PUBLIC_SESSION_ROUTE;
     vi.mocked(useQuery).mockClear();
     vi.mocked(useQueryClient).mockClear();
+    queryClientMock.cancelQueries.mockClear();
     queryClientMock.invalidateQueries.mockClear();
     queryClientMock.removeQueries.mockClear();
     queryClientMock.setQueryData.mockClear();
@@ -269,7 +271,11 @@ describe('fetchUserProfile', () => {
       accessToken: 'token-2',
     });
 
-    notifyAuthStateChange('logout', null);
+    // Identity change (user_1 -> user_2) cancels, clears, and invalidates profile.
+    expect(queryClientMock.cancelQueries).toHaveBeenCalledWith({
+      queryKey: ['mondo-auth', 'user-profile', '/auth/session'],
+      exact: true,
+    });
     expect(queryClientMock.setQueryData).toHaveBeenCalledWith(
       ['mondo-auth', 'user-profile', '/auth/session'],
       null,
@@ -278,10 +284,22 @@ describe('fetchUserProfile', () => {
       queryKey: ['mondo-auth', 'user-profile', '/auth/session'],
       exact: true,
     });
-    expect(queryClientMock.removeQueries).toHaveBeenCalledWith({
-      queryKey: ['mondo-auth', 'access-token'],
-      type: 'inactive',
+
+    queryClientMock.cancelQueries.mockClear();
+    queryClientMock.setQueryData.mockClear();
+    queryClientMock.invalidateQueries.mockClear();
+
+    // Logout cancels and clears profile WITHOUT triggering a refetch.
+    notifyAuthStateChange('logout', null);
+    expect(queryClientMock.cancelQueries).toHaveBeenCalledWith({
+      queryKey: ['mondo-auth', 'user-profile', '/auth/session'],
+      exact: true,
     });
+    expect(queryClientMock.setQueryData).toHaveBeenCalledWith(
+      ['mondo-auth', 'user-profile', '/auth/session'],
+      null,
+    );
+    expect(queryClientMock.invalidateQueries).not.toHaveBeenCalled();
     provider.dispose();
   });
 });

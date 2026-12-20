@@ -8,11 +8,8 @@ import {
 import { useEffect } from 'react';
 import { getPublicSessionRoute } from '../config/routes';
 import type { Claims, UserProfile } from '../session/types';
-import {
-  markSessionActive,
-  subscribeAuthStateChange,
-  trackUserSubject,
-} from './auth-sync';
+import { getAuthGeneration, trackUserSubject } from './auth-sync';
+import { registerAuthQuery, serializeQueryKey } from './query-sync';
 
 /**
  * JSON shapes accepted from the mounted session route.
@@ -92,10 +89,15 @@ export async function fetchUserProfile<UserClaims extends Claims = Claims>(
   options: FetchUserProfileOptions = {},
 ): Promise<UserProfile<UserClaims> | undefined> {
   const { request, route = getPublicSessionRoute() } = options;
+  const startGeneration = getAuthGeneration();
   const response = await fetch(route, {
     credentials: 'same-origin',
     ...request,
   });
+
+  if (getAuthGeneration() !== startGeneration) {
+    return undefined;
+  }
 
   if (response.status === 401 || response.status === 403) {
     trackUserSubject(null);
@@ -110,8 +112,8 @@ export async function fetchUserProfile<UserClaims extends Claims = Claims>(
     (await response.json()) as UserProfileEndpointResponse<UserClaims>,
   );
 
-  if (profile) {
-    markSessionActive();
+  if (getAuthGeneration() !== startGeneration) {
+    return undefined;
   }
 
   const subject =
@@ -129,8 +131,9 @@ export async function fetchUserProfile<UserClaims extends Claims = Claims>(
  * Apps must provide a `QueryClientProvider` above this hook. The hook reads the
  * app's local session endpoint, stores `null` as the TanStack Query cache value
  * when signed out (mapping back to `undefined` at the hook boundary so Query v5
- * accepts 401 refetches and clears cached profiles cleanly), and invalidates
- * cached profile data on logout or identity change events across tabs.
+ * accepts 401 refetches and clears cached profiles cleanly), and coordinates
+ * invalidation per `(QueryClient, queryKey)` across mounted and unmounted
+ * queries.
  */
 export function useUserProfile<
   UserClaims extends Claims = Claims,
@@ -159,30 +162,22 @@ export function useUserProfile<
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: serializedKey tracks structural changes to resolvedQueryKey
   useEffect(() => {
-    return subscribeAuthStateChange((event) => {
-      if (event.reason === 'logout' || event.reason === 'identity-change') {
-        queryClient.setQueryData<UserProfile<UserClaims> | null>(
-          resolvedQueryKey,
-          null,
-        );
-        void queryClient.invalidateQueries({
-          queryKey: resolvedQueryKey,
-          exact: true,
-        });
-        // Remove only inactive token queries so mounted useAccessToken observers
-        // can cleanly reset and refetch via their own listener.
-        queryClient.removeQueries({
-          queryKey: ['mondo-auth', 'access-token'],
-          type: 'inactive',
-        });
-      }
-    });
+    return registerAuthQuery(queryClient, resolvedQueryKey, 'profile');
   }, [queryClient, serializedKey]);
 
   return useQuery({
     queryKey: resolvedQueryKey,
-    queryFn: async () =>
-      (await fetchUserProfile<UserClaims>({ request, route })) ?? null,
+    queryFn: async (context?: { signal?: AbortSignal }) => {
+      const mergedRequest =
+        context?.signal && !request?.signal
+          ? { ...request, signal: context.signal }
+          : request;
+      const profile = await fetchUserProfile<UserClaims>({
+        request: mergedRequest,
+        route,
+      });
+      return profile ?? null;
+    },
     select: (data: UserProfile<UserClaims> | null) => {
       const normalized = data ?? undefined;
       return userSelect ? userSelect(normalized) : (normalized as TData);
@@ -194,14 +189,6 @@ export function useUserProfile<
     TData,
     TQueryKey
   >);
-}
-
-function serializeQueryKey(queryKey: QueryKey): string {
-  try {
-    return JSON.stringify(queryKey);
-  } catch {
-    return String(queryKey);
-  }
 }
 
 function userProfileFromResponse<UserClaims extends Claims>(

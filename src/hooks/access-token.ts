@@ -13,10 +13,12 @@ import type {
   GetAccessTokenOptions,
 } from '../oauth/access-token';
 import {
-  markSessionActive,
+  getAuthGeneration,
+  markTokenAcquired,
   notifySessionTerminated,
   subscribeAuthStateChange,
 } from './auth-sync';
+import { registerAuthQuery, serializeQueryKey } from './query-sync';
 
 /**
  * Options for fetching an access token from browser code.
@@ -132,6 +134,7 @@ export async function fetchAccessToken(
     headers.set('content-type', 'application/json');
   }
 
+  const startGeneration = getAuthGeneration();
   const response = await fetch(route, {
     ...request,
     body: body ? JSON.stringify(body) : request?.body,
@@ -143,14 +146,20 @@ export async function fetchAccessToken(
   if (!response.ok) {
     const { status, rawError, message } =
       await getFetchAccessTokenErrorDetails(response);
-    if (isTerminalSessionFailure(status, rawError)) {
+    if (
+      getAuthGeneration() === startGeneration &&
+      isTerminalSessionFailure(status, rawError)
+    ) {
       notifySessionTerminated();
     }
     throw new FetchAccessTokenError(status, rawError, message);
   }
 
-  markSessionActive();
-  return (await response.json()) as AccessTokenResult;
+  const token = (await response.json()) as AccessTokenResult;
+  if (getAuthGeneration() === startGeneration) {
+    markTokenAcquired();
+  }
+  return token;
 }
 
 /**
@@ -274,9 +283,8 @@ export function createAccessTokenProvider(
  *
  * Apps must provide a `QueryClientProvider` above this hook. The hook calls the
  * app's local access-token endpoint; refresh tokens never leave the server.
- * Mounted token queries are reset using their actual `queryKey` on logout or
- * identity change events across tabs so stale tokens are dropped immediately
- * without requiring a parent rerender.
+ * Invalidations are coordinated once per `(QueryClient, queryKey)` across
+ * mounted, disabled, and unmounted queries.
  */
 export function useAccessToken<
   TData = AccessTokenResult,
@@ -311,31 +319,30 @@ export function useAccessToken<
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: serializedKey tracks structural changes to resolvedQueryKey
   useEffect(() => {
-    return subscribeAuthStateChange((event) => {
-      if (event.reason === 'logout' || event.reason === 'identity-change') {
-        void queryClient.resetQueries({
-          queryKey: resolvedQueryKey,
-          exact: true,
-        });
-        queryClient.removeQueries({
-          queryKey: ['mondo-auth', 'access-token'],
-          type: 'inactive',
-        });
-      }
-    });
+    return registerAuthQuery(queryClient, resolvedQueryKey, 'access-token');
   }, [queryClient, serializedKey]);
 
   return useQuery({
     queryKey: resolvedQueryKey,
-    queryFn: () =>
-      fetchAccessToken({
+    queryFn: async (context?: { signal?: AbortSignal }) => {
+      const startGeneration = getAuthGeneration();
+      const mergedRequest =
+        context?.signal && !request?.signal
+          ? { ...request, signal: context.signal }
+          : request;
+      const result = await fetchAccessToken({
         refresh,
         refreshBeforeExpiresIn,
-        request,
+        request: mergedRequest,
         resource,
         route,
         scopes,
-      }),
+      });
+      if (getAuthGeneration() !== startGeneration) {
+        throw new Error('Authentication state changed during token fetch.');
+      }
+      return result;
+    },
     ...queryOptions,
   } as UseQueryOptions<AccessTokenResult, Error, TData, TQueryKey>);
 }
@@ -349,14 +356,6 @@ function isTerminalSessionFailure(
     (rawError === 'ERR_MISSING_SESSION' ||
       rawError === 'ERR_INVALID_REFRESH_TOKEN')
   );
-}
-
-function serializeQueryKey(queryKey: QueryKey): string {
-  try {
-    return JSON.stringify(queryKey);
-  } catch {
-    return String(queryKey);
-  }
 }
 
 function getRequestBody(options: GetAccessTokenOptions) {
