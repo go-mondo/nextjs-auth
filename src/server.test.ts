@@ -273,18 +273,32 @@ describe('standalone auth handler', () => {
   });
 
   it.each(['error=access_denied', 'code=accepted'])(
-    'clears the transaction for %s with mismatched state',
+    'rejects %s with mismatched state while preserving unrelated active logins',
     async (result) => {
       const visit = browser(createAuthHandler(createTestConfig()));
-      await visit('/auth/login');
+      const login = await visit('/auth/login');
+      const state = new URL(
+        login.headers.get('location') ?? '',
+      ).searchParams.get('state');
+      assert(state);
+
       const refused = await visit(`/auth/callback?${result}&state=wrong`);
       expect(refused.status).toBe(400);
       expect(await refused.json()).toEqual({
         error: 'ERR_CALLBACK_HANDLER_FAILURE',
         error_description: 'Callback handler failed.',
       });
-      expect(refused.headers.getSetCookie()).toHaveLength(1);
-      expect(refused.headers.getSetCookie()[0]).toContain('Max-Age=0');
+      expect(refused.headers.getSetCookie()).toHaveLength(0);
+
+      // The legitimate login transaction is still intact and completes cleanly.
+      vi.mocked(oidc.authorizationCodeGrant).mockResolvedValueOnce({
+        access_token: 'sign-in',
+        token_type: 'bearer',
+        id_token: createIdToken(),
+        expires_in: 3600,
+      } as Awaited<ReturnType<typeof oidc.authorizationCodeGrant>>);
+      const completed = await visit(`/auth/callback?code=valid&state=${state}`);
+      expect(completed.status).toBe(303);
     },
   );
 

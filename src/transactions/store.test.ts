@@ -1,5 +1,7 @@
+import { serialize } from 'cookie';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CookieStore } from '../http/cookies';
+import { COOKIE_LIMIT_BYTES } from '../session/stores/sealed-cookies';
 import { createTestConfig } from '../test-utils';
 import {
   MAX_CONCURRENT_TRANSACTIONS,
@@ -114,7 +116,7 @@ describe('TransactionStore', () => {
     expect(jar.get('__Host-Mondo.Verification')).toBeUndefined();
   });
 
-  it('evicts the oldest transaction when concurrent logins exceed the cap', async () => {
+  it('evicts the oldest transaction when concurrent logins exceed the cap and preserves remaining sign-ins on stale callbacks', async () => {
     const jar = new MemoryCookieStore();
     const store = transactionStoreFactory(createTestConfig(), jar);
 
@@ -126,10 +128,72 @@ describe('TransactionStore', () => {
       });
     }
 
-    // Oldest was evicted -> mismatch clears the cookie.
+    // Oldest was evicted -> stale callback returns mismatch WITHOUT deleting the 3 valid tabs.
     await expect(store.consume('state-1')).resolves.toEqual({
       status: 'mismatch',
     });
+
+    // Remaining active logins still complete cleanly!
+    await expect(store.consume('state-4')).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { state: 'state-4', code_verifier: 'v-4' },
+    });
+    await expect(store.consume('state-3')).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { state: 'state-3', code_verifier: 'v-3' },
+    });
+    await expect(store.consume('state-2')).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { state: 'state-2', code_verifier: 'v-2' },
+    });
+    expect(jar.get('__Host-Mondo.Verification')).toBeUndefined();
+  });
+
+  it('bounds the sealed transaction cookie by bytes, pruning oldest entries and rejecting an oversized single entry', async () => {
+    const jar = new MemoryCookieStore();
+    const store = transactionStoreFactory(createTestConfig(), jar);
+
+    // Three pending logins with 750-char return_to values and realistic PKCE/state/nonce lengths
+    for (let i = 1; i <= 3; i++) {
+      await store.save({
+        code_verifier: `verifier-${i}-${'v'.repeat(43)}`,
+        nonce: `nonce-${i}-${'n'.repeat(43)}`,
+        state: `state-${i}-${'s'.repeat(43)}`,
+        return_to: `https://app.example.com/search?filter=${'x'.repeat(750)}&tab=${i}`,
+      });
+
+      const lastWrite = jar.writes.at(-1);
+      if (!lastWrite) {
+        throw new Error('Expected verification cookie write.');
+      }
+      const serialized = serialize(
+        lastWrite.name,
+        lastWrite.value,
+        lastWrite.options,
+      );
+      expect(serialized.length).toBeLessThanOrEqual(COOKIE_LIMIT_BYTES);
+    }
+
+    // Newest login must be preserved and consumable.
+    await expect(
+      store.consume(`state-3-${'s'.repeat(43)}`),
+    ).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { state: `state-3-${'s'.repeat(43)}` },
+    });
+
+    // A single transaction whose return_to makes even 1 entry exceed 4096 bytes fails cleanly.
+    const singleJar = new MemoryCookieStore();
+    const singleStore = transactionStoreFactory(createTestConfig(), singleJar);
+    await expect(
+      singleStore.save({
+        code_verifier: 'v'.repeat(64),
+        nonce: 'n'.repeat(64),
+        state: 's'.repeat(64),
+        return_to: `https://app.example.com/search?q=${'z'.repeat(3500)}`,
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(singleJar.writes).toEqual([]);
   });
 
   it('rejects transactions bound to a different issuer or client', async () => {

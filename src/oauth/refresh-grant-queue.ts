@@ -1,8 +1,9 @@
 import type { Config } from '../config/types';
 
 /**
- * Seconds a rotated refresh token is remembered after its grants settle, so a
- * request that still carries the previous token in its cookie can use it.
+ * Seconds a rotated or invalidated refresh token is remembered after its grants
+ * settle, so a delayed request still carrying a previous token is coordinated
+ * or rejected cleanly.
  */
 export const REFRESH_TOKEN_ROTATION_GRACE_SECONDS = 15;
 
@@ -14,7 +15,9 @@ export const MAX_KEYS_PER_LINEAGE = 5;
 
 /**
  * Maximum number of distinct refresh-token lineages retained per auth client
- * instance. Oldest lineages are evicted when this bound is reached.
+ * instance. Settled lineages are evicted first when this bound is reached; if
+ * every slot is actively in flight, new work is rejected with backpressure
+ * rather than breaking rotation serialization.
  */
 export const MAX_LINEAGES = 1_000;
 
@@ -30,6 +33,19 @@ export class RefreshGrantInvalidatedError extends Error {
 }
 
 /**
+ * Error thrown when all refresh-grant queue slots are occupied by in-flight
+ * grants and cannot safely evict an active lineage.
+ */
+export class RefreshGrantQueueCapacityError extends Error {
+  constructor() {
+    super(
+      'Too many concurrent refresh grants are in flight; please retry shortly.',
+    );
+    this.name = 'RefreshGrantQueueCapacityError';
+  }
+}
+
+/**
  * Refresh tokens issued from one another, sharing the latest one.
  */
 type RefreshTokenLineage = {
@@ -41,6 +57,9 @@ type RefreshTokenLineage = {
 
   /** Bounded FIFO list of refresh tokens in this lineage pointing here. */
   keys: string[];
+
+  /** Number of queued or currently executing grants on this lineage. */
+  inFlight: number;
 
   /** Active cleanup timer for this lineage, if scheduled. */
   timer?: ReturnType<typeof setTimeout>;
@@ -59,8 +78,10 @@ const queues = new WeakMap<Config, RefreshGrantQueue>();
  * When the server rotates refresh tokens, two concurrent grants with the same
  * token would make the second fail with `invalid_grant`. Queued grants instead
  * use the refresh token the previous grant returned. Old-token retention is
- * strictly bounded by time, key count, and lineage count, and logout cancels
- * pending/delayed grants for the lineage.
+ * strictly bounded by time, key count, and lineage count. Active in-flight
+ * lineages are never evicted at capacity, and logout keeps invalidated tokens
+ * discoverable through in-flight settlement and a bounded grace window so
+ * racing requests carrying the same cookie are rejected.
  *
  * Note: This coordinates requests within one worker process. Across multiple
  * workers, an identity provider with strict single-use refresh tokens may
@@ -83,11 +104,12 @@ export async function queueRefreshGrant<
   let lineage = queue.get(refreshToken);
 
   if (!lineage) {
-    evictOldestLineagesIfNeeded(queue);
+    evictSettledLineagesOrReject(queue);
     lineage = {
       latest: Promise.resolve(refreshToken),
       currentToken: refreshToken,
       keys: [refreshToken],
+      inFlight: 0,
       invalidated: false,
     };
     queue.set(refreshToken, lineage);
@@ -102,26 +124,32 @@ export async function queueRefreshGrant<
 
   const activeLineage = lineage;
   const previous = activeLineage.latest;
+  activeLineage.inFlight += 1;
 
   const result = previous.then(async (current) => {
-    if (activeLineage.invalidated) {
-      throw new RefreshGrantInvalidatedError();
-    }
+    try {
+      if (activeLineage.invalidated) {
+        throw new RefreshGrantInvalidatedError();
+      }
 
-    const tokens = await grant(current);
-    const next = tokens.refresh_token ?? current;
+      const tokens = await grant(current);
+      const next = tokens.refresh_token ?? current;
 
-    if (activeLineage.invalidated) {
-      // Capture the newest rotated token so an awaiting logout can revoke it,
-      // then reject this delayed refresh so it never persists or returns tokens.
+      if (activeLineage.invalidated) {
+        // Capture and index the newest rotated token so awaiting logout revokes
+        // it and any delayed caller presenting it is also rejected.
+        activeLineage.currentToken = next;
+        addLineageKey(queue, activeLineage, next);
+        throw new RefreshGrantInvalidatedError();
+      }
+
       activeLineage.currentToken = next;
-      throw new RefreshGrantInvalidatedError();
+      addLineageKey(queue, activeLineage, next);
+
+      return { tokens, refreshToken: next };
+    } finally {
+      activeLineage.inFlight = Math.max(0, activeLineage.inFlight - 1);
     }
-
-    activeLineage.currentToken = next;
-    addLineageKey(queue, activeLineage, next);
-
-    return { tokens, refreshToken: next };
   });
 
   const latest = result.then(
@@ -131,22 +159,11 @@ export async function queueRefreshGrant<
   activeLineage.latest = latest;
 
   void latest.then(() => {
-    if (activeLineage.invalidated) {
-      removeLineage(queue, activeLineage);
-      return;
-    }
-    if (activeLineage.latest !== latest) {
+    if (activeLineage.latest !== latest || activeLineage.inFlight > 0) {
       return;
     }
 
-    const timer = setTimeout(() => {
-      if (activeLineage.latest !== latest) {
-        return;
-      }
-      removeLineage(queue, activeLineage);
-    }, REFRESH_TOKEN_ROTATION_GRACE_SECONDS * 1000);
-    timer.unref?.();
-    activeLineage.timer = timer;
+    scheduleLineageCleanup(queue, activeLineage, latest);
   });
 
   return result;
@@ -154,21 +171,34 @@ export async function queueRefreshGrant<
 
 /**
  * Invalidates any queued or retained refresh-token lineage for `refreshToken`
- * during logout, returning the latest rotated token (waiting for an in-flight
- * grant if one is running) so the caller can revoke the newest token at the
- * identity provider.
+ * during logout, keeping the invalidated token keys discoverable throughout
+ * in-flight settlement and a bounded grace period so concurrent or delayed
+ * requests carrying the same cookie are rejected.
+ *
+ * Returns the latest rotated token (waiting for an in-flight grant if one is
+ * running) so logout revokes the newest token at the identity provider.
  */
 export async function invalidateRefreshToken(
   config: Config,
   refreshToken: string,
 ): Promise<string> {
-  const queue = queues.get(config);
-  if (!queue) {
-    return refreshToken;
-  }
-
+  const queue = getQueue(config);
   const lineage = queue.get(refreshToken);
+
   if (!lineage) {
+    // Record a bounded invalidated tombstone if capacity allows so a delayed
+    // request carrying the just-logged-out cookie is rejected during the grace window.
+    if (evictSettledLineagesIfAvailable(queue)) {
+      const tombstone: RefreshTokenLineage = {
+        latest: Promise.resolve(refreshToken),
+        currentToken: refreshToken,
+        keys: [refreshToken],
+        inFlight: 0,
+        invalidated: true,
+      };
+      queue.set(refreshToken, tombstone);
+      scheduleLineageCleanup(queue, tombstone, tombstone.latest);
+    }
     return refreshToken;
   }
 
@@ -178,26 +208,50 @@ export async function invalidateRefreshToken(
     lineage.timer = undefined;
   }
 
-  removeLineage(queue, lineage);
-
+  // Keep keys mapped while waiting for in-flight grants to settle so racing
+  // requests with the same cookie observe `lineage.invalidated === true`.
+  const settledPromise = lineage.latest;
   try {
-    await lineage.latest;
+    await settledPromise;
   } catch {
     // Ignore grant errors during logout invalidation.
+  }
+
+  if (lineage.inFlight === 0) {
+    scheduleLineageCleanup(queue, lineage, lineage.latest);
   }
 
   return lineage.currentToken;
 }
 
 /**
- * Returns whether `refreshToken` is still valid (not invalidated by logout) in
- * the local worker's refresh queue.
+ * Returns whether `refreshToken` is marked invalidated by logout in the local
+ * worker's refresh queue.
  */
 export function isRefreshLineageInvalidated(
   config: Config,
   refreshToken: string,
 ): boolean {
   return queues.get(config)?.get(refreshToken)?.invalidated ?? false;
+}
+
+function scheduleLineageCleanup(
+  queue: RefreshGrantQueue,
+  lineage: RefreshTokenLineage,
+  expectedLatest: Promise<string>,
+): void {
+  if (lineage.timer) {
+    clearTimeout(lineage.timer);
+  }
+
+  const timer = setTimeout(() => {
+    if (lineage.latest !== expectedLatest || lineage.inFlight > 0) {
+      return;
+    }
+    removeLineage(queue, lineage);
+  }, REFRESH_TOKEN_ROTATION_GRACE_SECONDS * 1000);
+  timer.unref?.();
+  lineage.timer = timer;
 }
 
 function addLineageKey(
@@ -237,18 +291,29 @@ function removeLineage(
   lineage.keys.length = 0;
 }
 
-function evictOldestLineagesIfNeeded(queue: RefreshGrantQueue): void {
+function evictSettledLineagesIfAvailable(queue: RefreshGrantQueue): boolean {
   const distinct = new Set(queue.values());
   if (distinct.size < MAX_LINEAGES) {
-    return;
+    return true;
   }
 
   for (const candidate of distinct) {
+    if (candidate.inFlight > 0) {
+      continue;
+    }
     removeLineage(queue, candidate);
     distinct.delete(candidate);
     if (distinct.size < MAX_LINEAGES) {
-      break;
+      return true;
     }
+  }
+
+  return distinct.size < MAX_LINEAGES;
+}
+
+function evictSettledLineagesOrReject(queue: RefreshGrantQueue): void {
+  if (!evictSettledLineagesIfAvailable(queue)) {
+    throw new RefreshGrantQueueCapacityError();
   }
 }
 

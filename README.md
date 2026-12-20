@@ -173,14 +173,20 @@ export const config = {
 
 Link users to login with a normal anchor. Logging out is a `POST`, from a form:
 a `GET` (a link or image on any site) is refused, so no other site can log a
-user out.
+user out. Attach `onLogoutFormSubmit` (from `@go-mondo/nextjs-auth/hooks`) on
+client-rendered logout forms so other open tabs clear cached tokens and profiles
+immediately before the browser follows the `303` redirect.
 
 ```tsx
+'use client';
+
+import { onLogoutFormSubmit } from '@go-mondo/nextjs-auth/hooks';
+
 export function AuthLinks() {
   return (
     <nav>
       <a href="/auth/login">Log in</a>
-      <form action="/auth/logout" method="post">
+      <form action="/auth/logout" method="post" onSubmit={onLogoutFormSubmit}>
         <button type="submit">Log out</button>
       </form>
     </nav>
@@ -406,9 +412,17 @@ export const POST = GET;
 Client components can request a current or refreshed access token with
 `useAccessToken`. The server still owns the refresh token; browser code only
 receives the short-lived access token returned by the mounted access-token
-route. Logout and identity switches invalidate cached token and user-profile
-data across same-origin tabs (you can also call `notifyAuthStateChange('logout')`
-from custom logout UI).
+route.
+
+Because a plain HTML `<form action="/auth/logout" method="post">` navigates
+through a `303` redirect without running browser-side notification code on its
+own, apps that cache tokens or user profiles in the browser (`useUserProfile`,
+`useAccessToken`, or `createAccessTokenProvider`) should wire
+`onSubmit={onLogoutFormSubmit}` on their logout form (or call
+`notifyAuthStateChange('logout')` when starting a programmatic logout or
+landing on a dedicated signed-out page). Terminal `401` responses
+(`ERR_MISSING_SESSION`, `ERR_INVALID_REFRESH_TOKEN`) and profile subject
+changes also broadcast invalidation across tabs automatically.
 
 ```tsx
 'use client';

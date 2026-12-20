@@ -27,6 +27,7 @@ const listeners = new Set<AuthStateChangeListener>();
 let channel: BroadcastChannel | undefined;
 let storageListener: ((event: StorageEvent) => void) | undefined;
 let lastTrackedSubject: string | null | undefined;
+let sessionTerminatedNotified = false;
 let eventCounter = 0;
 
 /**
@@ -60,8 +61,12 @@ export function notifyAuthStateChange(
 ): void {
   if (reason === 'logout') {
     lastTrackedSubject = null;
-  } else if (reason === 'identity-change' && subject !== undefined) {
-    lastTrackedSubject = subject;
+    sessionTerminatedNotified = true;
+  } else if (reason === 'identity-change') {
+    sessionTerminatedNotified = false;
+    if (subject !== undefined) {
+      lastTrackedSubject = subject;
+    }
   }
 
   const event: AuthStateChangeEvent = {
@@ -102,6 +107,41 @@ export function notifyAuthStateChange(
 }
 
 /**
+ * Convenience handler to attach to logout forms (`<form action="/auth/logout"
+ * method="post" onSubmit={onLogoutFormSubmit}>`).
+ *
+ * Broadcasts a `'logout'` event synchronously before the browser submits the
+ * form and follows the 303 redirect, so other open tabs clear cached tokens
+ * and profiles immediately. Does not prevent the native form submission.
+ */
+export function onLogoutFormSubmit(): void {
+  notifyAuthStateChange('logout', null);
+}
+
+/**
+ * Marks that this tab observed an active authenticated response (e.g., a 200
+ * from `/auth/session` or `/auth/access-token`), allowing a subsequent
+ * definitive 401 session failure to emit a fresh logout invalidation.
+ */
+export function markSessionActive(): void {
+  sessionTerminatedNotified = false;
+}
+
+/**
+ * Broadcasts a deduplicated `'logout'` invalidation when a route returns a
+ * definitive session-termination failure (such as `401 ERR_MISSING_SESSION` or
+ * `401 ERR_INVALID_REFRESH_TOKEN`), even for token-only clients that never
+ * loaded a user profile.
+ */
+export function notifySessionTerminated(): void {
+  if (sessionTerminatedNotified && lastTrackedSubject === null) {
+    return;
+  }
+
+  notifyAuthStateChange('logout', null);
+}
+
+/**
  * Tracks the currently observed user subject (`sub`) in this tab and
  * broadcasts a cross-tab invalidation event whenever a signed-in user logs out
  * or switches to a different identity.
@@ -110,6 +150,10 @@ export function trackUserSubject(subject: string | null | undefined): void {
   const normalized =
     typeof subject === 'string' && subject.length > 0 ? subject : null;
 
+  if (normalized !== null) {
+    sessionTerminatedNotified = false;
+  }
+
   if (lastTrackedSubject === undefined) {
     lastTrackedSubject = normalized;
     return;
@@ -117,7 +161,7 @@ export function trackUserSubject(subject: string | null | undefined): void {
 
   if (lastTrackedSubject !== null && normalized === null) {
     lastTrackedSubject = null;
-    notifyAuthStateChange('logout', null);
+    notifySessionTerminated();
     return;
   }
 
@@ -135,10 +179,11 @@ export function trackUserSubject(subject: string | null | undefined): void {
 }
 
 /**
- * Resets the in-memory tracked subject. Intended for test isolation.
+ * Resets the in-memory tracked session state. Intended for test isolation.
  */
 export function resetTrackedUserSubject(): void {
   lastTrackedSubject = undefined;
+  sessionTerminatedNotified = false;
 }
 
 function emitLocal(event: AuthStateChangeEvent): void {
@@ -217,8 +262,10 @@ function detachCrossTabListeners(): void {
 function applyRemoteSubject(event: AuthStateChangeEvent): void {
   if (event.reason === 'logout') {
     lastTrackedSubject = null;
+    sessionTerminatedNotified = true;
   } else if (event.reason === 'identity-change') {
     lastTrackedSubject = event.subject ?? null;
+    sessionTerminatedNotified = false;
   }
 }
 

@@ -10,6 +10,7 @@ export {
   type AuthStateChangeListener,
   type AuthStateChangeReason,
   notifyAuthStateChange,
+  onLogoutFormSubmit,
   subscribeAuthStateChange,
 } from './hooks/auth-sync';
 export * from './hooks/login';

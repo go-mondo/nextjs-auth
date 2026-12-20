@@ -138,8 +138,12 @@ export class SealedCookies {
         (value, index) =>
           [piece(name, index), value, this.options] as SealedCookieWrites[0],
       ),
+      // Always expire the unsuffixed cookie when writing chunks: on a cross-site
+      // `form_post` callback the browser omits existing `SameSite=Lax` cookies,
+      // so an unseen whole cookie would otherwise shadow the new chunks on the
+      // next GET and fail the login SID check.
       ...this.clearing([
-        ...(cookies.get(name) ? [name] : []),
+        name,
         ...held
           .filter((index) => index >= pieces.length)
           .map((index) => piece(name, index)),

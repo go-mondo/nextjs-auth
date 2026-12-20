@@ -4,7 +4,7 @@ import { describe, expect, it } from 'vitest';
 import { getSecrets } from '../../crypto/secrets';
 import type { CookieStore } from '../../http/cookies';
 import { createTestConfig, testSecret } from '../../test-utils';
-import { Session } from '../model';
+import { fromTokenEndpointResponse, Session, toPublicSession } from '../model';
 import { epoch } from '../utils';
 import {
   COOKIE_LIMIT_BYTES,
@@ -402,6 +402,63 @@ describe('NewStatelessSessionStore', () => {
     await createStore(jar).delete();
 
     expect(jar.names()).toEqual([]);
+  });
+
+  it('expires the unsuffixed cookie unconditionally when writing chunks so cross-site form_post replacement logins succeed', async () => {
+    // Login 1 wrote a single unsuffixed Authorization cookie into the browser jar.
+    const browserJar = new Jar();
+    await createStore(browserJar).set(createSession({ refreshToken: 'short' }));
+    expect(browserJar.has(NAMES.authorization)).toBe(true);
+
+    // Cross-site `form_post` callback omits existing SameSite=Lax session cookies
+    // on the incoming request, so the callback sees an empty request cookie jar.
+    const callbackJar = new Jar();
+    const replacement = createSession({ refreshToken: 'r'.repeat(6000) });
+    await createStore(callbackJar).set(replacement);
+
+    // The Set-Cookie writes from the callback must expire the unsuffixed Authorization cookie.
+    expect(
+      callbackJar.writes.some(
+        (write) =>
+          write.name === NAMES.authorization && write.options?.maxAge === 0,
+      ),
+    ).toBe(true);
+
+    // Apply all Set-Cookie headers from the callback response onto the browser jar.
+    for (const write of callbackJar.writes) {
+      browserJar.set(write.name, write.value, write.options);
+    }
+
+    // On the next GET, the browser sends only the replacement session's cookies and reads cleanly.
+    expect(browserJar.has(NAMES.authorization)).toBe(false);
+    await expect(createStore(browserJar).get()).resolves.toMatchObject({
+      authorization: { refreshToken: 'r'.repeat(6000) },
+    });
+  });
+
+  it('preserves provider extensions across set, touch, and get while keeping them out of toPublicSession', async () => {
+    const jar = new Jar();
+    const store = createStore(jar);
+    const { createIdToken } = await import('../../test-utils');
+    const session = fromTokenEndpointResponse({
+      id_token: createIdToken(),
+      access_token: 'access-token',
+      expires_in: 600,
+      refresh_token: 'refresh-token',
+      vendor_claim: 'preserved-value',
+    });
+
+    await store.set(session);
+    await expect(store.get()).resolves.toMatchObject({
+      extensions: { vendor_claim: 'preserved-value' },
+    });
+
+    await store.touch();
+    const afterTouch = await store.get();
+    expect(afterTouch?.extensions).toEqual({
+      vendor_claim: 'preserved-value',
+    });
+    expect(toPublicSession(afterTouch)).not.toHaveProperty('extensions');
   });
 });
 

@@ -8,7 +8,11 @@ import {
 import { useEffect } from 'react';
 import { getPublicSessionRoute } from '../config/routes';
 import type { Claims, UserProfile } from '../session/types';
-import { subscribeAuthStateChange, trackUserSubject } from './auth-sync';
+import {
+  markSessionActive,
+  subscribeAuthStateChange,
+  trackUserSubject,
+} from './auth-sync';
 
 /**
  * JSON shapes accepted from the mounted session route.
@@ -106,6 +110,10 @@ export async function fetchUserProfile<UserClaims extends Claims = Claims>(
     (await response.json()) as UserProfileEndpointResponse<UserClaims>,
   );
 
+  if (profile) {
+    markSessionActive();
+  }
+
   const subject =
     profile && typeof (profile as Record<string, unknown>).sub === 'string'
       ? ((profile as Record<string, unknown>).sub as string)
@@ -119,9 +127,10 @@ export async function fetchUserProfile<UserClaims extends Claims = Claims>(
  * TanStack Query hook for the currently authenticated user profile.
  *
  * Apps must provide a `QueryClientProvider` above this hook. The hook reads the
- * app's local session endpoint, caches the resulting user profile in TanStack
- * Query, and invalidates cached profile and token data on logout or identity
- * change events across tabs.
+ * app's local session endpoint, stores `null` as the TanStack Query cache value
+ * when signed out (mapping back to `undefined` at the hook boundary so Query v5
+ * accepts 401 refetches and clears cached profiles cleanly), and invalidates
+ * cached profile data on logout or identity change events across tabs.
  */
 export function useUserProfile<
   UserClaims extends Claims = Claims,
@@ -134,39 +143,65 @@ export function useUserProfile<
     queryKey,
     route = getPublicSessionRoute(),
     request,
+    select: userSelect,
     ...queryOptions
   } = options;
 
-  const queryClient = useQueryClient();
+  const resolvedQueryKey = (queryKey ??
+    ([
+      'mondo-auth',
+      'user-profile',
+      route,
+    ] satisfies UseUserProfileQueryKey)) as TQueryKey;
 
+  const queryClient = useQueryClient();
+  const serializedKey = serializeQueryKey(resolvedQueryKey);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: serializedKey tracks structural changes to resolvedQueryKey
   useEffect(() => {
     return subscribeAuthStateChange((event) => {
-      if (event.reason === 'logout') {
-        queryClient.removeQueries({ queryKey: ['mondo-auth', 'access-token'] });
-        queryClient.setQueryData(
-          queryKey ?? (['mondo-auth', 'user-profile', route] as QueryKey),
-          undefined,
+      if (event.reason === 'logout' || event.reason === 'identity-change') {
+        queryClient.setQueryData<UserProfile<UserClaims> | null>(
+          resolvedQueryKey,
+          null,
         );
-        void queryClient.invalidateQueries({ queryKey: ['mondo-auth'] });
-      } else if (event.reason === 'identity-change') {
-        queryClient.removeQueries({ queryKey: ['mondo-auth', 'access-token'] });
-        void queryClient.invalidateQueries({ queryKey: ['mondo-auth'] });
+        void queryClient.invalidateQueries({
+          queryKey: resolvedQueryKey,
+          exact: true,
+        });
+        // Remove only inactive token queries so mounted useAccessToken observers
+        // can cleanly reset and refetch via their own listener.
+        queryClient.removeQueries({
+          queryKey: ['mondo-auth', 'access-token'],
+          type: 'inactive',
+        });
       }
     });
-  }, [queryClient, queryKey, route]);
+  }, [queryClient, serializedKey]);
 
   return useQuery({
-    queryKey:
-      queryKey ??
-      (['mondo-auth', 'user-profile', route] satisfies UseUserProfileQueryKey),
-    queryFn: () => fetchUserProfile<UserClaims>({ request, route }),
+    queryKey: resolvedQueryKey,
+    queryFn: async () =>
+      (await fetchUserProfile<UserClaims>({ request, route })) ?? null,
+    select: (data: UserProfile<UserClaims> | null) => {
+      const normalized = data ?? undefined;
+      return userSelect ? userSelect(normalized) : (normalized as TData);
+    },
     ...queryOptions,
-  } as UseQueryOptions<
-    UserProfile<UserClaims> | undefined,
+  } as unknown as UseQueryOptions<
+    UserProfile<UserClaims> | null,
     Error,
     TData,
     TQueryKey
   >);
+}
+
+function serializeQueryKey(queryKey: QueryKey): string {
+  try {
+    return JSON.stringify(queryKey);
+  } catch {
+    return String(queryKey);
+  }
 }
 
 function userProfileFromResponse<UserClaims extends Claims>(

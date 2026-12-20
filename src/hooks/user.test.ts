@@ -272,8 +272,16 @@ describe('fetchUserProfile', () => {
     notifyAuthStateChange('logout', null);
     expect(queryClientMock.setQueryData).toHaveBeenCalledWith(
       ['mondo-auth', 'user-profile', '/auth/session'],
-      undefined,
+      null,
     );
+    expect(queryClientMock.invalidateQueries).toHaveBeenCalledWith({
+      queryKey: ['mondo-auth', 'user-profile', '/auth/session'],
+      exact: true,
+    });
+    expect(queryClientMock.removeQueries).toHaveBeenCalledWith({
+      queryKey: ['mondo-auth', 'access-token'],
+      type: 'inactive',
+    });
     provider.dispose();
   });
 });

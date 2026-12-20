@@ -45,6 +45,8 @@ function mockTx(transaction?: Record<string, unknown>) {
       if (transaction.state !== state) return { status: 'mismatch' as const };
       return { status: 'ok' as const, transaction };
     }),
+    destroy: vi.fn(),
+    hasActiveTransactions: vi.fn(async () => Boolean(transaction)),
     read: vi.fn().mockResolvedValue(transaction),
   };
 }
@@ -509,8 +511,9 @@ describe('callbackHandlerFactory', () => {
     );
   });
 
-  it('wraps missing transaction state as a callback handler error', async () => {
-    mocks.transactionStoreFactory.mockReturnValue(mockTx(undefined));
+  it('wraps missing transaction state as a callback handler error without destroying unrelated active logins', async () => {
+    const missingTx = mockTx(undefined);
+    mocks.transactionStoreFactory.mockReturnValue(missingTx);
     mocks.sessionStoreFactory.mockReturnValue({ set: vi.fn() });
 
     await expect(
@@ -525,6 +528,26 @@ describe('callbackHandlerFactory', () => {
         status: 400,
       }),
     });
+
+    // Missing `state` parameter when an unrelated active transaction exists must NOT destroy it.
+    const activeTx = mockTx({
+      code_verifier: 'verifier',
+      nonce: 'nonce',
+      response_mode: 'query',
+      state: 'active-state',
+    });
+    mocks.transactionStoreFactory.mockReturnValue(activeTx);
+    await expect(
+      handler()(new Request('https://app.example.com/auth/callback?code=abc')),
+    ).rejects.toMatchObject({
+      code: 'ERR_CALLBACK_HANDLER_FAILURE',
+      cause: expect.objectContaining({
+        message: 'Missing state parameter in Authorization Response.',
+        status: 400,
+      }),
+    });
+    expect(activeTx.destroy).not.toHaveBeenCalled();
+    expect(activeTx.read).not.toHaveBeenCalled();
   });
 });
 

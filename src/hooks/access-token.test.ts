@@ -11,6 +11,7 @@ import { notifyAuthStateChange, resetTrackedUserSubject } from './auth-sync';
 const queryClientMock = vi.hoisted(() => ({
   invalidateQueries: vi.fn(),
   removeQueries: vi.fn(),
+  resetQueries: vi.fn(),
   setQueryData: vi.fn(),
 }));
 
@@ -40,6 +41,7 @@ describe('fetchAccessToken', () => {
     vi.mocked(useQueryClient).mockClear();
     queryClientMock.invalidateQueries.mockClear();
     queryClientMock.removeQueries.mockClear();
+    queryClientMock.resetQueries.mockClear();
     resetTrackedUserSubject();
   });
 
@@ -544,11 +546,21 @@ describe('createAccessTokenProvider', () => {
 
     notifyAuthStateChange('identity-change', 'user_b');
 
+    expect(queryClientMock.resetQueries).toHaveBeenCalledWith({
+      queryKey: [
+        'mondo-auth',
+        'access-token',
+        '/auth/access-token',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ],
+      exact: true,
+    });
     expect(queryClientMock.removeQueries).toHaveBeenCalledWith({
       queryKey: ['mondo-auth', 'access-token'],
-    });
-    expect(queryClientMock.invalidateQueries).toHaveBeenCalledWith({
-      queryKey: ['mondo-auth'],
+      type: 'inactive',
     });
 
     await expect(provider.getAccessToken()).resolves.toMatchObject({

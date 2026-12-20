@@ -12,7 +12,11 @@ import type {
   AccessTokenResult,
   GetAccessTokenOptions,
 } from '../oauth/access-token';
-import { subscribeAuthStateChange, trackUserSubject } from './auth-sync';
+import {
+  markSessionActive,
+  notifySessionTerminated,
+  subscribeAuthStateChange,
+} from './auth-sync';
 
 /**
  * Options for fetching an access token from browser code.
@@ -139,16 +143,13 @@ export async function fetchAccessToken(
   if (!response.ok) {
     const { status, rawError, message } =
       await getFetchAccessTokenErrorDetails(response);
-    if (
-      status === 401 &&
-      (rawError === 'ERR_MISSING_SESSION' ||
-        rawError === 'ERR_INVALID_REFRESH_TOKEN')
-    ) {
-      trackUserSubject(null);
+    if (isTerminalSessionFailure(status, rawError)) {
+      notifySessionTerminated();
     }
     throw new FetchAccessTokenError(status, rawError, message);
   }
 
+  markSessionActive();
   return (await response.json()) as AccessTokenResult;
 }
 
@@ -158,8 +159,8 @@ export async function fetchAccessToken(
  * Cached tokens are kept only in memory, expire from the returned `expiresAt`
  * value, share one in-flight `/auth/access-token` request across concurrent
  * callers, never let a pending request started before `clear`/`clearAll`
- * repopulate a cleared cache, and automatically clear when logout or identity
- * change events occur in this or another tab.
+ * repopulate a cleared cache, and automatically clear when logout, terminal
+ * session failures, or identity change events occur in this or another tab.
  */
 export function createAccessTokenProvider(
   defaultOptions: FetchAccessTokenOptions = {},
@@ -203,7 +204,12 @@ export function createAccessTokenProvider(
         return token;
       },
       (error) => {
-        if (entries.get(key)?.promise === promise) {
+        if (
+          error instanceof FetchAccessTokenError &&
+          isTerminalSessionFailure(error.status, error.rawError)
+        ) {
+          clearAllEntries();
+        } else if (entries.get(key)?.promise === promise) {
           entries.delete(key);
         }
 
@@ -268,8 +274,9 @@ export function createAccessTokenProvider(
  *
  * Apps must provide a `QueryClientProvider` above this hook. The hook calls the
  * app's local access-token endpoint; refresh tokens never leave the server.
- * Cached token queries are automatically invalidated on logout or identity
- * change events across tabs.
+ * Mounted token queries are reset using their actual `queryKey` on logout or
+ * identity change events across tabs so stale tokens are dropped immediately
+ * without requiring a parent rerender.
  */
 export function useAccessToken<
   TData = AccessTokenResult,
@@ -288,29 +295,38 @@ export function useAccessToken<
     ...queryOptions
   } = options;
 
-  const queryClient = useQueryClient();
+  const resolvedQueryKey = (queryKey ??
+    ([
+      'mondo-auth',
+      'access-token',
+      route,
+      normalizeScopes(scopes),
+      refresh,
+      refreshBeforeExpiresIn,
+      resource,
+    ] satisfies UseAccessTokenQueryKey)) as TQueryKey;
 
+  const queryClient = useQueryClient();
+  const serializedKey = serializeQueryKey(resolvedQueryKey);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: serializedKey tracks structural changes to resolvedQueryKey
   useEffect(() => {
     return subscribeAuthStateChange((event) => {
       if (event.reason === 'logout' || event.reason === 'identity-change') {
-        queryClient.removeQueries({ queryKey: ['mondo-auth', 'access-token'] });
-        void queryClient.invalidateQueries({ queryKey: ['mondo-auth'] });
+        void queryClient.resetQueries({
+          queryKey: resolvedQueryKey,
+          exact: true,
+        });
+        queryClient.removeQueries({
+          queryKey: ['mondo-auth', 'access-token'],
+          type: 'inactive',
+        });
       }
     });
-  }, [queryClient]);
+  }, [queryClient, serializedKey]);
 
   return useQuery({
-    queryKey:
-      queryKey ??
-      ([
-        'mondo-auth',
-        'access-token',
-        route,
-        normalizeScopes(scopes),
-        refresh,
-        refreshBeforeExpiresIn,
-        resource,
-      ] satisfies UseAccessTokenQueryKey),
+    queryKey: resolvedQueryKey,
     queryFn: () =>
       fetchAccessToken({
         refresh,
@@ -322,6 +338,25 @@ export function useAccessToken<
       }),
     ...queryOptions,
   } as UseQueryOptions<AccessTokenResult, Error, TData, TQueryKey>);
+}
+
+function isTerminalSessionFailure(
+  status: number,
+  rawError: string | undefined,
+): boolean {
+  return (
+    status === 401 &&
+    (rawError === 'ERR_MISSING_SESSION' ||
+      rawError === 'ERR_INVALID_REFRESH_TOKEN')
+  );
+}
+
+function serializeQueryKey(queryKey: QueryKey): string {
+  try {
+    return JSON.stringify(queryKey);
+  } catch {
+    return String(queryKey);
+  }
 }
 
 function getRequestBody(options: GetAccessTokenOptions) {

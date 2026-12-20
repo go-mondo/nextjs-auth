@@ -32,6 +32,11 @@ type ExpectedParts = {
   authentication: boolean;
 };
 
+type StoredSessionPart<UserClaims extends Claims> =
+  SessionInterface<UserClaims> & {
+    extensions?: Record<string, unknown>;
+  };
+
 type SealedPartEnvelope<T> = {
   v: 1;
   sid: string;
@@ -93,7 +98,7 @@ export class NewStatelessSessionStore<
 
     const [sessionEnv, authorizationEnv, authenticationEnv] = await Promise.all(
       [
-        this.sealed.read<SealedPartEnvelope<SessionInterface<UserClaims>>>(
+        this.sealed.read<SealedPartEnvelope<StoredSessionPart<UserClaims>>>(
           cookies,
           sessionName,
         ),
@@ -169,6 +174,7 @@ export class NewStatelessSessionStore<
       expiresAt,
       authorization,
       authentication,
+      extensions,
     } = payload;
 
     const partsMeta: ExpectedParts = {
@@ -176,16 +182,21 @@ export class NewStatelessSessionStore<
       authentication: Boolean(authentication),
     };
 
+    const sessionData: StoredSessionPart<UserClaims> = {
+      user,
+      issuedAt,
+      updatedAt,
+      expiresAt,
+      ...(extensions && Object.keys(extensions).length > 0
+        ? { extensions }
+        : {}),
+    };
+
     const [sessionWrites, authzWrites, authnWrites] = await Promise.all([
       this.sealed.plan(
         cookies,
         this.name('Session'),
-        this.wrap(
-          'Session',
-          sid,
-          { user, issuedAt, updatedAt, expiresAt },
-          partsMeta,
-        ),
+        this.wrap('Session', sid, sessionData, partsMeta),
       ),
       authorization
         ? this.sealed.plan(
@@ -227,21 +238,26 @@ export class NewStatelessSessionStore<
     }
 
     const cookies = await this.cookieStore();
-    const { user, issuedAt, updatedAt, expiresAt } = payload;
+    const { user, issuedAt, updatedAt, expiresAt, extensions } = payload;
     const partsMeta: ExpectedParts = {
       authorization: Boolean(payload.authorization),
       authentication: Boolean(payload.authentication),
     };
 
+    const sessionData: StoredSessionPart<UserClaims> = {
+      user,
+      issuedAt,
+      updatedAt,
+      expiresAt,
+      ...(extensions && Object.keys(extensions).length > 0
+        ? { extensions }
+        : {}),
+    };
+
     const writes = await this.sealed.plan(
       cookies,
       this.name('Session'),
-      this.wrap(
-        'Session',
-        payload.sid,
-        { user, issuedAt, updatedAt, expiresAt },
-        partsMeta,
-      ),
+      this.wrap('Session', payload.sid, sessionData, partsMeta),
     );
     const totalBytes = this.totalBytesWithExisting(cookies, 'Session', writes);
     if (totalBytes > SESSION_COOKIE_HEADER_LIMIT_BYTES) {

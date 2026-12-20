@@ -1,3 +1,5 @@
+import { LogoutForm } from './logout-form';
+
 export default function HomePage() {
   return (
     <main style={{ margin: '48px auto', maxWidth: 720, padding: 24 }}>
@@ -12,9 +14,7 @@ export default function HomePage() {
       <div style={{ display: 'flex', gap: 12, marginTop: 28 }}>
         <a href="/auth/login?returnTo=/profile">Log in</a>
         <a href="/profile">View client profile</a>
-        <form action="/auth/logout" method="post">
-          <button type="submit">Log out</button>
-        </form>
+        <LogoutForm />
       </div>
     </main>
   );

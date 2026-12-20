@@ -229,11 +229,9 @@ async function handler<UserClaims extends Claims>(
 
   const state = requestUrl.searchParams.get('state');
   if (!state) {
-    // Still clear any invalid/stale cookie if desired? Preserve pending tx when state is simply absent,
-    // except if caller had a missing cookie we throw MissingStateParamError / MissingStateCookieError.
-    // Match state presence check with transaction consumption:
-    const consumed = await transactionStore.read();
-    if (!consumed) {
+    const hasActive = await transactionStore.hasActiveTransactions();
+    if (!hasActive) {
+      transactionStore.destroy();
       throw new MissingStateCookieError();
     }
     throw new MissingStateParamError();
