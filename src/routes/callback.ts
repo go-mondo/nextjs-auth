@@ -94,7 +94,7 @@ export const callbackHandlerFactory =
         requestUrl,
         method,
         transactionStoreFactory(instance.config, cookieStore),
-        sessionStoreFactory<UserClaims>(instance.config, instance.cookies),
+        sessionStoreFactory<UserClaims>(instance.config, () => cookieStore),
         options,
       );
     } catch (e) {

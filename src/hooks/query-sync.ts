@@ -1,4 +1,8 @@
-import type { QueryClient, QueryKey } from '@tanstack/react-query';
+import type {
+  QueryClient,
+  QueryKey,
+  QueryKeyHashFunction,
+} from '@tanstack/react-query';
 import {
   type AuthStateChangeEvent,
   subscribeAuthStateChange,
@@ -8,6 +12,7 @@ export type AuthQueryKind = 'profile' | 'access-token';
 
 type TrackedAuthQuery = {
   queryKey: QueryKey;
+  queryHash: string;
   kind: AuthQueryKind;
 };
 
@@ -20,26 +25,81 @@ type ClientAuthRegistry = {
 const registries = new WeakMap<QueryClient, ClientAuthRegistry>();
 
 /**
- * Registers an auth query key (`useUserProfile` or `useAccessToken`) with a
- * single per-`QueryClient` coordinator.
+ * Resolves the canonical TanStack Query hash for a query key, honoring both
+ * per-query and `QueryClient`-level `queryKeyHashFn` overrides as well as
+ * TanStack Query's key-order-independent default hashing.
+ */
+export function resolveQueryHash<TQueryKey extends QueryKey = QueryKey>(
+  queryClient: QueryClient,
+  queryKey: TQueryKey,
+  queryKeyHashFn?: QueryKeyHashFunction<TQueryKey>,
+): string {
+  if (typeof queryClient.defaultQueryOptions === 'function') {
+    const defaulted = queryClient.defaultQueryOptions({
+      queryKey,
+      ...(queryKeyHashFn ? { queryKeyHashFn } : {}),
+    });
+    if (typeof defaulted.queryHash === 'string') {
+      return defaulted.queryHash;
+    }
+  }
+
+  if (queryKeyHashFn) {
+    return queryKeyHashFn(queryKey);
+  }
+
+  return canonicalSerializeKey(queryKey);
+}
+
+function canonicalSerializeKey(value: unknown): string {
+  try {
+    return JSON.stringify(value, (_, item: unknown) => {
+      if (isPlainObject(item)) {
+        const sorted: Record<string, unknown> = {};
+        for (const key of Object.keys(item).sort()) {
+          sorted[key] = item[key];
+        }
+        return sorted;
+      }
+      return item;
+    });
+  } catch {
+    return String(value);
+  }
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+/**
+ * Registers an auth query (`useUserProfile` or `useAccessToken`) with a single
+ * per-`QueryClient` coordinator keyed by TanStack Query's canonical `queryHash`.
  *
- * Because subscription lifetime tracks the cached queries rather than
- * individual React component mounts:
- * - Multiple mounted hooks sharing a query key reset/invalidate it only once
- *   per auth event.
+ * Because subscription lifetime tracks cached queries rather than individual
+ * React component mounts:
+ * - Multiple mounted hooks sharing a TanStack query identity (including object
+ *   keys with different property insertion orders or custom hash functions)
+ *   invalidate it only once per auth event.
  * - Cached queries whose components have unmounted are still removed on logout
  *   or account switch so remounts (even with `staleTime: Infinity`) cannot
  *   reuse a previous account's credentials.
  * - Mounted disabled (`enabled: false`) observers stay attached and drop stale
  *   data immediately without being prematurely detached from the cache.
- * - `logout` cancels and clears without refetching (preventing repopulation
- *   while a logout POST is pending and preventing `ERR_INVALID_REFRESH_TOKEN`
- *   refetch loops), whereas `identity-change` refetches active observers once.
+ * - `logout` cancels and clears without refetching (preserving the initiating
+ *   query's terminal 401 error), whereas `identity-change` cancels, explicitly
+ *   clears data (never restoring `initialData`), and refetches active observers
+ *   once.
  */
 export function registerAuthQuery(
   queryClient: QueryClient,
   queryKey: QueryKey,
   kind: AuthQueryKind,
+  queryHash: string = resolveQueryHash(queryClient, queryKey),
 ): () => void {
   let registry = registries.get(queryClient);
   if (!registry) {
@@ -47,8 +107,7 @@ export function registerAuthQuery(
     registries.set(queryClient, registry);
   }
 
-  const serializedKey = serializeQueryKey(queryKey);
-  registry.keys.set(serializedKey, { queryKey, kind });
+  registry.keys.set(queryHash, { queryKey, queryHash, kind });
 
   ensureSubscribed(queryClient, registry);
 
@@ -63,22 +122,11 @@ export function registerAuthQuery(
 
   const activeRegistry = registry;
   return () => {
-    activeRegistry.keys.delete(serializedKey);
+    activeRegistry.keys.delete(queryHash);
     if (activeRegistry.keys.size === 0) {
       detachRegistry(activeRegistry);
     }
   };
-}
-
-/**
- * Serializes a query key deterministically for deduplication.
- */
-export function serializeQueryKey(queryKey: QueryKey): string {
-  try {
-    return JSON.stringify(queryKey);
-  } catch {
-    return String(queryKey);
-  }
 }
 
 function ensureSubscribed(
@@ -101,8 +149,7 @@ function ensureSubscribed(
         if (cacheEvent.type !== 'removed') {
           return;
         }
-        const removedKey = serializeQueryKey(cacheEvent.query.queryKey);
-        registry.keys.delete(removedKey);
+        registry.keys.delete(cacheEvent.query.queryHash);
         if (registry.keys.size === 0) {
           detachRegistry(registry);
         }
@@ -130,9 +177,9 @@ function handleAuthStateEvent(
   const hasRealCache = typeof queryClient.getQueryCache === 'function';
   const cache = hasRealCache ? queryClient.getQueryCache() : undefined;
 
-  for (const { queryKey, kind } of [...registry.keys.values()]) {
+  for (const { queryKey, queryHash, kind } of [...registry.keys.values()]) {
     if (cache) {
-      const query = cache.find({ queryKey, exact: true });
+      const query = cache.get(queryHash);
       if (!query) {
         continue;
       }
@@ -142,18 +189,34 @@ function handleAuthStateEvent(
       // Truly unmounted cached query (zero observers): remove completely so a
       // later remount (even with `staleTime: Infinity`) cannot read stale data.
       if (observersCount === 0) {
-        void queryClient.cancelQueries({ queryKey, exact: true });
-        queryClient.removeQueries({ queryKey, exact: true });
+        void query.cancel({ revert: false });
+        cache.remove(query);
         continue;
       }
 
       if (event.reason === 'logout') {
+        const isInitiatingQuery =
+          event.source?.queryClient === queryClient &&
+          event.source.queryHash === queryHash;
+
+        if (isInitiatingQuery && kind === 'access-token') {
+          // Preserve the initiating fetch so TanStack Query settles with the
+          // thrown FetchAccessTokenError, while immediately clearing any prior
+          // cached token value.
+          query.setState({
+            data: undefined,
+            dataUpdatedAt: 0,
+            isInvalidated: true,
+          });
+          continue;
+        }
+
         // Cancel and clear immediately WITHOUT refetching so an in-flight
         // logout POST cannot repopulate the outgoing account and a revoked
         // refresh token cannot trigger a refetch loop.
-        void queryClient.cancelQueries({ queryKey, exact: true });
+        void query.cancel({ revert: false });
         if (kind === 'profile') {
-          queryClient.setQueryData(queryKey, null);
+          query.setData(null);
         } else {
           clearTokenQueryState(query);
         }
@@ -161,21 +224,24 @@ function handleAuthStateEvent(
       }
 
       // `identity-change` for a mounted query (observersCount > 0):
+      void query.cancel({ revert: false });
       if (kind === 'profile') {
-        void queryClient.cancelQueries({ queryKey, exact: true });
-        queryClient.setQueryData(queryKey, null);
+        query.setData(null);
         if (query.isActive()) {
-          void queryClient.invalidateQueries({ queryKey, exact: true });
+          void queryClient.invalidateQueries({
+            predicate: (candidate) => candidate.queryHash === queryHash,
+          });
         }
-      } else if (query.isActive()) {
-        // Active (enabled) token observer: reset ONCE per (QueryClient, key)
-        // to drop the old token and trigger a single refetch for the new user.
-        void queryClient.resetQueries({ queryKey, exact: true });
       } else {
-        // Disabled (enabled: false) mounted token observer: keep attached and
-        // clear cached data without forcing a refetch.
-        void queryClient.cancelQueries({ queryKey, exact: true });
+        // Explicitly clear token state instead of calling `resetQueries`, which
+        // would restore `initialData` from the previous account while the
+        // refetch is pending or if it fails.
         clearTokenQueryState(query);
+        if (query.isActive()) {
+          void queryClient.invalidateQueries({
+            predicate: (candidate) => candidate.queryHash === queryHash,
+          });
+        }
       }
       continue;
     }
@@ -194,7 +260,9 @@ function handleAuthStateEvent(
       queryClient.setQueryData?.(queryKey, null);
       void queryClient.invalidateQueries?.({ queryKey, exact: true });
     } else {
-      void queryClient.resetQueries?.({ queryKey, exact: true });
+      void queryClient.cancelQueries?.({ queryKey, exact: true });
+      queryClient.setQueryData?.(queryKey, undefined);
+      void queryClient.invalidateQueries?.({ queryKey, exact: true });
     }
   }
 }

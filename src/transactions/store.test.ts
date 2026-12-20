@@ -1,7 +1,11 @@
 import { serialize } from 'cookie';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type CookieStore, HttpCookieStore } from '../http/cookies';
-import { COOKIE_LIMIT_BYTES } from '../session/stores/sealed-cookies';
+import {
+  AUTH_COOKIE_HEADER_LIMIT_BYTES,
+  COOKIE_LIMIT_BYTES,
+  cookiePairsHeaderBytes,
+} from '../session/stores/sealed-cookies';
 import { createTestConfig } from '../test-utils';
 import {
   MAX_CONCURRENT_TRANSACTIONS,
@@ -324,6 +328,99 @@ describe('TransactionStore', () => {
 
     await expect(store.read()).resolves.toBeUndefined();
     expect(jar.get('transaction')).toBeUndefined();
+  });
+
+  it('budgets existing session cookies and pending transactions together under AUTH_COOKIE_HEADER_LIMIT_BYTES', async () => {
+    const config = createTestConfig();
+    const jar = new MemoryCookieStore();
+
+    // Populate a valid ~11,826-byte session across the three default session cookies.
+    jar.set('__Host-Mondo.Session', 's'.repeat(3900), {});
+    jar.set('__Host-Mondo.Authorization', 'a'.repeat(3900), {});
+    jar.set('__Host-Mondo.Authentication', 'i'.repeat(3950), {});
+
+    const store = transactionStoreFactory(config, jar);
+
+    // Three sequential logins with 750-character return_to filters must prune
+    // older transactions so the combined Cookie header stays within budget.
+    for (let i = 1; i <= 3; i++) {
+      await store.save({
+        code_verifier: `verifier-${i}-${'v'.repeat(43)}`,
+        nonce: `nonce-${i}-${'n'.repeat(43)}`,
+        state: `state-${i}-${'s'.repeat(43)}`,
+        return_to: `https://app.example.com/search?filter=${'x'.repeat(750)}&tab=${i}`,
+      });
+
+      const headerBytes = cookiePairsHeaderBytes(jar.getAll());
+      expect(headerBytes).toBeLessThanOrEqual(AUTH_COOKIE_HEADER_LIMIT_BYTES);
+    }
+
+    // The newest login must succeed and existing session cookies must remain intact.
+    await expect(
+      store.consume(`state-3-${'s'.repeat(43)}`),
+    ).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { state: `state-3-${'s'.repeat(43)}` },
+    });
+    expect(jar.get('__Host-Mondo.Session')?.value).toHaveLength(3900);
+
+    // A single login that cannot fit alongside the existing session even after
+    // pruning all other transactions is declined with 400 before redirecting.
+    const writesBefore = jar.writes.length;
+    await expect(
+      store.save({
+        code_verifier: 'v'.repeat(43),
+        nonce: 'n'.repeat(43),
+        state: 'oversized-combined-state',
+        return_to: `https://app.example.com/search?filter=${'q'.repeat(1800)}`,
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(jar.writes.length).toBe(writesBefore);
+  });
+
+  it('limits transaction scanning and cleanup strictly to owned names (legacy base and 12-hex suffix)', async () => {
+    const config = createTestConfig({
+      transaction: { name: '__Host-Mondo' },
+    });
+    const jar = new MemoryCookieStore();
+
+    // Default session cookies share the `__Host-Mondo.` prefix, plus an unrelated cookie.
+    jar.set('__Host-Mondo.Session', 'session-value', {});
+    jar.set('__Host-Mondo.Authorization', 'authz-value', {});
+    jar.set('__Host-Mondo.Authentication', 'authn-value', {});
+    jar.set('__Host-Mondo.custom', 'custom-value', {});
+    // Stale legacy base cookie IS owned and should be cleaned up.
+    jar.set('__Host-Mondo', 'corrupt-legacy-tx', {});
+
+    const store = transactionStoreFactory(config, jar);
+
+    await store.save({
+      code_verifier: 'verifier-1',
+      nonce: 'nonce-1',
+      state: 'state-prefix-collision',
+    });
+
+    // Session cookies and unrelated cookies sharing the prefix must survive!
+    expect(jar.get('__Host-Mondo.Session')?.value).toBe('session-value');
+    expect(jar.get('__Host-Mondo.Authorization')?.value).toBe('authz-value');
+    expect(jar.get('__Host-Mondo.Authentication')?.value).toBe('authn-value');
+    expect(jar.get('__Host-Mondo.custom')?.value).toBe('custom-value');
+    // Corrupt legacy base cookie was cleaned up.
+    expect(jar.get('__Host-Mondo')).toBeUndefined();
+
+    // Consuming and destroying must also leave non-transaction cookies untouched.
+    await expect(
+      store.consume('state-prefix-collision'),
+    ).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { state: 'state-prefix-collision' },
+    });
+    store.destroy();
+
+    expect(jar.get('__Host-Mondo.Session')?.value).toBe('session-value');
+    expect(jar.get('__Host-Mondo.Authorization')?.value).toBe('authz-value');
+    expect(jar.get('__Host-Mondo.Authentication')?.value).toBe('authn-value');
+    expect(jar.get('__Host-Mondo.custom')?.value).toBe('custom-value');
   });
 });
 

@@ -9,7 +9,7 @@ import { useEffect } from 'react';
 import { getPublicSessionRoute } from '../config/routes';
 import type { Claims, UserProfile } from '../session/types';
 import { getAuthGeneration, trackUserSubject } from './auth-sync';
-import { registerAuthQuery, serializeQueryKey } from './query-sync';
+import { registerAuthQuery, resolveQueryHash } from './query-sync';
 
 /**
  * JSON shapes accepted from the mounted session route.
@@ -158,12 +158,21 @@ export function useUserProfile<
     ] satisfies UseUserProfileQueryKey)) as TQueryKey;
 
   const queryClient = useQueryClient();
-  const serializedKey = serializeQueryKey(resolvedQueryKey);
+  const queryHash = resolveQueryHash(
+    queryClient,
+    resolvedQueryKey,
+    queryOptions.queryKeyHashFn,
+  );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: serializedKey tracks structural changes to resolvedQueryKey
+  // biome-ignore lint/correctness/useExhaustiveDependencies: queryHash tracks canonical TanStack Query identity for resolvedQueryKey
   useEffect(() => {
-    return registerAuthQuery(queryClient, resolvedQueryKey, 'profile');
-  }, [queryClient, serializedKey]);
+    return registerAuthQuery(
+      queryClient,
+      resolvedQueryKey,
+      'profile',
+      queryHash,
+    );
+  }, [queryClient, queryHash]);
 
   return useQuery({
     queryKey: resolvedQueryKey,

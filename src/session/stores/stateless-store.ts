@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Config } from '../../config/types';
 import { getSecretKeyring } from '../../crypto/secrets';
 import type { CookieProvider, CookieStore } from '../../http/cookies';
+import { isOwnedTransactionCookieName } from '../../transactions/store';
 import { Session } from '../model';
 import type {
   Claims,
@@ -11,7 +12,9 @@ import type {
 } from '../types';
 import { AbstractSessionStore } from './abstract-store';
 import {
+  AUTH_COOKIE_HEADER_LIMIT_BYTES,
   cookieHeaderBytes,
+  cookiePairsHeaderBytes,
   MAX_PIECES,
   SESSION_COOKIE_HEADER_LIMIT_BYTES,
   SealedCookies,
@@ -226,12 +229,7 @@ export class NewStatelessSessionStore<
     ]);
 
     const writes = [...sessionWrites, ...authzWrites, ...authnWrites];
-    const bytes = cookieHeaderBytes(writes);
-    if (bytes > SESSION_COOKIE_HEADER_LIMIT_BYTES) {
-      throw new Error(
-        `The session's cookies need ${bytes} bytes of a request's Cookie header, more than ${SESSION_COOKIE_HEADER_LIMIT_BYTES}.`,
-      );
-    }
+    this.assertCookieHeaderBudget(cookies, writes);
     this.write(cookies, writes);
   }
 
@@ -266,12 +264,10 @@ export class NewStatelessSessionStore<
       this.name('Session'),
       this.wrap('Session', payload.sid, sessionData, partsMeta),
     );
-    const totalBytes = this.totalBytesWithExisting(cookies, 'Session', writes);
-    if (totalBytes > SESSION_COOKIE_HEADER_LIMIT_BYTES) {
-      throw new Error(
-        `The session's cookies need ${totalBytes} bytes of a request's Cookie header, more than ${SESSION_COOKIE_HEADER_LIMIT_BYTES}.`,
-      );
-    }
+    this.assertCookieHeaderBudget(
+      cookies,
+      this.sessionEntriesWithExisting(cookies, 'Session', writes),
+    );
     this.write(cookies, writes);
   }
 
@@ -294,16 +290,10 @@ export class NewStatelessSessionStore<
       this.name('Authorization'),
       this.wrap('Authorization', payload.sid, payload.authorization),
     );
-    const totalBytes = this.totalBytesWithExisting(
+    this.assertCookieHeaderBudget(
       cookies,
-      'Authorization',
-      writes,
+      this.sessionEntriesWithExisting(cookies, 'Authorization', writes),
     );
-    if (totalBytes > SESSION_COOKIE_HEADER_LIMIT_BYTES) {
-      throw new Error(
-        `The session's cookies need ${totalBytes} bytes of a request's Cookie header, more than ${SESSION_COOKIE_HEADER_LIMIT_BYTES}.`,
-      );
-    }
     this.write(cookies, writes);
   }
 
@@ -362,11 +352,59 @@ export class NewStatelessSessionStore<
     return true;
   }
 
-  private totalBytesWithExisting(
+  private assertCookieHeaderBudget(
+    cookies: CookieStore,
+    sessionWrites: SealedCookieWrites,
+  ): void {
+    const sessionBytes = cookieHeaderBytes(sessionWrites);
+    if (sessionBytes > SESSION_COOKIE_HEADER_LIMIT_BYTES) {
+      throw new Error(
+        `The session's cookies need ${sessionBytes} bytes of a request's Cookie header, more than ${SESSION_COOKIE_HEADER_LIMIT_BYTES}.`,
+      );
+    }
+
+    const remainingTransactions = this.getRemainingTransactionCookies(cookies);
+    if (remainingTransactions.length === 0) {
+      return;
+    }
+
+    const sessionPairs = sessionWrites
+      .filter(([, value]) => value !== '')
+      .map(([name, value]) => ({ name, value }));
+    const combinedBytes = cookiePairsHeaderBytes([
+      ...sessionPairs,
+      ...remainingTransactions,
+    ]);
+    if (combinedBytes > AUTH_COOKIE_HEADER_LIMIT_BYTES) {
+      throw new Error(
+        `The session's cookies combined with pending login cookies need ${combinedBytes} bytes of a request's Cookie header, more than ${AUTH_COOKIE_HEADER_LIMIT_BYTES}.`,
+      );
+    }
+  }
+
+  private getRemainingTransactionCookies(
+    cookies: CookieStore,
+  ): Array<{ name: string; value: string }> {
+    const txName = this.config.transaction.name;
+    if (typeof cookies.getAll === 'function') {
+      return cookies
+        .getAll()
+        .filter(
+          (entry) =>
+            entry.value.length > 0 &&
+            isOwnedTransactionCookieName(entry.name, txName),
+        );
+    }
+
+    const base = cookies.get(txName);
+    return base?.value ? [base] : [];
+  }
+
+  private sessionEntriesWithExisting(
     cookies: CookieStore,
     replacing: CookieType,
     newWrites: SealedCookieWrites,
-  ): number {
+  ): SealedCookieWrites {
     const entries: SealedCookieWrites = [...newWrites];
     for (const type of COOKIE_TYPES) {
       if (type === replacing) continue;
@@ -384,7 +422,7 @@ export class NewStatelessSessionStore<
         }
       }
     }
-    return cookieHeaderBytes(entries);
+    return entries;
   }
 
   private name(type: CookieType): string {

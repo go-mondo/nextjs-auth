@@ -549,7 +549,7 @@ describe('createAccessTokenProvider', () => {
 
     notifyAuthStateChange('identity-change', 'user_b');
 
-    expect(queryClientMock.resetQueries).toHaveBeenCalledWith({
+    expect(queryClientMock.cancelQueries).toHaveBeenCalledWith({
       queryKey: [
         'mondo-auth',
         'access-token',
@@ -561,6 +561,34 @@ describe('createAccessTokenProvider', () => {
       ],
       exact: true,
     });
+    expect(queryClientMock.setQueryData).toHaveBeenCalledWith(
+      [
+        'mondo-auth',
+        'access-token',
+        '/auth/access-token',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ],
+      undefined,
+    );
+    expect(queryClientMock.invalidateQueries).toHaveBeenCalledWith({
+      queryKey: [
+        'mondo-auth',
+        'access-token',
+        '/auth/access-token',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ],
+      exact: true,
+    });
+
+    queryClientMock.cancelQueries.mockClear();
+    queryClientMock.setQueryData.mockClear();
+    queryClientMock.invalidateQueries.mockClear();
 
     notifyAuthStateChange('logout', null);
     expect(queryClientMock.cancelQueries).toHaveBeenCalledWith({
@@ -587,11 +615,86 @@ describe('createAccessTokenProvider', () => {
       ],
       undefined,
     );
+    expect(queryClientMock.invalidateQueries).not.toHaveBeenCalled();
 
     await expect(provider.getAccessToken()).resolves.toMatchObject({
       accessToken: 'user-b-token',
     });
     expect(fetch).toHaveBeenCalledTimes(2);
+    provider.dispose();
+  });
+
+  it('rejects obsolete user A token responses (200 and 401) after switching to user B without touching user B cache', async () => {
+    let resolveUserA200!: (value: unknown) => void;
+    let resolveUserA401!: (value: unknown) => void;
+    const fetchMock = vi
+      .fn()
+      // 1. User A request (delayed 200)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveUserA200 = resolve;
+          }),
+      )
+      // 2. User B request (succeeds immediately)
+      .mockResolvedValueOnce(tokenResponse('user-b-token'))
+      // 3. User B request for a second scenario (delayed 401 from old user B before switch to C)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveUserA401 = resolve;
+          }),
+      )
+      // 4. User C request (succeeds immediately)
+      .mockResolvedValueOnce(tokenResponse('user-c-token'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const provider = createAccessTokenProvider();
+
+    // Scenario 1: A's delayed 200 settles after switching to B.
+    const pendingUserA = provider.getAccessToken();
+    notifyAuthStateChange('identity-change', 'user_b');
+
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'user-b-token',
+    });
+
+    resolveUserA200(tokenResponse('stale-user-a-token'));
+    await expect(pendingUserA).rejects.toMatchObject({
+      rawError: 'ERR_AUTH_STATE_CHANGED',
+    });
+
+    // B's cached token is still served with no extra fetch.
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'user-b-token',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Scenario 2: B's delayed 401 ERR_MISSING_SESSION settles after switching to C.
+    const pendingUserB = provider.getAccessToken({ refresh: true });
+    notifyAuthStateChange('identity-change', 'user_c');
+
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'user-c-token',
+    });
+
+    resolveUserA401({
+      ok: false,
+      status: 401,
+      json: async () => ({
+        error: 'ERR_MISSING_SESSION',
+        error_description: 'A session is required.',
+      }),
+    });
+    await expect(pendingUserB).rejects.toMatchObject({
+      rawError: 'ERR_AUTH_STATE_CHANGED',
+    });
+
+    // C's cached token must NOT have been cleared by B's late 401!
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'user-c-token',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
     provider.dispose();
   });
 });

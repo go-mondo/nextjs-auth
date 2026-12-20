@@ -4,6 +4,7 @@ import {
   type QueryObserverOptions,
 } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FetchAccessTokenError } from '../errors/client';
 import type { AccessTokenResult } from '../oauth/access-token';
 import type { UserProfile } from '../session/types';
 
@@ -224,9 +225,19 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     });
     await new Promise((resolve) => setTimeout(resolve, 25));
 
-    // Must NOT refetch either endpoint in a loop!
+    // Must NOT refetch either endpoint in a loop, and the token observer must
+    // preserve the terminal FetchAccessTokenError (not reset to pending/null).
     expect(sessionCalls).toBe(1);
     expect(tokenCalls).toBe(1);
+    const tokenResult = tokenObserver.getCurrentResult();
+    expect(tokenResult.status).toBe('error');
+    expect(tokenResult.fetchStatus).toBe('idle');
+    expect(tokenResult.data).toBeUndefined();
+    expect(tokenResult.error).toBeInstanceOf(FetchAccessTokenError);
+    expect((tokenResult.error as FetchAccessTokenError).status).toBe(401);
+    expect((tokenResult.error as FetchAccessTokenError).rawError).toBe(
+      'ERR_INVALID_REFRESH_TOKEN',
+    );
 
     // Even if /auth/session is manually refetched for the SAME user_a,
     // terminal refresh failure stays latched and does not trigger another logout broadcast.
@@ -630,5 +641,366 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
 
     tab2Channel.close();
     tab1Provider.dispose();
+  });
+
+  it('preserves terminal 401 errors on the initiating token query for both initial ERR_MISSING_SESSION and refresh ERR_INVALID_REFRESH_TOKEN while clearing other queries', async () => {
+    const now = Math.floor(Date.now() / 1000);
+
+    // Part 1: Initial mount receives 401 ERR_MISSING_SESSION with retry: false.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 401,
+        json: async () => ({
+          error: 'ERR_MISSING_SESSION',
+          error_description: 'A session is required.',
+        }),
+      })),
+    );
+
+    useAccessToken({ retry: false });
+    const initialObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        AccessTokenResult,
+        Error,
+        AccessTokenResult
+      >,
+    );
+    const unsubInitial = initialObs.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(initialObs.getCurrentResult().status).toBe('error');
+    });
+    expect(initialObs.getCurrentResult().fetchStatus).toBe('idle');
+    expect(initialObs.getCurrentResult().data).toBeUndefined();
+    expect(initialObs.getCurrentResult().error).toBeInstanceOf(
+      FetchAccessTokenError,
+    );
+    expect(
+      (initialObs.getCurrentResult().error as FetchAccessTokenError).rawError,
+    ).toBe('ERR_MISSING_SESSION');
+
+    unsubInitial();
+    queryClient.clear();
+    resetTrackedUserSubject();
+
+    // Part 2: Signed-in query with cached token + profile gets 401 ERR_INVALID_REFRESH_TOKEN on refresh.
+    let tokenFetches = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/auth/session') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ user: { tnt: 't1', sub: 'user_a' } }),
+          };
+        }
+        tokenFetches += 1;
+        if (tokenFetches === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              accessToken: 'initial-token',
+              expiresAt: now + 300,
+            }),
+          };
+        }
+        return {
+          ok: false,
+          status: 401,
+          json: async () => ({
+            error: 'ERR_INVALID_REFRESH_TOKEN',
+            error_description: 'Refresh token revoked.',
+          }),
+        };
+      }),
+    );
+
+    useUserProfile({ retry: false });
+    const profileObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        UserProfile<Record<string, unknown>> | null,
+        Error,
+        UserProfile<Record<string, unknown>> | undefined
+      >,
+    );
+    const unsubProfile = profileObs.subscribe(() => {});
+
+    useAccessToken({ retry: false });
+    const tokenObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        AccessTokenResult,
+        Error,
+        AccessTokenResult
+      >,
+    );
+    const unsubToken = tokenObs.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(profileObs.getCurrentResult().data?.sub).toBe('user_a');
+      expect(tokenObs.getCurrentResult().data?.accessToken).toBe(
+        'initial-token',
+      );
+    });
+
+    await tokenObs.refetch();
+
+    // Initiating query cleared its stale token AND reports the terminal 401 error.
+    expect(tokenObs.getCurrentResult().status).toBe('error');
+    expect(tokenObs.getCurrentResult().fetchStatus).toBe('idle');
+    expect(tokenObs.getCurrentResult().data).toBeUndefined();
+    expect(tokenObs.getCurrentResult().error).toBeInstanceOf(
+      FetchAccessTokenError,
+    );
+    expect(
+      (tokenObs.getCurrentResult().error as FetchAccessTokenError).rawError,
+    ).toBe('ERR_INVALID_REFRESH_TOKEN');
+
+    // Other mounted queries (profile) were cleared without refetching.
+    expect(profileObs.getCurrentResult().data).toBeUndefined();
+
+    unsubToken();
+    unsubProfile();
+  });
+
+  it('never restores previous account initialData on identity-change during a slow or failing refetch', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    let resolveUserBFetch!: (value: unknown) => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveUserBFetch = resolve;
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    useAccessToken({
+      initialData: {
+        accessToken: 'user-a-initial-token',
+        expiresAt: now + 300,
+      },
+      staleTime: Number.POSITIVE_INFINITY,
+      retry: false,
+    });
+    const tokenObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        AccessTokenResult,
+        Error,
+        AccessTokenResult
+      >,
+    );
+    const unsub = tokenObs.subscribe(() => {});
+
+    expect(tokenObs.getCurrentResult().data?.accessToken).toBe(
+      'user-a-initial-token',
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(0);
+
+    // Account switches to B while B's refetch is still pending.
+    notifyAuthStateChange('identity-change', 'user_b');
+
+    // User A's initialData MUST NOT be exposed while B's fetch is in flight.
+    expect(tokenObs.getCurrentResult().data).toBeUndefined();
+    await vi.waitFor(() => {
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+    expect(tokenObs.getCurrentResult().data).toBeUndefined();
+
+    // User B's request fails with 403 — User A's initialData must STILL not come back.
+    resolveUserBFetch({
+      ok: false,
+      status: 403,
+      json: async () => ({
+        error: 'ERR_FORBIDDEN',
+        error_description: 'Forbidden.',
+      }),
+    });
+
+    await vi.waitFor(() => {
+      expect(tokenObs.getCurrentResult().status).toBe('error');
+    });
+    expect(tokenObs.getCurrentResult().data).toBeUndefined();
+    expect(
+      (tokenObs.getCurrentResult().error as FetchAccessTokenError).status,
+    ).toBe(403);
+
+    unsub();
+  });
+
+  it('uses TanStack canonical queryHash for key-order-independent deduplication, custom queryKeyHashFn, and clean channel teardown', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    let activeChannels = 0;
+    let closedChannels = 0;
+
+    class TrackedChannel {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+      constructor(readonly name: string) {
+        activeChannels += 1;
+      }
+      postMessage() {}
+      close() {
+        closedChannels += 1;
+      }
+    }
+    vi.stubGlobal('BroadcastChannel', TrackedChannel);
+
+    let fetchCount = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        fetchCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            accessToken: `tok-${fetchCount}`,
+            expiresAt: now + 300,
+          }),
+        };
+      }),
+    );
+
+    // Two hooks with equivalent object keys in different property insertion order.
+    useAccessToken({
+      queryKey: ['token', { a: 1, b: 2 }] as unknown as readonly [
+        'mondo-auth',
+        'access-token',
+        string,
+        string | undefined,
+        boolean | undefined,
+        number | undefined,
+        string | undefined,
+      ],
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const obs1 = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        AccessTokenResult,
+        Error,
+        AccessTokenResult
+      >,
+    );
+    const unsub1 = obs1.subscribe(() => {});
+
+    useAccessToken({
+      queryKey: ['token', { b: 2, a: 1 }] as unknown as readonly [
+        'mondo-auth',
+        'access-token',
+        string,
+        string | undefined,
+        boolean | undefined,
+        number | undefined,
+        string | undefined,
+      ],
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const obs2 = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        AccessTokenResult,
+        Error,
+        AccessTokenResult
+      >,
+    );
+    const unsub2 = obs2.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(obs1.getCurrentResult().data?.accessToken).toBe('tok-1');
+      expect(obs2.getCurrentResult().data?.accessToken).toBe('tok-1');
+    });
+    expect(fetchCount).toBe(1);
+
+    // One identity change must trigger exactly ONE refetch (total = 2), not two!
+    notifyAuthStateChange('identity-change', 'user_b');
+    await vi.waitFor(() => {
+      expect(obs1.getCurrentResult().data?.accessToken).toBe('tok-2');
+      expect(obs2.getCurrentResult().data?.accessToken).toBe('tok-2');
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(fetchCount).toBe(2);
+
+    // Custom queryKeyHashFn must also invalidate once and tear down cleanly.
+    let customFetches = 0;
+    const customHashFn = (key: readonly unknown[]) =>
+      `custom:${String(key[0])}`;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/auth/custom-token') {
+          customFetches += 1;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              accessToken: `custom-tok-${customFetches}`,
+              expiresAt: now + 300,
+            }),
+          };
+        }
+        fetchCount += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            accessToken: `tok-${fetchCount}`,
+            expiresAt: now + 300,
+          }),
+        };
+      }),
+    );
+
+    useAccessToken({
+      route: '/auth/custom-token',
+      queryKey: ['custom-resource', { v: 1 }] as unknown as readonly [
+        'mondo-auth',
+        'access-token',
+        string,
+        string | undefined,
+        boolean | undefined,
+        number | undefined,
+        string | undefined,
+      ],
+      queryKeyHashFn: customHashFn,
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const customObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        AccessTokenResult,
+        Error,
+        AccessTokenResult
+      >,
+    );
+    const unsubCustom = customObs.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(customObs.getCurrentResult().data?.accessToken).toBe(
+        'custom-tok-1',
+      );
+    });
+
+    notifyAuthStateChange('identity-change', 'user_c');
+    await vi.waitFor(() => {
+      expect(customObs.getCurrentResult().data?.accessToken).toBe(
+        'custom-tok-2',
+      );
+    });
+    expect(customFetches).toBe(2);
+
+    // Clearing the cache must remove every tracked queryHash and close the channel.
+    unsubCustom();
+    unsub2();
+    unsub1();
+    queryClient.clear();
+    expect(activeChannels).toBeGreaterThan(0);
+    expect(closedChannels).toBe(activeChannels);
   });
 });

@@ -2,7 +2,7 @@ import { serialize } from 'cookie';
 import { getIronSession } from 'iron-session';
 import { describe, expect, it } from 'vitest';
 import { getSecrets } from '../../crypto/secrets';
-import type { CookieStore } from '../../http/cookies';
+import { type CookieStore, HttpCookieStore } from '../../http/cookies';
 import { createTestConfig, testSecret } from '../../test-utils';
 import { fromTokenEndpointResponse, Session, toPublicSession } from '../model';
 import { epoch } from '../utils';
@@ -522,6 +522,51 @@ describe('NewStatelessSessionStore', () => {
     });
     expect(toPublicSession(afterTouch)).not.toHaveProperty('extensions');
   });
+
+  it('rejects writing a replacement session when combined with remaining pending transaction cookies it exceeds the auth Cookie header budget', async () => {
+    const jar = new Jar();
+    // Two remaining pending login transaction cookies from other tabs (~3,600 bytes).
+    jar.set('__Host-Mondo.Verification.0123456789ab', 't'.repeat(1800));
+    jar.set('__Host-Mondo.Verification.abcdef012345', 't'.repeat(1800));
+    jar.writes.length = 0;
+
+    const store = createStore(jar);
+    const largeSession = createSession({
+      // Session alone fits under 12 KB (~11.2 KB), but combined with the two
+      // remaining transaction cookies exceeds the 14 KB auth Cookie header budget.
+      refreshToken: 'r'.repeat(7000),
+    });
+
+    await expect(store.set(largeSession)).rejects.toThrow(
+      /combined with pending login cookies/i,
+    );
+    expect(jar.writes).toEqual([]);
+  });
+
+  it('does not double-count a transaction cookie already cleared on the same HttpCookieStore response', async () => {
+    const config = createTestConfig();
+    const request = new Request('https://app.example.com/auth/callback', {
+      headers: {
+        cookie: [
+          `__Host-Mondo.Verification.0123456789ab=${'t'.repeat(2000)}`,
+          `__Host-Mondo.Verification.abcdef012345=${'t'.repeat(1800)}`,
+        ].join('; '),
+      },
+    });
+    const response = new Response();
+    const cookies = new HttpCookieStore(request, response);
+
+    // Simulate callback consuming the first transaction cookie before writing the session.
+    cookies.set('__Host-Mondo.Verification.0123456789ab', '', { maxAge: 0 });
+
+    const store = new NewStatelessSessionStore(config, () => cookies);
+    const largeSession = createSession({
+      refreshToken: 'r'.repeat(7000),
+    });
+
+    await expect(store.set(largeSession)).resolves.toBeUndefined();
+    expect(response.headers.getSetCookie().length).toBeGreaterThan(1);
+  });
 });
 
 /** A browser's cookies for one origin: a write with `maxAge: 0` removes one. */
@@ -536,6 +581,13 @@ class Jar implements CookieStore {
   get(name: string) {
     const value = this.cookies.get(name);
     return value === undefined ? undefined : { name, value };
+  }
+
+  getAll() {
+    return [...this.cookies.entries()].map(([name, value]) => ({
+      name,
+      value,
+    }));
   }
 
   set(...args: unknown[]): void {

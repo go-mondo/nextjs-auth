@@ -23,6 +23,14 @@ export const MAX_PIECES = 10;
  */
 export const SESSION_COOKIE_HEADER_LIMIT_BYTES = 12 * 1024;
 
+/**
+ * The most bytes combined auth cookies (session + pending login transactions)
+ * may take in a request's `Cookie` header. Leaves 2 KB of headroom under Node's
+ * default 16 KB HTTP header limit for the request line and other headers while
+ * still allowing a full-sized session to initiate a login transaction.
+ */
+export const AUTH_COOKIE_HEADER_LIMIT_BYTES = 14 * 1024;
+
 /** The first piece leads with the last piece's index and a `.`: one digit, since there are at most 10 pieces. */
 const LAST_INDEX_PREFIX_LENGTH = 2;
 
@@ -238,10 +246,21 @@ function piece(name: string, index: number): string {
 
 /** The bytes that `writes` add to a request's `Cookie` header once a browser holds them: `name=value`, `; ` apart. */
 export function cookieHeaderBytes(writes: SealedCookieWrites): number {
-  const held = writes.filter(([, value]) => value !== '');
+  return cookiePairsHeaderBytes(
+    writes
+      .filter(([, value]) => value !== '')
+      .map(([name, value]) => ({ name, value })),
+  );
+}
+
+/** The bytes that `pairs` take in a request's `Cookie` header: `name=value`, `; ` apart. */
+export function cookiePairsHeaderBytes(
+  pairs: ReadonlyArray<{ name: string; value: string }>,
+): number {
+  const held = pairs.filter((pair) => pair.value.length > 0);
   return held.reduce(
-    (total, [name, value], index) =>
-      total + (index > 0 ? 2 : 0) + name.length + 1 + value.length,
+    (total, pair, index) =>
+      total + (index > 0 ? 2 : 0) + pair.name.length + 1 + pair.value.length,
     0,
   );
 }

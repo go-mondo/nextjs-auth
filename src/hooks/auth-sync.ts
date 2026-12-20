@@ -9,10 +9,20 @@
 
 export type AuthStateChangeReason = 'logout' | 'identity-change' | 'clear';
 
+export type AuthStateChangeSource = {
+  queryClient?: unknown;
+  queryHash?: string;
+};
+
 export type AuthStateChangeEvent = {
   reason: AuthStateChangeReason;
   subject?: string | null;
   timestamp: number;
+  /**
+   * Local-only metadata identifying the TanStack Query that initiated a
+   * terminal failure notification. Never serialized across tabs.
+   */
+  source?: AuthStateChangeSource;
 };
 
 export type AuthStateChangeListener = (event: AuthStateChangeEvent) => void;
@@ -72,6 +82,7 @@ export function subscribeAuthStateChange(
 export function notifyAuthStateChange(
   reason: AuthStateChangeReason = 'logout',
   subject: string | null = null,
+  source?: AuthStateChangeSource,
 ): void {
   authGeneration += 1;
 
@@ -91,19 +102,19 @@ export function notifyAuthStateChange(
     }
   }
 
-  const event: AuthStateChangeEvent = {
+  const wireEvent: AuthStateChangeEvent = {
     reason,
     subject,
     timestamp: Date.now(),
   };
 
-  const nonce = `${event.timestamp}-${++eventCounter}-${Math.random().toString(36).slice(2)}`;
+  const nonce = `${wireEvent.timestamp}-${++eventCounter}-${Math.random().toString(36).slice(2)}`;
   recordNonce(nonce);
 
-  emitLocal(event);
+  emitLocal(source ? { ...wireEvent, source } : wireEvent);
 
   const payload: StoredSyncPayload = {
-    ...event,
+    ...wireEvent,
     nonce,
   };
 
@@ -166,12 +177,12 @@ export function markTokenAcquired(): void {
  * session transition occurs, preventing refetch loops when a revoked refresh
  * token coexists with a valid local session cookie.
  */
-export function notifySessionTerminated(): void {
+export function notifySessionTerminated(source?: AuthStateChangeSource): void {
   if (terminalTokenFailureLatched) {
     return;
   }
 
-  notifyAuthStateChange('logout', null);
+  notifyAuthStateChange('logout', null, source);
 }
 
 /**

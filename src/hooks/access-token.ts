@@ -13,12 +13,13 @@ import type {
   GetAccessTokenOptions,
 } from '../oauth/access-token';
 import {
+  type AuthStateChangeSource,
   getAuthGeneration,
   markTokenAcquired,
   notifySessionTerminated,
   subscribeAuthStateChange,
 } from './auth-sync';
-import { registerAuthQuery, serializeQueryKey } from './query-sync';
+import { registerAuthQuery, resolveQueryHash } from './query-sync';
 
 /**
  * Options for fetching an access token from browser code.
@@ -114,6 +115,13 @@ export type UseAccessTokenOptions<
 export async function fetchAccessToken(
   options: FetchAccessTokenOptions = {},
 ): Promise<AccessTokenResult> {
+  return fetchAccessTokenInternal(options);
+}
+
+async function fetchAccessTokenInternal(
+  options: FetchAccessTokenOptions,
+  source?: AuthStateChangeSource,
+): Promise<AccessTokenResult> {
   const {
     refresh,
     refreshBeforeExpiresIn,
@@ -143,23 +151,36 @@ export async function fetchAccessToken(
     method: body ? 'POST' : request?.method,
   });
 
+  if (getAuthGeneration() !== startGeneration) {
+    throw createSupersededTokenError();
+  }
+
   if (!response.ok) {
     const { status, rawError, message } =
       await getFetchAccessTokenErrorDetails(response);
-    if (
-      getAuthGeneration() === startGeneration &&
-      isTerminalSessionFailure(status, rawError)
-    ) {
-      notifySessionTerminated();
+    if (getAuthGeneration() !== startGeneration) {
+      throw createSupersededTokenError();
+    }
+    if (isTerminalSessionFailure(status, rawError)) {
+      notifySessionTerminated(source);
     }
     throw new FetchAccessTokenError(status, rawError, message);
   }
 
   const token = (await response.json()) as AccessTokenResult;
-  if (getAuthGeneration() === startGeneration) {
-    markTokenAcquired();
+  if (getAuthGeneration() !== startGeneration) {
+    throw createSupersededTokenError();
   }
+  markTokenAcquired();
   return token;
+}
+
+function createSupersededTokenError(): FetchAccessTokenError {
+  return new FetchAccessTokenError(
+    0,
+    'ERR_AUTH_STATE_CHANGED',
+    'Authentication state changed during token fetch.',
+  );
 }
 
 /**
@@ -198,6 +219,7 @@ export function createAccessTokenProvider(
     const key = getAccessTokenCacheKey(options);
     const startGlobalGeneration = globalGeneration;
     const startKeyGeneration = keyGenerations.get(key) ?? 0;
+    const startAuthGeneration = getAuthGeneration();
     let promise: Promise<AccessTokenResult>;
 
     promise = fetchAccessToken(options).then(
@@ -205,6 +227,7 @@ export function createAccessTokenProvider(
         const isCurrentGeneration =
           globalGeneration === startGlobalGeneration &&
           (keyGenerations.get(key) ?? 0) === startKeyGeneration &&
+          getAuthGeneration() === startAuthGeneration &&
           entries.get(key)?.promise === promise;
 
         if (isCurrentGeneration) {
@@ -213,7 +236,10 @@ export function createAccessTokenProvider(
         return token;
       },
       (error) => {
+        const isCurrentAuthGeneration =
+          getAuthGeneration() === startAuthGeneration;
         if (
+          isCurrentAuthGeneration &&
           error instanceof FetchAccessTokenError &&
           isTerminalSessionFailure(error.status, error.rawError)
         ) {
@@ -315,33 +341,40 @@ export function useAccessToken<
     ] satisfies UseAccessTokenQueryKey)) as TQueryKey;
 
   const queryClient = useQueryClient();
-  const serializedKey = serializeQueryKey(resolvedQueryKey);
+  const queryHash = resolveQueryHash(
+    queryClient,
+    resolvedQueryKey,
+    queryOptions.queryKeyHashFn,
+  );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: serializedKey tracks structural changes to resolvedQueryKey
+  // biome-ignore lint/correctness/useExhaustiveDependencies: queryHash tracks canonical TanStack Query identity for resolvedQueryKey
   useEffect(() => {
-    return registerAuthQuery(queryClient, resolvedQueryKey, 'access-token');
-  }, [queryClient, serializedKey]);
+    return registerAuthQuery(
+      queryClient,
+      resolvedQueryKey,
+      'access-token',
+      queryHash,
+    );
+  }, [queryClient, queryHash]);
 
   return useQuery({
     queryKey: resolvedQueryKey,
     queryFn: async (context?: { signal?: AbortSignal }) => {
-      const startGeneration = getAuthGeneration();
       const mergedRequest =
         context?.signal && !request?.signal
           ? { ...request, signal: context.signal }
           : request;
-      const result = await fetchAccessToken({
-        refresh,
-        refreshBeforeExpiresIn,
-        request: mergedRequest,
-        resource,
-        route,
-        scopes,
-      });
-      if (getAuthGeneration() !== startGeneration) {
-        throw new Error('Authentication state changed during token fetch.');
-      }
-      return result;
+      return fetchAccessTokenInternal(
+        {
+          refresh,
+          refreshBeforeExpiresIn,
+          request: mergedRequest,
+          resource,
+          route,
+          scopes,
+        },
+        { queryClient, queryHash },
+      );
     },
     ...queryOptions,
   } as UseQueryOptions<AccessTokenResult, Error, TData, TQueryKey>);
