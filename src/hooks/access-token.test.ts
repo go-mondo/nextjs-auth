@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FetchAccessTokenError } from '../errors/client';
 import {
@@ -6,9 +6,28 @@ import {
   fetchAccessToken,
   useAccessToken,
 } from './access-token';
+import { notifyAuthStateChange, resetTrackedUserSubject } from './auth-sync';
+
+const queryClientMock = vi.hoisted(() => ({
+  invalidateQueries: vi.fn(),
+  removeQueries: vi.fn(),
+  setQueryData: vi.fn(),
+}));
+
+const effectCleanups = vi.hoisted(() => [] as Array<() => void>);
+
+vi.mock('react', () => ({
+  useEffect: (fn: () => undefined | (() => void)) => {
+    const cleanup = fn();
+    if (typeof cleanup === 'function') {
+      effectCleanups.push(cleanup);
+    }
+  },
+}));
 
 vi.mock('@tanstack/react-query', () => ({
   useQuery: vi.fn((options: unknown) => options),
+  useQueryClient: vi.fn(() => queryClientMock),
 }));
 
 const originalPublicAccessTokenRoute =
@@ -18,9 +37,16 @@ describe('fetchAccessToken', () => {
   beforeEach(() => {
     delete process.env.NEXT_PUBLIC_ACCESS_TOKEN_ROUTE;
     vi.mocked(useQuery).mockClear();
+    vi.mocked(useQueryClient).mockClear();
+    queryClientMock.invalidateQueries.mockClear();
+    queryClientMock.removeQueries.mockClear();
+    resetTrackedUserSubject();
   });
 
   afterEach(() => {
+    while (effectCleanups.length > 0) {
+      effectCleanups.pop()?.();
+    }
     restorePublicAccessTokenRoute();
     vi.unstubAllGlobals();
   });
@@ -471,6 +497,65 @@ describe('createAccessTokenProvider', () => {
     ).resolves.toMatchObject({ accessToken: 'token-b' });
 
     expect(fetch).toHaveBeenCalledTimes(3);
+    provider.dispose();
+  });
+
+  it('prevents pending token requests from repopulating a cleared cache', async () => {
+    let resolveFirst!: (value: unknown) => void;
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(tokenResponse('fresh-token-after-clear'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const provider = createAccessTokenProvider();
+    const pending = provider.getAccessToken();
+
+    // Clear while the first request is still in flight.
+    provider.clearAll();
+
+    // First request resolves late — it must NOT repopulate the cleared cache!
+    resolveFirst(tokenResponse('stale-token'));
+    await expect(pending).resolves.toMatchObject({
+      accessToken: 'stale-token',
+    });
+
+    // Next call must fetch a fresh token rather than serving the stale one.
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'fresh-token-after-clear',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    provider.dispose();
+  });
+
+  it('invalidates cached tokens and TanStack Query caches on logout or identity change across tabs', async () => {
+    const provider = createAccessTokenProvider();
+    mockFetch(tokenResponse('user-a-token'), tokenResponse('user-b-token'));
+
+    useAccessToken();
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'user-a-token',
+    });
+
+    notifyAuthStateChange('identity-change', 'user_b');
+
+    expect(queryClientMock.removeQueries).toHaveBeenCalledWith({
+      queryKey: ['mondo-auth', 'access-token'],
+    });
+    expect(queryClientMock.invalidateQueries).toHaveBeenCalledWith({
+      queryKey: ['mondo-auth'],
+    });
+
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'user-b-token',
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    provider.dispose();
   });
 });
 

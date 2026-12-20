@@ -1,15 +1,18 @@
 import {
-  useQuery,
   type QueryKey,
   type UseQueryOptions,
   type UseQueryResult,
+  useQuery,
+  useQueryClient,
 } from '@tanstack/react-query';
+import { useEffect } from 'react';
 import { getPublicAccessTokenRoute } from '../config/routes';
 import { FetchAccessTokenError } from '../errors/client';
 import type {
   AccessTokenResult,
   GetAccessTokenOptions,
 } from '../oauth/access-token';
+import { subscribeAuthStateChange, trackUserSubject } from './auth-sync';
 
 /**
  * Options for fetching an access token from browser code.
@@ -41,15 +44,23 @@ export type AccessTokenProvider = {
   /**
    * Clears the cached entry for the provided route, scopes, and resource.
    * Clears every cached entry when no options are provided.
+   *
+   * Any in-flight request started before `clear` will not repopulate the cache
+   * when it settles.
    */
   clear: (
     options?: Pick<FetchAccessTokenOptions, 'resource' | 'route' | 'scopes'>,
   ) => void;
 
   /**
-   * Clears every cached entry.
+   * Clears every cached entry and invalidates any in-flight cache fills.
    */
   clearAll: () => void;
+
+  /**
+   * Unsubscribes this provider from cross-tab auth invalidation events.
+   */
+  dispose: () => void;
 };
 
 /**
@@ -128,6 +139,13 @@ export async function fetchAccessToken(
   if (!response.ok) {
     const { status, rawError, message } =
       await getFetchAccessTokenErrorDetails(response);
+    if (
+      status === 401 &&
+      (rawError === 'ERR_MISSING_SESSION' ||
+        rawError === 'ERR_INVALID_REFRESH_TOKEN')
+    ) {
+      trackUserSubject(null);
+    }
     throw new FetchAccessTokenError(status, rawError, message);
   }
 
@@ -137,22 +155,51 @@ export async function fetchAccessToken(
 /**
  * Creates an in-memory access-token cache for imperative browser API clients.
  *
- * This is useful when an app needs to make multiple browser-side API calls with
- * a bearer token. Cached tokens are kept only in memory, are refreshed before
- * expiry, and concurrent misses share one `/auth/access-token` request.
+ * Cached tokens are kept only in memory, expire from the returned `expiresAt`
+ * value, share one in-flight `/auth/access-token` request across concurrent
+ * callers, never let a pending request started before `clear`/`clearAll`
+ * repopulate a cleared cache, and automatically clear when logout or identity
+ * change events occur in this or another tab.
  */
 export function createAccessTokenProvider(
   defaultOptions: FetchAccessTokenOptions = {},
 ): AccessTokenProvider {
   const entries = new Map<string, AccessTokenCacheEntry>();
+  const keyGenerations = new Map<string, number>();
+  let globalGeneration = 0;
+
+  const clearAllEntries = () => {
+    globalGeneration += 1;
+    entries.clear();
+    keyGenerations.clear();
+  };
+
+  const unsubscribe = subscribeAuthStateChange((event) => {
+    if (
+      event.reason === 'logout' ||
+      event.reason === 'identity-change' ||
+      event.reason === 'clear'
+    ) {
+      clearAllEntries();
+    }
+  });
 
   const loadAccessToken = async (options: FetchAccessTokenOptions) => {
     const key = getAccessTokenCacheKey(options);
+    const startGlobalGeneration = globalGeneration;
+    const startKeyGeneration = keyGenerations.get(key) ?? 0;
     let promise: Promise<AccessTokenResult>;
 
     promise = fetchAccessToken(options).then(
       (token) => {
-        entries.set(key, { token });
+        const isCurrentGeneration =
+          globalGeneration === startGlobalGeneration &&
+          (keyGenerations.get(key) ?? 0) === startKeyGeneration &&
+          entries.get(key)?.promise === promise;
+
+        if (isCurrentGeneration) {
+          entries.set(key, { token });
+        }
         return token;
       },
       (error) => {
@@ -194,19 +241,24 @@ export function createAccessTokenProvider(
 
     clear(options) {
       if (!options) {
-        entries.clear();
+        clearAllEntries();
         return;
       }
 
-      entries.delete(
-        getAccessTokenCacheKey(
-          mergeFetchAccessTokenOptions(defaultOptions, options),
-        ),
+      const key = getAccessTokenCacheKey(
+        mergeFetchAccessTokenOptions(defaultOptions, options),
       );
+      keyGenerations.set(key, (keyGenerations.get(key) ?? 0) + 1);
+      entries.delete(key);
     },
 
     clearAll() {
-      entries.clear();
+      clearAllEntries();
+    },
+
+    dispose() {
+      unsubscribe();
+      clearAllEntries();
     },
   };
 }
@@ -216,6 +268,8 @@ export function createAccessTokenProvider(
  *
  * Apps must provide a `QueryClientProvider` above this hook. The hook calls the
  * app's local access-token endpoint; refresh tokens never leave the server.
+ * Cached token queries are automatically invalidated on logout or identity
+ * change events across tabs.
  */
 export function useAccessToken<
   TData = AccessTokenResult,
@@ -233,6 +287,17 @@ export function useAccessToken<
     scopes,
     ...queryOptions
   } = options;
+
+  const queryClient = useQueryClient();
+
+  useEffect(() => {
+    return subscribeAuthStateChange((event) => {
+      if (event.reason === 'logout' || event.reason === 'identity-change') {
+        queryClient.removeQueries({ queryKey: ['mondo-auth', 'access-token'] });
+        void queryClient.invalidateQueries({ queryKey: ['mondo-auth'] });
+      }
+    });
+  }, [queryClient]);
 
   return useQuery({
     queryKey:
@@ -325,6 +390,12 @@ function canUseCachedAccessToken(
   token: AccessTokenResult,
   options: GetAccessTokenOptions,
 ): boolean {
+  if (
+    typeof token.expiresAt !== 'number' ||
+    !Number.isFinite(token.expiresAt)
+  ) {
+    return false;
+  }
   const skew = options.refreshBeforeExpiresIn ?? 60;
   return token.expiresAt > Math.floor(Date.now() / 1000) + skew;
 }

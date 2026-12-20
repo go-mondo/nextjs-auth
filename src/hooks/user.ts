@@ -1,17 +1,21 @@
 import {
-  useQuery,
   type QueryKey,
   type UseQueryOptions,
   type UseQueryResult,
+  useQuery,
+  useQueryClient,
 } from '@tanstack/react-query';
+import { useEffect } from 'react';
 import { getPublicSessionRoute } from '../config/routes';
 import type { Claims, UserProfile } from '../session/types';
+import { subscribeAuthStateChange, trackUserSubject } from './auth-sync';
 
 /**
  * JSON shapes accepted from the mounted session route.
  *
- * The default session route returns `{ user }` as part of the full session, but
- * apps may transform that route to return the user profile directly.
+ * The default session route returns `{ user }` as part of the safe public
+ * session, and apps may also transform that route to return the user profile
+ * directly.
  */
 export type UserProfileEndpointResponse<UserClaims extends Claims = Claims> =
   | { user?: UserProfile<UserClaims> | null | undefined }
@@ -75,7 +79,8 @@ export type UseUserProfileOptions<
  * route.
  *
  * This reads the app's local server-managed session. It does not call the
- * authorization server directly.
+ * authorization server directly. When the observed user signs out or changes
+ * identity, cross-tab auth caches are notified automatically.
  *
  * @returns The current user profile, or `undefined` when no session exists.
  */
@@ -89,6 +94,7 @@ export async function fetchUserProfile<UserClaims extends Claims = Claims>(
   });
 
   if (response.status === 401 || response.status === 403) {
+    trackUserSubject(null);
     return undefined;
   }
 
@@ -96,17 +102,26 @@ export async function fetchUserProfile<UserClaims extends Claims = Claims>(
     throw new Error(`Unable to load the current user (${response.status}).`);
   }
 
-  return userProfileFromResponse<UserClaims>(
+  const profile = userProfileFromResponse<UserClaims>(
     (await response.json()) as UserProfileEndpointResponse<UserClaims>,
   );
+
+  const subject =
+    profile && typeof (profile as Record<string, unknown>).sub === 'string'
+      ? ((profile as Record<string, unknown>).sub as string)
+      : null;
+  trackUserSubject(subject);
+
+  return profile;
 }
 
 /**
  * TanStack Query hook for the currently authenticated user profile.
  *
  * Apps must provide a `QueryClientProvider` above this hook. The hook reads the
- * app's local session endpoint and caches the resulting user profile in
- * TanStack Query.
+ * app's local session endpoint, caches the resulting user profile in TanStack
+ * Query, and invalidates cached profile and token data on logout or identity
+ * change events across tabs.
  */
 export function useUserProfile<
   UserClaims extends Claims = Claims,
@@ -121,6 +136,24 @@ export function useUserProfile<
     request,
     ...queryOptions
   } = options;
+
+  const queryClient = useQueryClient();
+
+  useEffect(() => {
+    return subscribeAuthStateChange((event) => {
+      if (event.reason === 'logout') {
+        queryClient.removeQueries({ queryKey: ['mondo-auth', 'access-token'] });
+        queryClient.setQueryData(
+          queryKey ?? (['mondo-auth', 'user-profile', route] as QueryKey),
+          undefined,
+        );
+        void queryClient.invalidateQueries({ queryKey: ['mondo-auth'] });
+      } else if (event.reason === 'identity-change') {
+        queryClient.removeQueries({ queryKey: ['mondo-auth', 'access-token'] });
+        void queryClient.invalidateQueries({ queryKey: ['mondo-auth'] });
+      }
+    });
+  }, [queryClient, queryKey, route]);
 
   return useQuery({
     queryKey:

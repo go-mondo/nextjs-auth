@@ -1,0 +1,169 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  AUTH_SYNC_CHANNEL_NAME,
+  AUTH_SYNC_STORAGE_KEY,
+  type AuthStateChangeEvent,
+  notifyAuthStateChange,
+  resetTrackedUserSubject,
+  subscribeAuthStateChange,
+  trackUserSubject,
+} from './auth-sync';
+
+class MockBroadcastChannel {
+  static instances: MockBroadcastChannel[] = [];
+  onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+  closed = false;
+
+  constructor(readonly name: string) {
+    MockBroadcastChannel.instances.push(this);
+  }
+
+  postMessage(data: unknown) {
+    for (const peer of MockBroadcastChannel.instances) {
+      if (peer !== this && !peer.closed && peer.name === this.name) {
+        peer.onmessage?.({ data } as MessageEvent<unknown>);
+      }
+    }
+  }
+
+  close() {
+    this.closed = true;
+    MockBroadcastChannel.instances = MockBroadcastChannel.instances.filter(
+      (item) => item !== this,
+    );
+  }
+}
+
+describe('auth-sync cross-tab invalidation', () => {
+  beforeEach(() => {
+    MockBroadcastChannel.instances = [];
+    resetTrackedUserSubject();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('broadcasts and receives logout and identity-change events via BroadcastChannel', () => {
+    vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
+
+    const received: AuthStateChangeEvent[] = [];
+    const unsubscribe = subscribeAuthStateChange((event) => {
+      received.push(event);
+    });
+
+    // Simulate a message sent from another tab on the same channel.
+    const remoteTab = new MockBroadcastChannel(AUTH_SYNC_CHANNEL_NAME);
+    remoteTab.postMessage({
+      reason: 'logout',
+      subject: null,
+      timestamp: 12345,
+    });
+    // Malformed message is ignored safely.
+    remoteTab.postMessage({ reason: 'unknown' });
+    remoteTab.postMessage(null);
+
+    expect(received).toEqual([
+      { reason: 'logout', subject: null, timestamp: 12345 },
+    ]);
+
+    remoteTab.close();
+    unsubscribe();
+    expect(MockBroadcastChannel.instances).toHaveLength(0);
+  });
+
+  it('falls back to localStorage storage events when another tab updates storage', () => {
+    const storageHandlers: Array<(event: StorageEvent) => void> = [];
+    const storageMap = new Map<string, string>();
+
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn(
+        (type: string, handler: (e: StorageEvent) => void) => {
+          if (type === 'storage') storageHandlers.push(handler);
+        },
+      ),
+      removeEventListener: vi.fn(
+        (type: string, handler: (e: StorageEvent) => void) => {
+          if (type === 'storage') {
+            const idx = storageHandlers.indexOf(handler);
+            if (idx !== -1) storageHandlers.splice(idx, 1);
+          }
+        },
+      ),
+      localStorage: {
+        setItem: vi.fn((key: string, value: string) => {
+          storageMap.set(key, value);
+        }),
+      },
+    });
+
+    const received: AuthStateChangeEvent[] = [];
+    const unsubscribe = subscribeAuthStateChange((event) => {
+      received.push(event);
+    });
+
+    notifyAuthStateChange('identity-change', 'user_2');
+    expect(storageMap.has(AUTH_SYNC_STORAGE_KEY)).toBe(true);
+
+    // Simulate another tab firing a storage event.
+    for (const handler of storageHandlers) {
+      handler({
+        key: 'unrelated-key',
+        newValue: '{}',
+      } as StorageEvent);
+      handler({
+        key: AUTH_SYNC_STORAGE_KEY,
+        newValue: '{not-json',
+      } as StorageEvent);
+      handler({
+        key: AUTH_SYNC_STORAGE_KEY,
+        newValue: JSON.stringify({
+          reason: 'logout',
+          subject: null,
+          timestamp: 999,
+        }),
+      } as StorageEvent);
+    }
+
+    expect(received).toEqual([
+      expect.objectContaining({
+        reason: 'identity-change',
+        subject: 'user_2',
+      }),
+      { reason: 'logout', subject: null, timestamp: 999 },
+    ]);
+
+    unsubscribe();
+    expect(storageHandlers).toHaveLength(0);
+  });
+
+  it('tracks subject transitions and isolates listener errors', () => {
+    const events: AuthStateChangeEvent[] = [];
+    const unsubBad = subscribeAuthStateChange(() => {
+      throw new Error('listener boom');
+    });
+    const unsubGood = subscribeAuthStateChange((event) => {
+      events.push(event);
+    });
+
+    trackUserSubject('user_a');
+    expect(events).toEqual([]);
+
+    trackUserSubject('user_b');
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      reason: 'identity-change',
+      subject: 'user_b',
+    });
+
+    trackUserSubject(null);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toMatchObject({
+      reason: 'logout',
+      subject: null,
+    });
+
+    unsubBad();
+    unsubGood();
+  });
+});

@@ -1,9 +1,29 @@
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useQuery } from '@tanstack/react-query';
+import { createAccessTokenProvider } from './access-token';
+import { notifyAuthStateChange, resetTrackedUserSubject } from './auth-sync';
 import { fetchUserProfile, useUserProfile } from './user';
+
+const queryClientMock = vi.hoisted(() => ({
+  invalidateQueries: vi.fn(),
+  removeQueries: vi.fn(),
+  setQueryData: vi.fn(),
+}));
+
+const effectCleanups = vi.hoisted(() => [] as Array<() => void>);
+
+vi.mock('react', () => ({
+  useEffect: (fn: () => undefined | (() => void)) => {
+    const cleanup = fn();
+    if (typeof cleanup === 'function') {
+      effectCleanups.push(cleanup);
+    }
+  },
+}));
 
 vi.mock('@tanstack/react-query', () => ({
   useQuery: vi.fn((options: unknown) => options),
+  useQueryClient: vi.fn(() => queryClientMock),
 }));
 
 const originalPublicSessionRoute = process.env.NEXT_PUBLIC_SESSION_ROUTE;
@@ -12,9 +32,17 @@ describe('fetchUserProfile', () => {
   beforeEach(() => {
     delete process.env.NEXT_PUBLIC_SESSION_ROUTE;
     vi.mocked(useQuery).mockClear();
+    vi.mocked(useQueryClient).mockClear();
+    queryClientMock.invalidateQueries.mockClear();
+    queryClientMock.removeQueries.mockClear();
+    queryClientMock.setQueryData.mockClear();
+    resetTrackedUserSubject();
   });
 
   afterEach(() => {
+    while (effectCleanups.length > 0) {
+      effectCleanups.pop()?.();
+    }
     restorePublicSessionRoute();
     vi.unstubAllGlobals();
   });
@@ -192,6 +220,61 @@ describe('fetchUserProfile', () => {
         accept: 'application/json',
       },
     });
+  });
+
+  it('invalidates cached tokens and profile data when user identity changes or logs out', async () => {
+    const provider = createAccessTokenProvider();
+    const fetchMock = vi
+      .fn()
+      // Initial profile fetch for user_1
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ user: { tnt: 't', sub: 'user_1' } }),
+      })
+      // Token fetch for user_1
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          accessToken: 'token-1',
+          expiresAt: Math.floor(Date.now() / 1000) + 300,
+        }),
+      })
+      // Profile fetch now returns user_2 (account switched in another tab)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ user: { tnt: 't', sub: 'user_2' } }),
+      })
+      // Next token fetch must hit server for user_2
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          accessToken: 'token-2',
+          expiresAt: Math.floor(Date.now() / 1000) + 300,
+        }),
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    useUserProfile();
+    await fetchUserProfile();
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'token-1',
+    });
+
+    await fetchUserProfile();
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'token-2',
+    });
+
+    notifyAuthStateChange('logout', null);
+    expect(queryClientMock.setQueryData).toHaveBeenCalledWith(
+      ['mondo-auth', 'user-profile', '/auth/session'],
+      undefined,
+    );
+    provider.dispose();
   });
 });
 
