@@ -20,6 +20,7 @@ export type IdTokenClaims<ExtraClaims extends Claims = Claims> =
     iss: string;
     aud: string;
     exp: number;
+    auth_time?: number;
   };
 
 /**
@@ -126,6 +127,4 @@ export interface SessionAuthorization {
 }
 
 export type SessionPart<UserClaims extends Claims = Claims> =
-  | SessionInterface<UserClaims>
-  | SessionAuthentication
-  | SessionAuthorization;
+  SessionInterface<UserClaims> | SessionAuthentication | SessionAuthorization;

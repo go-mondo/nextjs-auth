@@ -3,7 +3,7 @@
  */
 
 export { AccessTokenError, AccessTokenErrorCode } from './errors/access-token';
-export { AuthError } from './errors/auth';
+export { AuthError, redactSensitiveText } from './errors/auth';
 export {
   FetchAccessTokenError,
   FetchAccessTokenErrorCode,

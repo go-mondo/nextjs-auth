@@ -1,153 +1,201 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { CookieStore } from '../http/cookies';
 import { createTestConfig } from '../test-utils';
-
-const mocks = vi.hoisted(() => ({
-  getIronSession: vi.fn(),
-}));
-
-vi.mock('iron-session', () => ({
-  getIronSession: mocks.getIronSession,
-}));
-
-const { TransactionStore, transactionStoreFactory } = await import('./store');
+import {
+  MAX_CONCURRENT_TRANSACTIONS,
+  TransactionStore,
+  transactionStoreFactory,
+} from './store';
 
 describe('TransactionStore', () => {
   beforeEach(() => {
-    vi.clearAllMocks();
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-06-01T12:00:00.000Z'));
   });
 
-  it('creates a configured transaction store', async () => {
-    const cookie = createCookie();
-    mocks.getIronSession.mockResolvedValue(cookie);
-    const store = transactionStoreFactory(
-      createTestConfig(),
-      createCookieStore(),
-    );
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('saves verification data with an explicit short TTL without clearing existing session cookies', async () => {
+    const jar = new MemoryCookieStore();
+    jar.set('__Host-Mondo.Session', 'existing-session-cookie');
+    const config = createTestConfig({ transaction: { ttl: 300 } });
+    const store = transactionStoreFactory(config, jar);
 
     await store.save({
       code_verifier: 'verifier',
       nonce: 'nonce',
-      state: 'state',
+      state: 'state-1',
+      max_age: 0,
+      return_to: '/dashboard',
+      response_mode: 'query',
     });
 
-    expect(mocks.getIronSession).toHaveBeenCalledWith(
-      expect.any(Object),
-      expect.objectContaining({
-        cookieName: '__Host-Mondo.Verification',
-        cookieOptions: expect.objectContaining({ httpOnly: true }),
+    // Existing session cookie must remain untouched until replacement login succeeds.
+    expect(jar.get('__Host-Mondo.Session')?.value).toBe(
+      'existing-session-cookie',
+    );
+    const write = jar.writes.find(
+      (entry) => entry.name === '__Host-Mondo.Verification',
+    );
+    expect(write?.options).toMatchObject({
+      httpOnly: true,
+      secure: true,
+      path: '/',
+      maxAge: 300,
+    });
+
+    const consumed = await store.consume('state-1');
+    expect(consumed).toEqual({
+      status: 'ok',
+      transaction: expect.objectContaining({
+        code_verifier: 'verifier',
+        nonce: 'nonce',
+        state: 'state-1',
+        max_age: 0,
+        return_to: '/dashboard',
+        response_mode: 'query',
       }),
-    );
+    });
+    // Consuming the only transaction clears the verification cookie.
+    expect(jar.get('__Host-Mondo.Verification')).toBeUndefined();
   });
 
-  it('saves verification data', async () => {
-    const cookie = createCookie();
-    mocks.getIronSession.mockResolvedValue(cookie);
-    const store = createStore();
+  it('expires abandoned login transactions once their short TTL elapses', async () => {
+    const jar = new MemoryCookieStore();
+    const config = createTestConfig({ transaction: { ttl: 120 } });
+    const store = transactionStoreFactory(config, jar);
 
     await store.save({
       code_verifier: 'verifier',
       nonce: 'nonce',
-      state: 'state',
-      max_age: 300,
-      return_to: '/dashboard',
+      state: 'abandoned',
     });
 
-    expect(cookie).toMatchObject({
-      code_verifier: 'verifier',
-      nonce: 'nonce',
-      state: 'state',
-      max_age: 300,
-      return_to: '/dashboard',
+    vi.advanceTimersByTime(121 * 1000);
+
+    await expect(store.consume('abandoned')).resolves.toEqual({
+      status: 'missing',
     });
-    expect(cookie.save).toHaveBeenCalledTimes(1);
+    expect(jar.get('__Host-Mondo.Verification')).toBeUndefined();
   });
 
-  it('clears session cookies before saving verification data', async () => {
-    const cookie = createCookie();
-    mocks.getIronSession.mockResolvedValueOnce(cookie);
-    const cookieStore = createCookieStore();
-    const store = transactionStoreFactory(createTestConfig(), cookieStore);
+  it('supports bounded concurrent sign-ins and consumes only the matching state', async () => {
+    const jar = new MemoryCookieStore();
+    const config = createTestConfig();
+    const store = transactionStoreFactory(config, jar);
 
     await store.save({
-      code_verifier: 'verifier',
-      nonce: 'nonce',
-      state: 'state',
+      code_verifier: 'verifier-1',
+      nonce: 'nonce-1',
+      state: 'state-1',
+      return_to: '/tab-1',
+    });
+    await store.save({
+      code_verifier: 'verifier-2',
+      nonce: 'nonce-2',
+      state: 'state-2',
+      return_to: '/tab-2',
     });
 
-    expect(
-      cookieStore.set.mock.calls.map(([name, value, options]) => [
-        name,
-        value,
-        options?.maxAge,
-      ]),
-    ).toEqual([
-      ['__Host-Mondo.Session', '', 0],
-      ['__Host-Mondo.Authorization', '', 0],
-      ['__Host-Mondo.Authentication', '', 0],
-    ]);
-    expect(cookie).toMatchObject({
-      code_verifier: 'verifier',
-      nonce: 'nonce',
-      state: 'state',
+    // Complete tab 2 first; tab 1 remains usable.
+    await expect(store.consume('state-2')).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { state: 'state-2', return_to: '/tab-2' },
     });
-    expect(cookie.save).toHaveBeenCalledTimes(1);
-    expect(cookieStore.set.mock.invocationCallOrder[0]).toBeLessThan(
-      cookie.save.mock.invocationCallOrder[0]!,
+    expect(jar.get('__Host-Mondo.Verification')).toBeDefined();
+
+    // Complete tab 1 next; cookie is now destroyed.
+    await expect(store.consume('state-1')).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { state: 'state-1', return_to: '/tab-1' },
+    });
+    expect(jar.get('__Host-Mondo.Verification')).toBeUndefined();
+  });
+
+  it('evicts the oldest transaction when concurrent logins exceed the cap', async () => {
+    const jar = new MemoryCookieStore();
+    const store = transactionStoreFactory(createTestConfig(), jar);
+
+    for (let i = 1; i <= MAX_CONCURRENT_TRANSACTIONS + 1; i++) {
+      await store.save({
+        code_verifier: `v-${i}`,
+        nonce: `n-${i}`,
+        state: `state-${i}`,
+      });
+    }
+
+    // Oldest was evicted -> mismatch clears the cookie.
+    await expect(store.consume('state-1')).resolves.toEqual({
+      status: 'mismatch',
+    });
+  });
+
+  it('rejects transactions bound to a different issuer or client', async () => {
+    const jar = new MemoryCookieStore();
+    const storeA = transactionStoreFactory(
+      createTestConfig({ clientId: 'client-a' }),
+      jar,
     );
-  });
+    const storeB = transactionStoreFactory(
+      createTestConfig({ clientId: 'client-b' }),
+      jar,
+    );
 
-  it('reads and destroys complete verification data', async () => {
-    const cookie = createCookie({
+    await storeA.save({
       code_verifier: 'verifier',
       nonce: 'nonce',
-      state: 'state',
-      return_to: '/dashboard',
+      state: 'state-a',
     });
-    mocks.getIronSession.mockResolvedValue(cookie);
-    const store = createStore();
 
-    await expect(store.read()).resolves.toEqual({
-      code_verifier: 'verifier',
-      nonce: 'nonce',
-      state: 'state',
-      max_age: undefined,
-      return_to: '/dashboard',
+    await expect(storeB.consume('state-a')).resolves.toEqual({
+      status: 'missing',
     });
-    expect(cookie.destroy).toHaveBeenCalledTimes(1);
   });
 
-  it('destroys incomplete verification data', async () => {
-    const cookie = createCookie({ nonce: 'nonce' });
-    mocks.getIronSession.mockResolvedValue(cookie);
-    const store = createStore();
+  it('destroys malformed or corrupted verification cookies', async () => {
+    const jar = new MemoryCookieStore();
+    jar.set('transaction', 'not-a-valid-seal');
+    const store = new TransactionStore(
+      { 1: '01234567890123456789012345678901' },
+      jar,
+      'transaction',
+      { path: '/', httpOnly: true },
+    );
 
     await expect(store.read()).resolves.toBeUndefined();
-    expect(cookie.destroy).toHaveBeenCalledTimes(1);
+    expect(jar.get('transaction')).toBeUndefined();
   });
 });
 
-function createStore() {
-  return new TransactionStore(
-    { 1: 'secret' },
-    createCookieStore(),
-    'transaction',
-    { path: '/', httpOnly: true },
-  );
-}
+class MemoryCookieStore implements CookieStore {
+  readonly writes: Array<{
+    name: string;
+    value: string;
+    options?: Record<string, unknown>;
+  }> = [];
+  private readonly cookies = new Map<string, string>();
 
-function createCookie(values: Record<string, unknown> = {}) {
-  return {
-    save: vi.fn(),
-    destroy: vi.fn(),
-    ...values,
-  };
-}
+  get(name: string) {
+    const value = this.cookies.get(name);
+    return value === undefined ? undefined : { name, value };
+  }
 
-function createCookieStore() {
-  return {
-    get: vi.fn(),
-    set: vi.fn<
-      (name: string, value: string, options?: { maxAge?: number }) => void
-    >(),
-  };
+  set(...args: unknown[]): void {
+    const [name, value, options] =
+      typeof args[0] === 'string'
+        ? (args as [string, string, Record<string, unknown>?])
+        : [
+            (args[0] as { name: string }).name,
+            (args[0] as { value: string }).value,
+            args[0] as Record<string, unknown>,
+          ];
+    this.writes.push({ name, value, options });
+    if (options?.maxAge === 0) {
+      this.cookies.delete(name);
+    } else {
+      this.cookies.set(name, value);
+    }
+  }
 }

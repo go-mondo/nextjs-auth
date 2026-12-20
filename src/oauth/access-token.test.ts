@@ -388,6 +388,79 @@ describe('getAccessTokenFactory', () => {
       });
       expect(mocks.refreshTokenGrant).not.toHaveBeenCalled();
     });
+
+    it('rejects resource refresh when returned scopes are insufficient while persisting rotated refresh token', async () => {
+      const session = createSession();
+      const store = mockStore(session);
+      mocks.refreshTokenGrant.mockResolvedValue({
+        access_token: 'under-scoped-resource-token',
+        expires_in: 600,
+        refresh_token: 'rotated-after-scope-denial',
+        scope: 'openid',
+      });
+
+      await expect(
+        getToken({ resource: RESOURCE, scopes: ['openid', 'admin:write'] }),
+      ).rejects.toMatchObject({
+        code: AccessTokenErrorCode.INSUFFICIENT_SCOPE,
+      });
+
+      expect(store.set).toHaveBeenCalledWith(session);
+      expect(session.authorization?.refreshToken).toBe(
+        'rotated-after-scope-denial',
+      );
+      expect(session.authorization?.accessToken).toBe('access-token');
+    });
+  });
+
+  it('checks required scopes after a standard refresh while preserving refresh-token rotation', async () => {
+    const session = createSession({
+      authorization: {
+        accessToken: 'expired-token',
+        expiresAt: epoch() - 10,
+        scope: 'openid',
+        refreshToken: 'refresh-1',
+      },
+    });
+    const store = mockStore(session);
+    mocks.refreshTokenGrant.mockResolvedValue({
+      access_token: 'refreshed-but-under-scoped',
+      expires_in: 600,
+      refresh_token: 'refresh-2',
+      scope: 'openid',
+    });
+
+    await expect(
+      getToken({ scopes: ['openid', 'billing:write'] }),
+    ).rejects.toMatchObject({
+      code: AccessTokenErrorCode.INSUFFICIENT_SCOPE,
+    });
+
+    expect(store.set).toHaveBeenCalledWith(session);
+    expect(session.authorization?.refreshToken).toBe('refresh-2');
+    expect(session.authorization?.accessToken).toBe('expired-token');
+  });
+
+  it('treats invalid or NaN token lifetimes as expired and refreshes', async () => {
+    const session = createSession({
+      authorization: {
+        accessToken: 'bad-lifetime-token',
+        expiresAt: Number.NaN,
+        scope: 'openid',
+        refreshToken: 'refresh-1',
+      },
+    });
+    mockStore(session);
+    mocks.refreshTokenGrant.mockResolvedValue({
+      access_token: 'fresh-token',
+      expires_in: 'invalid-number',
+      scope: 'openid',
+    });
+
+    const result = await getToken();
+    expect(result.accessToken).toBe('fresh-token');
+    // Invalid expires_in fails closed to 0 (immediately expired)
+    expect(result.expiresAt).toBe(0);
   });
 });
 

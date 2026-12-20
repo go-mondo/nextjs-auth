@@ -24,13 +24,16 @@ import { bool, num } from './utils';
  *
  * ### Optional
  *
+ * - `MONDO_TRUSTED_HOSTS`: Comma-separated list of additional trusted hosts or
+ *   origins (e.g. `*.vercel.app`). See {@link Config.trustedHosts}.
  * - `NEXT_PUBLIC_LOGIN_ROUTE`: See {@link Config.routes}.
  * - `NEXT_PUBLIC_SESSION_ROUTE`: See {@link Config.routes}.
  * - `NEXT_PUBLIC_ACCESS_TOKEN_ROUTE`: See {@link Config.routes}.
  * - `CALLBACK_ROUTE`: See {@link Config.routes}.
  * - `LOGOUT_ROUTE`: See {@link Config.routes}.
  * - `SESSION_ROUTE`: See {@link Config.routes}.
- * - `ACCESS_TOKEN_ROUTE`: See {@link Config.routes}.
+ * - `ACCESS_TOKEN_ROUTE`: See {@link Config.routes}. Set to `"false"` to
+ *   disable browser access-token delivery.
  * - `AUTHORIZATION_ERROR_ROUTE`: See {@link Config.routes}.
  * - `LOGIN_ERROR_ROUTE`: See {@link Config.routes}.
  * - `CALLBACK_ERROR_ROUTE`: See {@link Config.routes}.
@@ -45,12 +48,12 @@ import { bool, num } from './utils';
  * - `MONDO_COOKIE_PATH`: See {@link CookieConfig.path}.
  * - `MONDO_COOKIE_SECURE`: See {@link CookieConfig.secure}.
  * - `MONDO_COOKIE_SAME_SITE`: See {@link CookieConfig.sameSite}.
- *
- * - `MONDO_TRANSACTION_COOKIE_NAME` See {@link TransactionConfig.name}.
- * - `MONDO_TRANSACTION_COOKIE_DOMAIN` See {@link CookieConfig.domain}.
- * - `MONDO_TRANSACTION_COOKIE_PATH` See {@link CookieConfig.path}.
- * - `MONDO_TRANSACTION_COOKIE_SECURE` See {@link CookieConfig.secure}.
- * - `MONDO_TRANSACTION_COOKIE_SAME_SITE` See {@link CookieConfig.sameSite}.
+ * - `MONDO_TRANSACTION_COOKIE_NAME`: See {@link TransactionConfig.name}.
+ * - `MONDO_TRANSACTION_TTL`: See {@link TransactionConfig.ttl}.
+ * - `MONDO_TRANSACTION_COOKIE_DOMAIN`: See {@link CookieConfig.domain}.
+ * - `MONDO_TRANSACTION_COOKIE_PATH`: See {@link CookieConfig.path}.
+ * - `MONDO_TRANSACTION_COOKIE_SECURE`: See {@link CookieConfig.secure}.
+ * - `MONDO_TRANSACTION_COOKIE_SAME_SITE`: See {@link CookieConfig.sameSite}.
  *
  * @param params - Optional explicit configuration overrides.
  * @throws {@link ConfigError} when required values are missing or invalid.
@@ -60,6 +63,7 @@ export const getConfig = (params: PartialConfig = {}): Config => {
   const MONDO_ISSUER_BASE_URL = process.env.MONDO_ISSUER_BASE_URL;
   const APP_BASE_URL =
     process.env.APP_BASE_URL || process.env.NEXT_PUBLIC_APP_BASE_URL;
+  const MONDO_TRUSTED_HOSTS = process.env.MONDO_TRUSTED_HOSTS;
   const MONDO_CLIENT_ID = process.env.MONDO_CLIENT_ID;
   const MONDO_CLIENT_SECRET = process.env.MONDO_CLIENT_SECRET;
   const MONDO_AUDIENCE = process.env.MONDO_AUDIENCE;
@@ -87,6 +91,7 @@ export const getConfig = (params: PartialConfig = {}): Config => {
   const MONDO_SESSION_COOKIE_SAME_SITE = process.env.MONDO_COOKIE_SAME_SITE;
 
   const MONDO_TRANSACTION_NAME = process.env.MONDO_TRANSACTION_COOKIE_NAME;
+  const MONDO_TRANSACTION_TTL = process.env.MONDO_TRANSACTION_TTL;
   const MONDO_TRANSACTION_COOKIE_DOMAIN =
     process.env.MONDO_TRANSACTION_COOKIE_DOMAIN;
   const MONDO_TRANSACTION_COOKIE_PATH =
@@ -101,10 +106,26 @@ export const getConfig = (params: PartialConfig = {}): Config => {
       ? `https://${APP_BASE_URL}`
       : APP_BASE_URL;
 
+  const trustedHosts =
+    params.trustedHosts ??
+    (MONDO_TRUSTED_HOSTS
+      ? MONDO_TRUSTED_HOSTS.split(',')
+          .map((host) => host.trim())
+          .filter(Boolean)
+      : undefined);
+
+  const accessTokenRoute =
+    params.routes?.accessToken !== undefined
+      ? params.routes.accessToken
+      : (parseAccessTokenRoute(ACCESS_TOKEN_ROUTE) ??
+        parseAccessTokenRoute(NEXT_PUBLIC_ACCESS_TOKEN_ROUTE) ??
+        DEFAULT_ROUTES.accessToken);
+
   const result = schema.safeParse({
     secret: MONDO_SECRET,
     issuerBaseURL: MONDO_ISSUER_BASE_URL,
     baseURL: baseURL,
+    trustedHosts,
     clientId: MONDO_CLIENT_ID,
     clientSecret: MONDO_CLIENT_SECRET,
     ...params,
@@ -117,7 +138,7 @@ export const getConfig = (params: PartialConfig = {}): Config => {
     session: {
       name: MONDO_SESSION_NAME,
       idleDuration: duration(MONDO_SESSION_IDLE_DURATION),
-      absoluteDuration: duration(MONDO_SESSION_ABSOLUTE_DURATION),
+      absoluteDuration: num(MONDO_SESSION_ABSOLUTE_DURATION),
       ...params.session,
       cookie: {
         domain: MONDO_SESSION_COOKIE_DOMAIN,
@@ -144,11 +165,7 @@ export const getConfig = (params: PartialConfig = {}): Config => {
         SESSION_ROUTE ||
         NEXT_PUBLIC_SESSION_ROUTE ||
         DEFAULT_ROUTES.session,
-      accessToken:
-        params.routes?.accessToken ||
-        ACCESS_TOKEN_ROUTE ||
-        NEXT_PUBLIC_ACCESS_TOKEN_ROUTE ||
-        DEFAULT_ROUTES.accessToken,
+      accessToken: accessTokenRoute,
       authorizationError:
         params.routes?.authorizationError || AUTHORIZATION_ERROR_ROUTE,
       loginError: params.routes?.loginError || LOGIN_ERROR_ROUTE,
@@ -160,6 +177,7 @@ export const getConfig = (params: PartialConfig = {}): Config => {
     },
     transaction: {
       name: MONDO_TRANSACTION_NAME,
+      ttl: num(MONDO_TRANSACTION_TTL),
       ...params.transaction,
       cookie: {
         domain: MONDO_TRANSACTION_COOKIE_DOMAIN,
@@ -188,4 +206,21 @@ function duration(value: string | undefined): number | false | undefined {
   }
 
   return Number.isNaN(Number(value)) ? (bool(value) as false) : num(value);
+}
+
+function parseAccessTokenRoute(
+  value: string | undefined,
+): string | false | undefined {
+  if (!value) {
+    return undefined;
+  }
+  const normalized = value.trim().toLowerCase();
+  if (
+    normalized === 'false' ||
+    normalized === 'disabled' ||
+    normalized === 'off'
+  ) {
+    return false;
+  }
+  return value;
 }

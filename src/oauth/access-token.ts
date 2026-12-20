@@ -1,17 +1,14 @@
-import { AccessTokenError, AccessTokenErrorCode } from '../errors/access-token';
 import type { MondoInstance } from '../core/instance';
+import { AccessTokenError, AccessTokenErrorCode } from '../errors/access-token';
 import type { Session } from '../session/model';
 import { sessionStoreFactory } from '../session/stores/stateless-store';
 import type { Claims, SessionAuthorization } from '../session/types';
-import { epoch } from '../session/utils';
+import { epoch, isTokenExpired, resolveTokenExpiresAt } from '../session/utils';
 import { discoverOIDC } from './oidc';
-import { queueRefreshGrant } from './refresh-grant-queue';
-
-/**
- * Seconds a resource token is treated as valid when the identity provider does
- * not return `expires_in`.
- */
-const DEFAULT_RESOURCE_TOKEN_LIFETIME = 300;
+import {
+  queueRefreshGrant,
+  RefreshGrantInvalidatedError,
+} from './refresh-grant-queue';
 
 export type AccessTokenResult = {
   /** Bearer token value returned by the identity provider. */
@@ -136,21 +133,38 @@ async function refreshAccessToken<UserClaims extends Claims>(
     options,
   );
 
+  const now = epoch();
+  const grantedScope =
+    tokens.scope !== undefined
+      ? tokens.scope
+      : options.scopes !== undefined
+        ? normalizeScopes(options.scopes)
+        : authorization.scope;
+
   const refreshedAuthorization: SessionAuthorization = {
     accessToken: tokens.access_token,
-    expiresAt:
-      epoch() +
-      Number(
-        tokens.expires_in ??
-          (options.resource !== undefined
-            ? DEFAULT_RESOURCE_TOKEN_LIFETIME
-            : authorization.expiresAt - epoch()),
-      ),
-    scope:
-      tokens.scope ?? normalizeScopes(options.scopes) ?? authorization.scope,
+    expiresAt: resolveTokenExpiresAt(tokens.expires_in, now),
+    scope: grantedScope,
     refreshToken,
     type: tokens.token_type ?? authorization.type,
   };
+
+  // Verify required scopes on every refresh, including resource grants.
+  // Always persist a legitimate refresh-token rotation first so the session
+  // does not lose its active refresh token.
+  if (!hasScopes(grantedScope, options.scopes)) {
+    if (refreshToken !== authorization.refreshToken) {
+      await persistAuthorization(instance, session, {
+        ...authorization,
+        refreshToken,
+      });
+    }
+
+    throw new AccessTokenError(
+      AccessTokenErrorCode.INSUFFICIENT_SCOPE,
+      'The refreshed access token does not include the required scopes.',
+    );
+  }
 
   if (options.resource !== undefined) {
     // Resource tokens are not stored: the single authorization cookie keeps
@@ -209,6 +223,14 @@ async function runRefreshGrant(
       throw error;
     }
 
+    if (error instanceof RefreshGrantInvalidatedError) {
+      throw new AccessTokenError(
+        AccessTokenErrorCode.INVALID_REFRESH_TOKEN,
+        'The refresh token is invalid, expired, or revoked.',
+        error,
+      );
+    }
+
     if (
       error instanceof oidc.ResponseBodyError &&
       error.error === 'invalid_grant'
@@ -227,6 +249,17 @@ async function runRefreshGrant(
       throw new AccessTokenError(
         AccessTokenErrorCode.INVALID_TARGET,
         'The requested resource is invalid or not available to this session.',
+        error,
+      );
+    }
+
+    if (
+      error instanceof oidc.ResponseBodyError &&
+      error.error === 'invalid_scope'
+    ) {
+      throw new AccessTokenError(
+        AccessTokenErrorCode.INSUFFICIENT_SCOPE,
+        'The requested scopes were refused by the authorization server.',
         error,
       );
     }
@@ -258,10 +291,15 @@ async function persistAuthorization<UserClaims extends Claims>(
   session.authorization = authorization;
 
   try {
-    await sessionStoreFactory<UserClaims>(
+    const store = sessionStoreFactory<UserClaims>(
       instance.config,
       instance.cookies,
-    ).set(session);
+    );
+    if (store.updateAuthorization) {
+      await store.updateAuthorization(session);
+    } else {
+      await store.set(session);
+    }
   } catch (error) {
     throw new AccessTokenError(
       AccessTokenErrorCode.FAILED_SESSION_UPDATE,
@@ -287,8 +325,10 @@ function isExpired(
   authorization: SessionAuthorization,
   options: GetAccessTokenOptions,
 ): boolean {
-  const skew = options.refreshBeforeExpiresIn ?? 60;
-  return authorization.expiresAt <= epoch() + skew;
+  return isTokenExpired(
+    authorization.expiresAt,
+    options.refreshBeforeExpiresIn ?? 60,
+  );
 }
 
 function hasScopes(
@@ -301,7 +341,10 @@ function hasScopes(
   }
 
   const granted = new Set((grantedScope ?? '').split(/\s+/).filter(Boolean));
-  return required.split(/\s+/).every((scope) => granted.has(scope));
+  return required
+    .split(/\s+/)
+    .filter(Boolean)
+    .every((scope) => granted.has(scope));
 }
 
 function getRefreshParameters(
@@ -324,10 +367,10 @@ function getRefreshParameters(
 
 function normalizeScopes(scopes: string | Array<string> | undefined) {
   if (Array.isArray(scopes)) {
-    return scopes.join(' ');
+    return scopes.join(' ').trim() || undefined;
   }
 
-  return scopes;
+  return scopes?.trim() || undefined;
 }
 
 function toAccessTokenResult(

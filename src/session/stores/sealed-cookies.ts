@@ -1,9 +1,9 @@
 import { type SerializeOptions, serialize } from 'cookie';
 import { sealData, unsealData } from 'iron-session';
-import type { Secrets } from '../../crypto/secrets';
+import type { SecretKeyring, Secrets } from '../../crypto/secrets';
 import type { CookieStore } from '../../http/cookies';
 
-/** How long a seal is valid: `iron-session`'s default, which these cookies have always used. */
+/** How long a seal is valid by default: `iron-session`'s default (14 days). */
 export const SEAL_TTL_SECONDS = 14 * 24 * 3600;
 
 /** A browser keeps a cookie of at most this many bytes, name, value and attributes together (RFC 6265 §6.1). */
@@ -36,22 +36,42 @@ export type SealedCookieWrites = Array<
 
 /**
  * Cookies sealed as `iron-session` seals them, under `name` when the seal fits in one cookie and otherwise split
- * across `name.0`, `name.1` and so on (#33). A value that fits is written exactly as `iron-session` wrote it, so
- * cookies already out keep reading.
+ * across `name.0`, `name.1` and so on (#33).
  */
 export class SealedCookies {
   private readonly options: SerializeOptions;
+  private readonly sealSecrets: Secrets;
+  private readonly unsealSecrets: Secrets;
+  private readonly ttl: number;
 
   constructor(
-    private readonly secrets: Secrets,
+    secrets: Secrets | SecretKeyring,
     options: SerializeOptions,
+    ttl = SEAL_TTL_SECONDS,
   ) {
+    if (isKeyring(secrets)) {
+      this.sealSecrets = secrets.active;
+      this.unsealSecrets = secrets.all;
+    } else {
+      this.sealSecrets = secrets;
+      this.unsealSecrets = secrets;
+    }
+
+    this.ttl = ttl;
     // `iron-session`'s own expiry, a minute short of the seal's, unless the caller set one.
     this.options = {
-      maxAge: SEAL_TTL_SECONDS - 60,
+      maxAge: Math.max(0, ttl - 60),
       ...options,
       httpOnly: true,
     };
+  }
+
+  /** Returns whether any cookie (whole or split piece) is present under `name`. */
+  has(cookies: CookieStore, name: string): boolean {
+    if (cookies.get(name)?.value) {
+      return true;
+    }
+    return this.piecesHeld(cookies, name).length > 0;
   }
 
   /** The value sealed under `name`, or `undefined` when there's none or its seal is bad or expired. */
@@ -61,8 +81,8 @@ export class SealedCookies {
       return undefined;
     }
     const { data } = await unsealData<{ data?: T }>(seal, {
-      password: this.secrets,
-      ttl: SEAL_TTL_SECONDS,
+      password: this.unsealSecrets,
+      ttl: this.ttl,
     });
     return data ?? undefined;
   }
@@ -70,7 +90,7 @@ export class SealedCookies {
   /**
    * The writes that store `data` under `name`, clearing whichever form `cookies` holds that they don't use.
    *
-   * @throws When the seal needs more than {@link MAX_PIECES} cookies.
+   * @throws When the cookie attributes leave no room for a chunk or the seal needs more than {@link MAX_PIECES} cookies.
    */
   async plan(
     cookies: CookieStore,
@@ -79,7 +99,7 @@ export class SealedCookies {
   ): Promise<SealedCookieWrites> {
     const seal = await sealData(
       { data },
-      { password: this.secrets, ttl: SEAL_TTL_SECONDS },
+      { password: this.sealSecrets, ttl: this.ttl },
     );
     const held = this.piecesHeld(cookies, name);
 
@@ -96,6 +116,12 @@ export class SealedCookies {
       COOKIE_LIMIT_BYTES -
       this.size(piece(name, MAX_PIECES - 1), '') -
       LAST_INDEX_PREFIX_LENGTH;
+    if (room <= 0) {
+      throw new Error(
+        `Invalid cookie chunk size (${room} bytes) for ${name}: cookie name and attributes exceed ${COOKIE_LIMIT_BYTES} bytes.`,
+      );
+    }
+
     const pieces: string[] = [];
     for (let start = 0; start < seal.length; start += room) {
       pieces.push(seal.slice(start, start + room));
@@ -139,8 +165,9 @@ export class SealedCookies {
     if (!first) {
       return undefined;
     }
+    const lastIndex = Number(first[1]);
     const values = [first[2] as string];
-    for (let index = 1; index <= Number(first[1]); index++) {
+    for (let index = 1; index <= lastIndex; index++) {
       const value = cookies.get(piece(name, index))?.value;
       if (!value) {
         return undefined;
@@ -171,6 +198,16 @@ export class SealedCookies {
   private size(name: string, value: string): number {
     return serialize(name, value, this.options).length;
   }
+}
+
+function isKeyring(value: Secrets | SecretKeyring): value is SecretKeyring {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'active' in value &&
+    'all' in value &&
+    'activeId' in value
+  );
 }
 
 function piece(name: string, index: number): string {

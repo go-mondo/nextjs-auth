@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import type { Config } from '../../config/types';
-import { getSecrets } from '../../crypto/secrets';
+import { getSecretKeyring } from '../../crypto/secrets';
 import type { CookieProvider, CookieStore } from '../../http/cookies';
 import { Session } from '../model';
 import type {
@@ -11,6 +12,7 @@ import type {
 import { AbstractSessionStore } from './abstract-store';
 import {
   cookieHeaderBytes,
+  MAX_PIECES,
   SESSION_COOKIE_HEADER_LIMIT_BYTES,
   SealedCookies,
   type SealedCookieWrites,
@@ -24,6 +26,21 @@ const COOKIE_TYPES: readonly CookieType[] = [
   'Authorization',
   'Authentication',
 ];
+
+type ExpectedParts = {
+  authorization: boolean;
+  authentication: boolean;
+};
+
+type SealedPartEnvelope<T> = {
+  v: 1;
+  sid: string;
+  part: CookieType;
+  iss: string;
+  cid: string;
+  parts?: ExpectedParts;
+  data: T;
+};
 
 /**
  * Creates the default stateless session store.
@@ -39,8 +56,9 @@ export function sessionStoreFactory<UserClaims extends Claims>(
 }
 
 /**
- * Stateless session store backed by three sealed cookies, each split across several when it's over the browser's
- * cookie limit.
+ * Stateless session store backed by three sealed cookies, each bound to the
+ * same login identifier, cookie purpose, issuer, and client, and split across
+ * numbered cookies when over the browser's per-cookie limit.
  */
 export class NewStatelessSessionStore<
   UserClaims extends Claims,
@@ -55,40 +73,95 @@ export class NewStatelessSessionStore<
     super(config);
 
     this.cookieName = config.session.name;
-    this.sealed = new SealedCookies(getSecrets(config), config.session.cookie);
+    // Align cookie lifetime with the configured bounded absolute duration.
+    const sealTtl = config.session.absoluteDuration + 60;
+    this.sealed = new SealedCookies(
+      getSecretKeyring(config),
+      config.session.cookie,
+      sealTtl,
+    );
   }
 
   async _get(): Promise<Session<UserClaims> | undefined> {
     const cookies = await this.cookieStore();
-    const [session, authorization, authentication] = await Promise.all([
-      this.sealed.read<SessionInterface<UserClaims>>(
-        cookies,
-        this.name('Session'),
-      ),
-      this.sealed.read<SessionAuthorization>(
-        cookies,
-        this.name('Authorization'),
-      ),
-      this.sealed.read<SessionAuthentication>(
-        cookies,
-        this.name('Authentication'),
-      ),
-    ]);
+    const sessionName = this.name('Session');
+    const authzName = this.name('Authorization');
+    const authnName = this.name('Authentication');
 
-    if (!session) {
+    const hasAuthz = this.sealed.has(cookies, authzName);
+    const hasAuthn = this.sealed.has(cookies, authnName);
+
+    const [sessionEnv, authorizationEnv, authenticationEnv] = await Promise.all(
+      [
+        this.sealed.read<SealedPartEnvelope<SessionInterface<UserClaims>>>(
+          cookies,
+          sessionName,
+        ),
+        hasAuthz
+          ? this.sealed.read<SealedPartEnvelope<SessionAuthorization>>(
+              cookies,
+              authzName,
+            )
+          : Promise.resolve(undefined),
+        hasAuthn
+          ? this.sealed.read<SealedPartEnvelope<SessionAuthentication>>(
+              cookies,
+              authnName,
+            )
+          : Promise.resolve(undefined),
+      ],
+    );
+
+    if (!this.isValidEnvelope(sessionEnv, 'Session') || !sessionEnv.parts) {
+      return undefined;
+    }
+
+    const { sid, parts } = sessionEnv;
+
+    let authorization: SessionAuthorization | undefined;
+    if (parts.authorization) {
+      if (
+        !hasAuthz ||
+        !this.isValidEnvelope(authorizationEnv, 'Authorization', sid) ||
+        !authorizationEnv.data
+      ) {
+        return undefined;
+      }
+      authorization = authorizationEnv.data;
+    } else if (hasAuthz) {
+      // Unexpected authorization cookie present alongside a session that expects none.
+      return undefined;
+    }
+
+    let authentication: SessionAuthentication | undefined;
+    if (parts.authentication) {
+      if (
+        !hasAuthn ||
+        !this.isValidEnvelope(authenticationEnv, 'Authentication', sid) ||
+        !authenticationEnv.data
+      ) {
+        return undefined;
+      }
+      authentication = authenticationEnv.data;
+    } else if (hasAuthn) {
+      // Unexpected authentication cookie present alongside a session that expects none.
       return undefined;
     }
 
     return new Session({
-      ...session,
-      authorization: authorization || undefined,
-      authentication: authentication || undefined,
+      ...sessionEnv.data,
+      authorization,
+      authentication,
+      sid,
     });
   }
 
   async _set(payload: Session<UserClaims>): Promise<void> {
     // Seal and plan all three parts before publishing any session cookie.
     const cookies = await this.cookieStore();
+    const sid = payload.sid || randomUUID();
+    payload.sid = sid;
+
     const {
       user,
       issuedAt,
@@ -97,23 +170,115 @@ export class NewStatelessSessionStore<
       authorization,
       authentication,
     } = payload;
-    const parts: Record<CookieType, unknown> = {
-      Session: { user, issuedAt, updatedAt, expiresAt },
-      Authorization: authorization,
-      Authentication: authentication,
+
+    const partsMeta: ExpectedParts = {
+      authorization: Boolean(authorization),
+      authentication: Boolean(authentication),
     };
 
-    const writes = (
-      await Promise.all(
-        COOKIE_TYPES.map((type) =>
-          this.sealed.plan(cookies, this.name(type), parts[type]),
+    const [sessionWrites, authzWrites, authnWrites] = await Promise.all([
+      this.sealed.plan(
+        cookies,
+        this.name('Session'),
+        this.wrap(
+          'Session',
+          sid,
+          { user, issuedAt, updatedAt, expiresAt },
+          partsMeta,
         ),
-      )
-    ).flat();
+      ),
+      authorization
+        ? this.sealed.plan(
+            cookies,
+            this.name('Authorization'),
+            this.wrap('Authorization', sid, authorization),
+          )
+        : Promise.resolve(
+            this.sealed.clear(cookies, this.name('Authorization')),
+          ),
+      authentication
+        ? this.sealed.plan(
+            cookies,
+            this.name('Authentication'),
+            this.wrap('Authentication', sid, authentication),
+          )
+        : Promise.resolve(
+            this.sealed.clear(cookies, this.name('Authentication')),
+          ),
+    ]);
+
+    const writes = [...sessionWrites, ...authzWrites, ...authnWrites];
     const bytes = cookieHeaderBytes(writes);
     if (bytes > SESSION_COOKIE_HEADER_LIMIT_BYTES) {
       throw new Error(
         `The session's cookies need ${bytes} bytes of a request's Cookie header, more than ${SESSION_COOKIE_HEADER_LIMIT_BYTES}.`,
+      );
+    }
+    this.write(cookies, writes);
+  }
+
+  /**
+   * Rewrites only the `Session` cookie when touching idle expiry so a
+   * concurrent token refresh on `Authorization` is never overwritten.
+   */
+  protected override async _touch(payload: Session<UserClaims>): Promise<void> {
+    if (!payload.sid) {
+      return this._set(payload);
+    }
+
+    const cookies = await this.cookieStore();
+    const { user, issuedAt, updatedAt, expiresAt } = payload;
+    const partsMeta: ExpectedParts = {
+      authorization: Boolean(payload.authorization),
+      authentication: Boolean(payload.authentication),
+    };
+
+    const writes = await this.sealed.plan(
+      cookies,
+      this.name('Session'),
+      this.wrap(
+        'Session',
+        payload.sid,
+        { user, issuedAt, updatedAt, expiresAt },
+        partsMeta,
+      ),
+    );
+    const totalBytes = this.totalBytesWithExisting(cookies, 'Session', writes);
+    if (totalBytes > SESSION_COOKIE_HEADER_LIMIT_BYTES) {
+      throw new Error(
+        `The session's cookies need ${totalBytes} bytes of a request's Cookie header, more than ${SESSION_COOKIE_HEADER_LIMIT_BYTES}.`,
+      );
+    }
+    this.write(cookies, writes);
+  }
+
+  /**
+   * Rewrites only the `Authorization` cookie during a token refresh so a
+   * concurrent session touch on `Session` is never overwritten.
+   */
+  async updateAuthorization(payload: Session<UserClaims>): Promise<void> {
+    const cookies = await this.cookieStore();
+    if (
+      !payload.sid ||
+      !payload.authorization ||
+      !this.sealed.has(cookies, this.name('Authorization'))
+    ) {
+      return this.set(payload);
+    }
+
+    const writes = await this.sealed.plan(
+      cookies,
+      this.name('Authorization'),
+      this.wrap('Authorization', payload.sid, payload.authorization),
+    );
+    const totalBytes = this.totalBytesWithExisting(
+      cookies,
+      'Authorization',
+      writes,
+    );
+    if (totalBytes > SESSION_COOKIE_HEADER_LIMIT_BYTES) {
+      throw new Error(
+        `The session's cookies need ${totalBytes} bytes of a request's Cookie header, more than ${SESSION_COOKIE_HEADER_LIMIT_BYTES}.`,
       );
     }
     this.write(cookies, writes);
@@ -128,6 +293,75 @@ export class NewStatelessSessionStore<
         this.sealed.clear(cookies, this.name(type)),
       ),
     );
+  }
+
+  private wrap<T>(
+    part: CookieType,
+    sid: string,
+    data: T,
+    parts?: ExpectedParts,
+  ): SealedPartEnvelope<T> {
+    return {
+      v: 1,
+      sid,
+      part,
+      iss: this.config.issuerBaseURL,
+      cid: this.config.clientId,
+      ...(parts ? { parts } : {}),
+      data,
+    };
+  }
+
+  private isValidEnvelope<T>(
+    envelope: SealedPartEnvelope<T> | undefined,
+    expectedPart: CookieType,
+    expectedSid?: string,
+  ): envelope is SealedPartEnvelope<T> {
+    if (!envelope || typeof envelope !== 'object') {
+      return false;
+    }
+
+    if (
+      envelope.v !== 1 ||
+      envelope.part !== expectedPart ||
+      envelope.iss !== this.config.issuerBaseURL ||
+      envelope.cid !== this.config.clientId ||
+      typeof envelope.sid !== 'string' ||
+      envelope.sid.length === 0
+    ) {
+      return false;
+    }
+
+    if (expectedSid !== undefined && envelope.sid !== expectedSid) {
+      return false;
+    }
+
+    return true;
+  }
+
+  private totalBytesWithExisting(
+    cookies: CookieStore,
+    replacing: CookieType,
+    newWrites: SealedCookieWrites,
+  ): number {
+    const entries: SealedCookieWrites = [...newWrites];
+    for (const type of COOKIE_TYPES) {
+      if (type === replacing) continue;
+      const base = this.name(type);
+      const whole = cookies.get(base)?.value;
+      if (whole) {
+        entries.push([base, whole, {}]);
+        continue;
+      }
+      for (let i = 0; i < MAX_PIECES; i++) {
+        const chunkName = `${base}.${i}`;
+        const chunkValue = cookies.get(chunkName)?.value;
+        if (chunkValue) {
+          entries.push([chunkName, chunkValue, {}]);
+        }
+      }
+    }
+    return cookieHeaderBytes(entries);
   }
 
   private name(type: CookieType): string {

@@ -8,8 +8,8 @@ import { Session } from '../model';
 import { epoch } from '../utils';
 import {
   COOKIE_LIMIT_BYTES,
-  SEAL_TTL_SECONDS,
   SESSION_COOKIE_HEADER_LIMIT_BYTES,
+  SealedCookies,
 } from './sealed-cookies';
 import {
   NewStatelessSessionStore,
@@ -29,11 +29,12 @@ describe('NewStatelessSessionStore', () => {
     ).toBeInstanceOf(NewStatelessSessionStore);
   });
 
-  it('seals a session into three cookies and reads it back', async () => {
+  it('seals a session into three bound cookies with bounded maxAge and reads it back', async () => {
     const jar = new Jar();
+    const config = createTestConfig();
     const session = createSession();
 
-    await createStore(jar).set(session);
+    await new NewStatelessSessionStore(config, () => jar).set(session);
 
     expect(jar.names()).toEqual([
       NAMES.session,
@@ -46,10 +47,12 @@ describe('NewStatelessSessionStore', () => {
         path: '/',
         secure: true,
         sameSite: 'lax',
-        maxAge: SEAL_TTL_SECONDS - 60,
+        maxAge: config.session.absoluteDuration,
       });
     }
-    await expect(createStore(jar).get()).resolves.toMatchObject({
+    await expect(
+      new NewStatelessSessionStore(config, () => jar).get(),
+    ).resolves.toMatchObject({
       user: session.user,
       authorization: session.authorization,
       authentication: session.authentication,
@@ -73,17 +76,28 @@ describe('NewStatelessSessionStore', () => {
     await expect(createStore(jar).get()).resolves.toBeUndefined();
   });
 
-  it('reads a session sealed with a secret since rotated out of first place', async () => {
-    const old = 'an-older-secret-an-older-secret-an-older';
-    const jar = new Jar();
-    await createStore(jar, old).set(createSession());
+  it('keeps reading sessions across secret rotation and retirement of older secrets', async () => {
+    const secret1 = 'first-secret-first-secret-first-secret-1';
+    const secret2 = 'second-secret-second-secret-second-sec-2';
+    const jar1 = new Jar();
+    await createStore(jar1, secret1).set(createSession());
 
+    // Rotate in secret2 while keeping secret1: old session still reads.
     await expect(
-      createStore(jar, [testSecret, old]).get(),
+      createStore(jar1, [secret2, secret1]).get(),
     ).resolves.toMatchObject({ user: { sub: 'user_123' } });
+
+    // Seal a new session during rotation (sealed under secret2's stable ID).
+    const jar2 = new Jar();
+    await createStore(jar2, [secret2, secret1]).set(createSession());
+
+    // Retire secret1: session sealed with secret2 MUST still unseal!
+    await expect(createStore(jar2, [secret2]).get()).resolves.toMatchObject({
+      user: { sub: 'user_123' },
+    });
   });
 
-  it('reads the cookies iron-session sealed before the store split them', async () => {
+  it('rejects legacy unbound cookies without login/purpose/issuer/client binding', async () => {
     const jar = new Jar();
     const session = createSession();
     const parts = {
@@ -105,11 +119,127 @@ describe('NewStatelessSessionStore', () => {
       await sealed.save();
     }
 
-    await expect(createStore(jar).get()).resolves.toMatchObject({
-      user: session.user,
-      authorization: session.authorization,
-      authentication: session.authentication,
+    await expect(createStore(jar).get()).resolves.toBeUndefined();
+  });
+
+  it('rejects partial cookie writes and mismatched login parts', async () => {
+    const jarA = new Jar();
+    const jarB = new Jar();
+    await createStore(jarA).set(createSession({ refreshToken: 'r-a' }));
+    await createStore(jarB).set(createSession({ refreshToken: 'r-b' }));
+
+    // Partial write: Session from login B paired with Authorization from login A -> rejected
+    const mixed = new Jar();
+    mixed.set(NAMES.session, jarB.get(NAMES.session)?.value ?? '');
+    mixed.set(NAMES.authorization, jarA.get(NAMES.authorization)?.value ?? '');
+    mixed.set(
+      NAMES.authentication,
+      jarB.get(NAMES.authentication)?.value ?? '',
+    );
+    await expect(createStore(mixed).get()).resolves.toBeUndefined();
+
+    // Missing expected Authorization cookie (partial drop) -> rejected
+    const missingAuthz = new Jar();
+    missingAuthz.set(NAMES.session, jarA.get(NAMES.session)?.value ?? '');
+    missingAuthz.set(
+      NAMES.authentication,
+      jarA.get(NAMES.authentication)?.value ?? '',
+    );
+    await expect(createStore(missingAuthz).get()).resolves.toBeUndefined();
+
+    // Swapped purpose: Authentication cookie placed in Authorization slot -> rejected
+    const swappedPurpose = new Jar();
+    swappedPurpose.set(NAMES.session, jarA.get(NAMES.session)?.value ?? '');
+    swappedPurpose.set(
+      NAMES.authorization,
+      jarA.get(NAMES.authentication)?.value ?? '',
+    );
+    swappedPurpose.set(
+      NAMES.authentication,
+      jarA.get(NAMES.authentication)?.value ?? '',
+    );
+    await expect(createStore(swappedPurpose).get()).resolves.toBeUndefined();
+  });
+
+  it('rejects cookies bound to a different issuer or client', async () => {
+    const jar = new Jar();
+    await new NewStatelessSessionStore(
+      createTestConfig({
+        issuerBaseURL: 'https://issuer-a.example.com',
+        clientId: 'client-a',
+      }),
+      () => jar,
+    ).set(createSession());
+
+    await expect(
+      new NewStatelessSessionStore(
+        createTestConfig({
+          issuerBaseURL: 'https://issuer-b.example.com',
+          clientId: 'client-a',
+        }),
+        () => jar,
+      ).get(),
+    ).resolves.toBeUndefined();
+
+    await expect(
+      new NewStatelessSessionStore(
+        createTestConfig({
+          issuerBaseURL: 'https://issuer-a.example.com',
+          clientId: 'client-b',
+        }),
+        () => jar,
+      ).get(),
+    ).resolves.toBeUndefined();
+  });
+
+  it('rewrites only the Session cookie on touch so concurrent Authorization refreshes are not clobbered', async () => {
+    const jar = new Jar();
+    const store = createStore(jar);
+    await store.set(createSession({ refreshToken: 'r1' }));
+    jar.writes.length = 0;
+
+    await store.touch();
+
+    expect(jar.writes.map((w) => w.name)).toEqual([NAMES.session]);
+    await expect(store.get()).resolves.toMatchObject({
+      authorization: { refreshToken: 'r1' },
     });
+  });
+
+  it('rewrites only the Authorization cookie on updateAuthorization', async () => {
+    const jar = new Jar();
+    const store = createStore(jar);
+    const session = createSession({ refreshToken: 'r1' });
+    await store.set(session);
+    jar.writes.length = 0;
+
+    if (!session.authorization) {
+      throw new Error('Expected session authorization.');
+    }
+    session.authorization = {
+      ...session.authorization,
+      refreshToken: 'r2',
+    };
+    await store.updateAuthorization(session);
+
+    expect(jar.writes.map((w) => w.name)).toEqual([NAMES.authorization]);
+    await expect(store.get()).resolves.toMatchObject({
+      authorization: { refreshToken: 'r2' },
+    });
+  });
+
+  it('rejects invalid cookie chunk sizes before splitting', async () => {
+    const jar = new Jar();
+    const oversized = new SealedCookies(
+      { 1: testSecret },
+      { path: `/${'a'.repeat(4080)}`, secure: true, httpOnly: true },
+    );
+
+    await expect(
+      oversized.plan(jar, '__Host-Mondo.Authorization', {
+        accessToken: 'x'.repeat(5000),
+      }),
+    ).rejects.toThrow(/Invalid cookie chunk size/);
   });
 
   it('splits a part over the cookie limit across cookies that each fit', async () => {
@@ -181,7 +311,6 @@ describe('NewStatelessSessionStore', () => {
   });
 
   it('reads only the pieces written together when a later write had fewer', async () => {
-    // A response with three pieces lands first, then one with two that never saw the third.
     const jar = new Jar();
     await createStore(jar).set(
       createSession({ refreshToken: 'r'.repeat(6000) }),
@@ -194,7 +323,6 @@ describe('NewStatelessSessionStore', () => {
     }
     expect(other.has(`${NAMES.authorization}.1`)).toBe(true);
     expect(other.has(`${NAMES.authorization}.2`)).toBe(false);
-    // A leftover piece that starts with a digit, which once read as the seal's version.
     jar.set(`${NAMES.authorization}.2`, '7leftover');
 
     await expect(createStore(jar).get()).resolves.toMatchObject({
@@ -224,7 +352,6 @@ describe('NewStatelessSessionStore', () => {
     await createStore(jar).set(before);
     jar.writes.length = 0;
 
-    // Four pieces, within the per-part bound, but more than a request's Cookie header should carry.
     await expect(
       createStore(jar).set(createSession({ refreshToken: 'r'.repeat(10000) })),
     ).rejects.toThrow(

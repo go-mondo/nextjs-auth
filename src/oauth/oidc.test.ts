@@ -13,16 +13,28 @@ vi.mock('openid-client', () => ({
 
 const { discoverOIDC } = await import('./oidc');
 
+function mockProvider(metadata: Record<string, string> = {}) {
+  return {
+    serverMetadata: () => ({
+      issuer: 'https://id.example.com',
+      authorization_endpoint: 'https://id.example.com/authorize',
+      token_endpoint: 'https://id.example.com/token',
+      ...metadata,
+    }),
+  };
+}
+
 describe('discoverOIDC', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.discovery.mockResolvedValue({ issuer: 'https://id.example.com' });
+    mocks.discovery.mockResolvedValue(mockProvider());
   });
 
-  it('discovers the configured issuer', async () => {
-    await expect(discoverOIDC(createTestConfig())).resolves.toEqual({
-      issuer: 'https://id.example.com',
-    });
+  it('discovers the configured HTTPS issuer', async () => {
+    const provider = mockProvider();
+    mocks.discovery.mockResolvedValueOnce(provider);
+
+    await expect(discoverOIDC(createTestConfig())).resolves.toBe(provider);
 
     expect(mocks.discovery).toHaveBeenCalledWith(
       new URL('https://id.example.com'),
@@ -76,7 +88,7 @@ describe('discoverOIDC', () => {
       await expect(discoverOIDC(config)).resolves.toBe(first);
       expect(mocks.discovery).toHaveBeenCalledTimes(2);
 
-      const second = { issuer: 'https://id.example.com', fresh: true };
+      const second = mockProvider();
       mocks.discovery.mockResolvedValueOnce(second);
       vi.advanceTimersByTime(1);
       await expect(discoverOIDC(config)).resolves.toBe(second);
@@ -88,28 +100,79 @@ describe('discoverOIDC', () => {
 
   it('discovers again after a failed discovery', async () => {
     const config = createTestConfig();
-    mocks.discovery.mockRejectedValueOnce(new Error('unreachable'));
+    const provider = mockProvider();
+    mocks.discovery
+      .mockRejectedValueOnce(new Error('unreachable'))
+      .mockResolvedValueOnce(provider);
 
     await expect(discoverOIDC(config)).rejects.toThrow('unreachable');
-    await expect(discoverOIDC(config)).resolves.toEqual({
-      issuer: 'https://id.example.com',
-    });
+    await expect(discoverOIDC(config)).resolves.toBe(provider);
     expect(mocks.discovery).toHaveBeenCalledTimes(2);
   });
 
-  it('allows insecure requests for localhost issuers', async () => {
-    await discoverOIDC(
-      createTestConfig({ issuerBaseURL: 'http://localhost:3001' }),
+  it.each([
+    'http://localhost:3001',
+    'http://127.0.0.1:3001',
+    'http://[::1]:3001',
+  ])(
+    'allows insecure HTTP only for parsed loopback issuer %s',
+    async (issuerBaseURL) => {
+      mocks.discovery.mockResolvedValueOnce(
+        mockProvider({
+          issuer: issuerBaseURL,
+          authorization_endpoint: `${issuerBaseURL}/authorize`,
+          token_endpoint: `${issuerBaseURL}/token`,
+        }),
+      );
+
+      await discoverOIDC(createTestConfig({ issuerBaseURL }));
+
+      expect(mocks.discovery).toHaveBeenCalledWith(
+        new URL(issuerBaseURL),
+        'client-id',
+        'client-secret',
+        undefined,
+        {
+          execute: [mocks.allowInsecureRequests],
+        },
+      );
+    },
+  );
+
+  it('rejects non-loopback HTTP issuers even when "localhost" appears in host or query', async () => {
+    const forgedConfig = {
+      ...createTestConfig(),
+      issuerBaseURL: 'http://localhost.evil.com',
+    };
+
+    await expect(discoverOIDC(forgedConfig)).rejects.toThrow(/https:\/\//);
+    expect(mocks.discovery).not.toHaveBeenCalled();
+  });
+
+  it('rejects discovered non-HTTPS endpoints for an HTTPS issuer', async () => {
+    mocks.discovery.mockResolvedValueOnce(
+      mockProvider({
+        token_endpoint: 'http://id.example.com/token',
+      }),
     );
 
-    expect(mocks.discovery).toHaveBeenCalledWith(
-      new URL('http://localhost:3001'),
-      'client-id',
-      'client-secret',
-      undefined,
-      {
-        execute: [mocks.allowInsecureRequests],
-      },
+    await expect(discoverOIDC(createTestConfig())).rejects.toThrow(
+      /token_endpoint must use https:\/\//,
     );
+  });
+
+  it('rejects discovered non-loopback HTTP endpoints for a local HTTP issuer', async () => {
+    mocks.discovery.mockResolvedValueOnce(
+      mockProvider({
+        issuer: 'http://localhost:3001',
+        token_endpoint: 'http://evil.example.com/token',
+      }),
+    );
+
+    await expect(
+      discoverOIDC(
+        createTestConfig({ issuerBaseURL: 'http://localhost:3001' }),
+      ),
+    ).rejects.toThrow(/token_endpoint must use https:\/\//);
   });
 });

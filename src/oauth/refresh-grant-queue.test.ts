@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createTestConfig } from '../test-utils';
 import {
+  invalidateRefreshToken,
+  MAX_KEYS_PER_LINEAGE,
   queueRefreshGrant,
   REFRESH_TOKEN_ROTATION_GRACE_SECONDS,
+  RefreshGrantInvalidatedError,
 } from './refresh-grant-queue';
 
 describe('queueRefreshGrant', () => {
@@ -88,6 +91,49 @@ describe('queueRefreshGrant', () => {
     expect(grant.mock.calls.map(([token]) => token)).toEqual(['r1', 'r1']);
   });
 
+  it('bounds old refresh-token retention per lineage', async () => {
+    let token = 'r0';
+    for (let i = 1; i <= MAX_KEYS_PER_LINEAGE + 2; i++) {
+      const next = `r${i}`;
+      await queueRefreshGrant(config, token, async () => ({
+        refresh_token: next,
+      }));
+      token = next;
+    }
+
+    // Oldest key r0 was evicted from the lineage, so calling with r0 starts fresh instead of reusing latest.
+    const seen: string[] = [];
+    await queueRefreshGrant(config, 'r0', async (used) => {
+      seen.push(used);
+      return {};
+    });
+    expect(seen).toEqual(['r0']);
+  });
+
+  it('coordinates logout with an in-flight refresh, rejecting delayed responses and returning the latest rotated token', async () => {
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    let resolveGrant!: (value: { refresh_token: string }) => void;
+    const inFlight = queueRefreshGrant(
+      config,
+      'r1',
+      () =>
+        new Promise<{ refresh_token: string }>((resolve) => {
+          resolveGrant = resolve;
+          markStarted();
+        }),
+    );
+
+    await started;
+    const logoutPromise = invalidateRefreshToken(config, 'r1');
+    resolveGrant({ refresh_token: 'r2-rotated' });
+
+    await expect(inFlight).rejects.toBeInstanceOf(RefreshGrantInvalidatedError);
+    await expect(logoutPromise).resolves.toBe('r2-rotated');
+  });
+
   it('continues with the previous refresh token after a failed grant', async () => {
     const grant = vi
       .fn()
@@ -106,14 +152,16 @@ describe('queueRefreshGrant', () => {
     expect(grant.mock.calls.map(([token]) => token)).toEqual(['r1', 'r1']);
   });
 
-  it('keeps queues separate per instance', async () => {
+  it('keeps queues separate per worker instance', async () => {
+    const workerA = createTestConfig();
+    const workerB = createTestConfig();
     const grant = vi
       .fn()
       .mockResolvedValueOnce({ refresh_token: 'r2' })
       .mockResolvedValueOnce({});
 
-    await queueRefreshGrant(config, 'r1', grant);
-    await queueRefreshGrant(createTestConfig(), 'r1', grant);
+    await queueRefreshGrant(workerA, 'r1', grant);
+    await queueRefreshGrant(workerB, 'r1', grant);
 
     expect(grant.mock.calls.map(([token]) => token)).toEqual(['r1', 'r1']);
   });

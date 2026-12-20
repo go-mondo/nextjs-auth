@@ -1,7 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ConfigError } from '../errors/config';
 import { getConfig } from './config';
-import schema from './schema';
+import schema, {
+  DEFAULT_SESSION_ABSOLUTE_DURATION,
+  DEFAULT_SESSION_IDLE_DURATION,
+  DEFAULT_TRANSACTION_TTL,
+} from './schema';
 
 const validConfig = {
   baseURL: 'https://app.example.com/',
@@ -24,6 +28,7 @@ const envNames = [
   'MONDO_CLIENT_SECRET',
   'MONDO_AUDIENCE',
   'MONDO_SCOPE',
+  'MONDO_TRUSTED_HOSTS',
   'APP_BASE_URL',
   'NEXT_PUBLIC_APP_BASE_URL',
   'NEXT_PUBLIC_LOGIN_ROUTE',
@@ -45,6 +50,7 @@ const envNames = [
   'MONDO_COOKIE_SECURE',
   'MONDO_COOKIE_SAME_SITE',
   'MONDO_TRANSACTION_COOKIE_NAME',
+  'MONDO_TRANSACTION_TTL',
   'MONDO_TRANSACTION_COOKIE_DOMAIN',
   'MONDO_TRANSACTION_COOKIE_PATH',
   'MONDO_TRANSACTION_COOKIE_SECURE',
@@ -61,7 +67,7 @@ describe('getConfig', () => {
     restoreEnv();
   });
 
-  it('validates and normalizes the core configuration', () => {
+  it('validates and normalizes the core configuration with bounded lifetime defaults', () => {
     const config = getConfig({
       ...validConfig,
       authorization: {
@@ -80,11 +86,16 @@ describe('getConfig', () => {
       accessToken: '/auth/access-token',
     });
     expect(config.session.name).toBe('__Host-Mondo');
+    expect(config.session.idleDuration).toBe(DEFAULT_SESSION_IDLE_DURATION);
+    expect(config.session.absoluteDuration).toBe(
+      DEFAULT_SESSION_ABSOLUTE_DURATION,
+    );
     expect(config.transaction.name).toBe('__Host-Mondo.Verification');
+    expect(config.transaction.ttl).toBe(DEFAULT_TRANSACTION_TTL);
     expect(config.authorization.audience).toBe('https://api.example.com');
   });
 
-  it('allows idle session updates to be disabled when absolute expiry is set', () => {
+  it('allows idle session updates to be disabled when bounded absolute expiry is set', () => {
     const config = getConfig({
       ...validConfig,
       session: {
@@ -95,6 +106,26 @@ describe('getConfig', () => {
 
     expect(config.session.idleDuration).toBe(false);
     expect(config.session.absoluteDuration).toBe(3600);
+  });
+
+  it('rejects unbounded or invalid session absoluteDuration values', () => {
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        session: {
+          absoluteDuration: 0,
+        },
+      }),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        session: {
+          absoluteDuration: false as unknown as number,
+        },
+      }),
+    ).toThrow(ConfigError);
   });
 
   it('uses the public session route when no server-only session route is set', () => {
@@ -113,6 +144,18 @@ describe('getConfig', () => {
     expect(config.routes.accessToken).toBe('/api/access-token');
   });
 
+  it('allows server-only apps to disable browser access-token delivery', () => {
+    expect(
+      getConfig({
+        ...validConfig,
+        routes: { accessToken: false },
+      }).routes.accessToken,
+    ).toBe(false);
+
+    process.env.ACCESS_TOKEN_ROUTE = 'false';
+    expect(getConfig(validConfig).routes.accessToken).toBe(false);
+  });
+
   it('reads the base URL from APP_BASE_URL', () => {
     process.env.APP_BASE_URL = 'app.example.com';
 
@@ -127,6 +170,97 @@ describe('getConfig', () => {
     const config = getConfig(validConfigWithoutBaseURL);
 
     expect(config.baseURL).toBe('https://public.example.com');
+  });
+
+  it('reads MONDO_TRUSTED_HOSTS and MONDO_TRANSACTION_TTL from environment', () => {
+    process.env.MONDO_TRUSTED_HOSTS =
+      'preview.example.dev, *.vercel.app, https://staging.example.com:8443';
+    process.env.MONDO_TRANSACTION_TTL = '300';
+
+    const config = getConfig(validConfig);
+
+    expect(config.trustedHosts).toEqual([
+      'preview.example.dev',
+      '*.vercel.app',
+      'https://staging.example.com:8443',
+    ]);
+    expect(config.transaction.ttl).toBe(300);
+  });
+
+  it('rejects non-HTTPS issuers except parsed loopback hosts', () => {
+    expect(
+      getConfig({
+        ...validConfig,
+        issuerBaseURL: 'http://localhost:3001',
+      }).issuerBaseURL,
+    ).toBe('http://localhost:3001');
+
+    expect(
+      getConfig({
+        ...validConfig,
+        issuerBaseURL: 'http://127.0.0.1:3001',
+      }).issuerBaseURL,
+    ).toBe('http://127.0.0.1:3001');
+
+    expect(
+      getConfig({
+        ...validConfig,
+        issuerBaseURL: 'http://[::1]:3001',
+      }).issuerBaseURL,
+    ).toBe('http://[::1]:3001');
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        issuerBaseURL: 'http://identity.example.com',
+      }),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        issuerBaseURL: 'http://localhost.evil.com',
+      }),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        issuerBaseURL: 'https://user:pass@identity.example.com',
+      }),
+    ).toThrow(ConfigError);
+  });
+
+  it('allows max_age: 0 for immediate re-authentication', () => {
+    const config = getConfig({
+      ...validConfig,
+      authorization: { max_age: 0 },
+    });
+
+    expect(config.authorization.max_age).toBe(0);
+  });
+
+  it('supports stable keyed secret maps and rejects non-numeric keys', () => {
+    const config = getConfig({
+      ...validConfig,
+      secret: {
+        '2': '22222222222222222222222222222222',
+        '1': '11111111111111111111111111111111',
+      },
+    });
+    expect(config.secret).toEqual({
+      '2': '22222222222222222222222222222222',
+      '1': '11111111111111111111111111111111',
+    });
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        secret: {
+          bad: '22222222222222222222222222222222',
+        },
+      }),
+    ).toThrow(ConfigError);
   });
 
   it('reads route overrides from explicit route environment variables', () => {
@@ -153,18 +287,6 @@ describe('getConfig', () => {
       callbackError: '/auth/callback-error',
       postLogoutRedirect: '/signed-out',
     });
-  });
-
-  it('requires at least one session expiration mode', () => {
-    expect(() =>
-      getConfig({
-        ...validConfig,
-        session: {
-          idleDuration: false,
-          absoluteDuration: false,
-        },
-      }),
-    ).toThrow('At least one of idleDuration or absoluteDuration');
   });
 
   it('throws a readable error when required configuration is missing', () => {
@@ -240,6 +362,35 @@ describe('getConfig', () => {
     ).toThrow(
       '- transaction.cookie.secure: __Host- and __Secure- cookies must be secure.',
     );
+  });
+
+  it('rejects invalid cookie names, sameSite none without secure, and oversized cookie attributes', () => {
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        session: { name: 'bad;cookie=name' },
+      }),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        session: {
+          name: 'Mondo',
+          cookie: { sameSite: 'none', secure: false },
+        },
+      }),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        session: {
+          name: `Mondo-${'a'.repeat(3900)}`,
+          cookie: { secure: true },
+        },
+      }),
+    ).toThrow(ConfigError);
   });
 
   it('allows domain-scoped cookies when the caller opts out of __Host names', () => {

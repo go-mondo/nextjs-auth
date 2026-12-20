@@ -20,6 +20,15 @@ export abstract class AbstractSessionStore<UserClaims extends Claims = Claims>
   protected abstract _delete(): Promise<void>;
 
   /**
+   * Persists only the updated session timestamps during a touch. Concrete
+   * stores can override this to avoid rewriting authorization cookies during
+   * concurrent token refreshes.
+   */
+  protected async _touch(session: Session<UserClaims>): Promise<void> {
+    await this._set(session);
+  }
+
+  /**
    * Reads and validates the current session.
    *
    * @returns The session, or `undefined` when missing, malformed, or expired (unless `includeExpired`).
@@ -33,20 +42,27 @@ export abstract class AbstractSessionStore<UserClaims extends Claims = Claims>
     try {
       const session = await this._get();
 
-      if (session && !options?.includeExpired) {
+      if (session) {
         assertBoolean(
-          session.expiresAt > now,
-          'it is expired based on the effective session expiry',
+          Number.isFinite(session.issuedAt) &&
+            Number.isFinite(session.updatedAt) &&
+            Number.isFinite(session.expiresAt),
+          'session timestamps must be finite numbers',
         );
 
-        if (idleDuration !== false) {
+        if (!options?.includeExpired) {
           assertBoolean(
-            session.updatedAt + idleDuration > now,
-            'it is expired based on current idleDuration rules',
+            session.expiresAt > now,
+            'it is expired based on the effective session expiry',
           );
-        }
 
-        if (absoluteDuration !== false) {
+          if (idleDuration !== false) {
+            assertBoolean(
+              session.updatedAt + idleDuration > now,
+              'it is expired based on current idleDuration rules',
+            );
+          }
+
           assertBoolean(
             session.issuedAt + absoluteDuration > now,
             'it is expired based on current absoluteDuration rules',
@@ -101,7 +117,7 @@ export abstract class AbstractSessionStore<UserClaims extends Claims = Claims>
     session.updatedAt = updatedAt;
     session.expiresAt = expiresAt;
 
-    await this.set(session);
+    await this._touch(session);
 
     return session;
   }
@@ -113,14 +129,10 @@ function calculateExp(
   session: Pick<Session, 'issuedAt'>,
 ): number {
   const { absoluteDuration, idleDuration } = config.session;
-  const candidates: number[] = [];
+  const candidates: number[] = [session.issuedAt + absoluteDuration];
 
   if (idleDuration !== false) {
     candidates.push(updatedAt + idleDuration);
-  }
-
-  if (absoluteDuration !== false) {
-    candidates.push(session.issuedAt + absoluteDuration);
   }
 
   return Math.min(...candidates);

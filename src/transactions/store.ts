@@ -1,25 +1,54 @@
+import { timingSafeEqual } from 'node:crypto';
 import type { SerializeOptions } from 'cookie';
-import { getIronSession, type IronSession } from 'iron-session';
+import { sealData, unsealData } from 'iron-session';
 import type { Config } from '../config/types';
-import { getSecrets, type Secrets } from '../crypto/secrets';
+import {
+  getSecretKeyring,
+  type SecretKeyring,
+  type Secrets,
+} from '../crypto/secrets';
 import type { CookieStore } from '../http/cookies';
 import type { AuthorizationCodeParams } from '../oauth/types';
-import { NewStatelessSessionStore } from '../session/stores/stateless-store';
-import type { Claims } from '../session/types';
+import { epoch } from '../session/utils';
+
+/** Maximum number of concurrent pending login transactions kept per browser. */
+export const MAX_CONCURRENT_TRANSACTIONS = 3;
 
 export type AuthVerification = Pick<
   AuthorizationCodeParams,
-  'nonce' | 'state' | 'max_age'
+  'nonce' | 'state' | 'max_age' | 'response_mode'
 > & {
   /** PKCE verifier used during callback token exchange. */
   code_verifier: string;
 
   /** Application URL to redirect to after the callback succeeds. */
   return_to?: string;
+
+  /** Epoch seconds when this login transaction expires. */
+  expires_at?: number;
 };
+
+type StoredTransaction = AuthVerification & {
+  expires_at: number;
+};
+
+type TransactionEnvelope = {
+  v: 1;
+  purpose: 'Transaction';
+  iss: string;
+  cid: string;
+  items: StoredTransaction[];
+};
+
+export type ConsumeTransactionResult =
+  | { status: 'ok'; transaction: AuthVerification }
+  | { status: 'missing' }
+  | { status: 'mismatch' };
 
 /**
  * Creates the transaction store used during login and callback.
+ *
+ * Existing sessions are preserved until the replacement callback succeeds.
  *
  * @param config - Validated auth configuration.
  * @param cookieStore - Cookie store bound to the login or callback request.
@@ -28,92 +57,250 @@ export function transactionStoreFactory(
   config: Config,
   cookieStore: CookieStore,
 ): TransactionStore {
-  const sessionStore = new NewStatelessSessionStore<Claims>(
-    config,
-    () => cookieStore,
-  );
-
   return new TransactionStore(
-    getSecrets(config),
+    getSecretKeyring(config),
     cookieStore,
     config.transaction.name,
     {
       ...config.transaction.cookie,
       httpOnly: true,
     },
-    () => sessionStore.delete(),
+    {
+      ttl: config.transaction.ttl,
+      issuer: config.issuerBaseURL,
+      clientId: config.clientId,
+    },
   );
 }
 
+export type TransactionStoreBinding = {
+  ttl?: number;
+  issuer?: string;
+  clientId?: string;
+};
+
 /**
- * Short-lived store for PKCE, nonce, state, and `returnTo` verification data.
+ * Short-lived store for PKCE, nonce, state, response mode, and `returnTo`
+ * verification data.
  *
- * The transaction is saved before redirecting to the identity provider and is
- * destroyed as soon as the callback reads it.
+ * Supports bounded concurrent sign-ins and enforces an explicit short lifetime
+ * on every pending transaction without clearing an existing session.
  */
 export class TransactionStore {
+  private readonly sealSecrets: Secrets;
+  private readonly unsealSecrets: Secrets;
+  private readonly ttl: number;
+  private readonly issuer: string;
+  private readonly clientId: string;
+
   constructor(
-    private readonly secrets: Secrets,
+    secrets: Secrets | SecretKeyring,
     private readonly cookieStore: CookieStore,
     private readonly cookieName: string,
     private readonly cookieOptions: SerializeOptions,
-    private readonly clearSession: () => Promise<void> = async () => {},
-  ) {}
-
-  /**
-   * Saves transaction verification data in a sealed cookie.
-   */
-  async save(value: AuthVerification): Promise<void> {
-    await this.clearSession();
-
-    const cookie = await this.getCookie();
-
-    cookie.code_verifier = value.code_verifier;
-    cookie.nonce = value.nonce;
-    cookie.state = value.state;
-    cookie.max_age = value.max_age;
-    cookie.return_to = value.return_to;
-
-    return await cookie.save();
-  }
-
-  private async getCookie(): Promise<IronSession<AuthVerification>> {
-    const ironSession = await getIronSession<AuthVerification>(
-      this.cookieStore,
-      {
-        cookieName: this.cookieName,
-        password: this.secrets,
-        cookieOptions: this.cookieOptions,
-      },
-    );
-
-    return ironSession;
-  }
-
-  /**
-   * Reads and destroys the transaction cookie.
-   *
-   * @returns Verification data, or `undefined` when the cookie is missing or
-   * malformed.
-   */
-  async read(): Promise<AuthVerification | undefined> {
-    const cookie = await this.getCookie();
-
-    if (!cookie.code_verifier || !cookie.nonce || !cookie.state) {
-      cookie.destroy();
-      return undefined;
+    binding: TransactionStoreBinding = {},
+  ) {
+    if (isKeyring(secrets)) {
+      this.sealSecrets = secrets.active;
+      this.unsealSecrets = secrets.all;
+    } else {
+      this.sealSecrets = secrets;
+      this.unsealSecrets = secrets;
     }
 
-    const result: AuthVerification = {
-      code_verifier: cookie.code_verifier,
-      nonce: cookie.nonce,
-      state: cookie.state,
-      max_age: cookie.max_age,
-      return_to: cookie.return_to,
+    this.ttl = binding.ttl ?? 600;
+    this.issuer = binding.issuer ?? '';
+    this.clientId = binding.clientId ?? '';
+  }
+
+  /**
+   * Saves a short-lived login transaction in the sealed verification cookie,
+   * preserving up to {@link MAX_CONCURRENT_TRANSACTIONS} active concurrent
+   * transactions and pruning any expired ones.
+   */
+  async save(value: AuthVerification): Promise<void> {
+    const now = epoch();
+    const existing = await this.loadActiveTransactions(now);
+
+    const entry: StoredTransaction = {
+      code_verifier: value.code_verifier,
+      nonce: value.nonce,
+      state: value.state,
+      ...(value.max_age !== undefined ? { max_age: value.max_age } : {}),
+      ...(value.return_to !== undefined ? { return_to: value.return_to } : {}),
+      ...(value.response_mode !== undefined
+        ? { response_mode: value.response_mode }
+        : {}),
+      expires_at: value.expires_at ?? now + this.ttl,
     };
 
-    cookie.destroy();
+    const next = [
+      ...existing.filter((item) => item.state !== entry.state),
+      entry,
+    ].slice(-MAX_CONCURRENT_TRANSACTIONS);
 
-    return result;
+    await this.writeEnvelope(next);
   }
+
+  /**
+   * Consumes the pending transaction matching `state`.
+   *
+   * - When matched, removes that transaction and keeps any remaining valid
+   *   concurrent transactions (or clears the cookie when none remain).
+   * - When no valid transactions exist, clears the cookie and returns `missing`.
+   * - When valid transactions exist but none match `state`, clears the cookie
+   *   and returns `mismatch`.
+   */
+  async consume(state: string): Promise<ConsumeTransactionResult> {
+    const now = epoch();
+    const active = await this.loadActiveTransactions(now);
+
+    if (active.length === 0) {
+      this.destroy();
+      return { status: 'missing' };
+    }
+
+    const matchedIndex = active.findIndex((item) =>
+      safeEqual(item.state, state),
+    );
+    if (matchedIndex === -1) {
+      this.destroy();
+      return { status: 'mismatch' };
+    }
+
+    const matched = active[matchedIndex] as StoredTransaction;
+    const remaining = active.filter((_, index) => index !== matchedIndex);
+
+    if (remaining.length > 0) {
+      await this.writeEnvelope(remaining);
+    } else {
+      this.destroy();
+    }
+
+    return {
+      status: 'ok',
+      transaction: toAuthVerification(matched),
+    };
+  }
+
+  /**
+   * Reads and consumes the most recent active transaction (or the transaction
+   * matching `state` when supplied).
+   */
+  async read(state?: string): Promise<AuthVerification | undefined> {
+    if (state !== undefined) {
+      const result = await this.consume(state);
+      return result.status === 'ok' ? result.transaction : undefined;
+    }
+
+    const now = epoch();
+    const active = await this.loadActiveTransactions(now);
+    this.destroy();
+
+    const latest = active.at(-1);
+    return latest ? toAuthVerification(latest) : undefined;
+  }
+
+  /** Clears the transaction verification cookie. */
+  destroy(): void {
+    this.cookieStore.set(this.cookieName, '', {
+      ...this.cookieOptions,
+      httpOnly: true,
+      maxAge: 0,
+    });
+  }
+
+  private async loadActiveTransactions(
+    now: number,
+  ): Promise<StoredTransaction[]> {
+    const raw = this.cookieStore.get(this.cookieName)?.value;
+    if (!raw) {
+      return [];
+    }
+
+    try {
+      const envelope = await unsealData<TransactionEnvelope>(raw, {
+        password: this.unsealSecrets,
+        ttl: this.ttl,
+      });
+
+      if (
+        envelope?.v !== 1 ||
+        envelope.purpose !== 'Transaction' ||
+        envelope.iss !== this.issuer ||
+        envelope.cid !== this.clientId ||
+        !Array.isArray(envelope.items)
+      ) {
+        return [];
+      }
+
+      return envelope.items.filter(
+        (item): item is StoredTransaction =>
+          Boolean(item) &&
+          typeof item.code_verifier === 'string' &&
+          item.code_verifier.length > 0 &&
+          typeof item.nonce === 'string' &&
+          item.nonce.length > 0 &&
+          typeof item.state === 'string' &&
+          item.state.length > 0 &&
+          typeof item.expires_at === 'number' &&
+          Number.isFinite(item.expires_at) &&
+          item.expires_at > now,
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  private async writeEnvelope(items: StoredTransaction[]): Promise<void> {
+    const envelope: TransactionEnvelope = {
+      v: 1,
+      purpose: 'Transaction',
+      iss: this.issuer,
+      cid: this.clientId,
+      items,
+    };
+
+    const sealed = await sealData(envelope, {
+      password: this.sealSecrets,
+      ttl: this.ttl,
+    });
+
+    this.cookieStore.set(this.cookieName, sealed, {
+      ...this.cookieOptions,
+      httpOnly: true,
+      maxAge: this.ttl,
+    });
+  }
+}
+
+function toAuthVerification(item: StoredTransaction): AuthVerification {
+  return {
+    code_verifier: item.code_verifier,
+    nonce: item.nonce,
+    state: item.state,
+    max_age: item.max_age,
+    return_to: item.return_to,
+    response_mode: item.response_mode,
+    expires_at: item.expires_at,
+  };
+}
+
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
+}
+
+function isKeyring(value: Secrets | SecretKeyring): value is SecretKeyring {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    'active' in value &&
+    'all' in value &&
+    'activeId' in value
+  );
 }

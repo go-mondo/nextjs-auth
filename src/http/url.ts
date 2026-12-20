@@ -1,6 +1,55 @@
 import type { Config } from '../config/types';
 
 /**
+ * Cache-Control header applied to sensitive auth routes and token/session
+ * responses so neither shared caches nor browsers persist sensitive payloads.
+ */
+export const NO_STORE_CACHE_CONTROL = 'private, no-store';
+
+/**
+ * Returns whether `value` contains any ASCII control characters (`< 0x20` or `0x7f`).
+ */
+export function hasControlCharacters(value: string): boolean {
+  for (let index = 0; index < value.length; index++) {
+    const code = value.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns whether a parsed URL hostname is an explicit loopback address
+ * allowed for local HTTP development.
+ */
+export function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  return (
+    normalized === 'localhost' ||
+    normalized === '127.0.0.1' ||
+    normalized === '[::1]' ||
+    normalized === '::1'
+  );
+}
+
+/**
+ * Returns whether `url` uses HTTPS, or HTTP exclusively on a parsed loopback
+ * host, and carries no embedded userinfo credentials.
+ */
+export function isHttpsOrLoopbackUrl(url: URL): boolean {
+  if (url.username !== '' || url.password !== '') {
+    return false;
+  }
+
+  if (url.protocol === 'https:') {
+    return true;
+  }
+
+  return url.protocol === 'http:' && isLoopbackHost(url.hostname);
+}
+
+/**
  * Returns a same-origin redirect target or `undefined`.
  *
  * @param dangerousRedirect - Untrusted path or URL from a request.
@@ -10,24 +59,217 @@ export function toSafeRedirect(
   dangerousRedirect: string,
   safeBaseUrl: URL,
 ): string | undefined {
+  if (
+    !dangerousRedirect ||
+    hasControlCharacters(dangerousRedirect) ||
+    dangerousRedirect.startsWith('//') ||
+    dangerousRedirect.startsWith('/\\') ||
+    dangerousRedirect.startsWith('\\')
+  ) {
+    return undefined;
+  }
+
   let url: URL;
   try {
     url = new URL(dangerousRedirect, safeBaseUrl);
   } catch (_e) {
     return undefined;
   }
+
   if (url.origin === safeBaseUrl.origin) {
     return url.toString();
   }
+
   return undefined;
+}
+
+/**
+ * Validates that a parsed origin is either the configured `baseURL` origin or
+ * explicitly allowed by `config.trustedHosts`.
+ */
+export function isTrustedOrigin(
+  config: Config,
+  candidateOrigin: string,
+): boolean {
+  let candidate: URL;
+  try {
+    candidate = new URL(candidateOrigin);
+  } catch {
+    return false;
+  }
+
+  if (candidate.origin === 'null' || !isHttpsOrLoopbackUrl(candidate)) {
+    return false;
+  }
+
+  const base = new URL(config.baseURL);
+  if (candidate.origin === base.origin) {
+    return true;
+  }
+
+  const trustedHosts = config.trustedHosts ?? [];
+  return trustedHosts.some((entry) => matchesTrustedHost(candidate, entry));
+}
+
+/**
+ * Resolves the public request origin only when it matches `config.baseURL` or
+ * `config.trustedHosts`. Returns `undefined` when the request host is untrusted.
+ */
+export function resolveTrustedRequestOrigin(
+  config: Config,
+  requestUrl: string | URL,
+): string | undefined {
+  let parsed: URL;
+  try {
+    parsed = requestUrl instanceof URL ? requestUrl : new URL(requestUrl);
+  } catch {
+    return undefined;
+  }
+
+  return isTrustedOrigin(config, parsed.origin) ? parsed.origin : undefined;
+}
+
+/**
+ * Verifies that a state-changing request (`POST`) originated from a trusted
+ * application origin rather than a cross-site or untrusted same-site page.
+ */
+export function verifySameOriginRequest(config: Config, req: Request): boolean {
+  const targetOrigin = resolveTrustedRequestOrigin(config, req.url);
+  if (!targetOrigin) {
+    return false;
+  }
+
+  const site = req.headers.get('sec-fetch-site')?.toLowerCase() ?? null;
+  const origin = req.headers.get('origin');
+  const referer = req.headers.get('referer');
+
+  if (site !== null) {
+    if (site === 'cross-site') {
+      return false;
+    }
+
+    if (site === 'same-origin') {
+      // A page with `Referrer-Policy: no-referrer` sends `Origin: null` alongside
+      // `Sec-Fetch-Site: same-origin`; accept only when Origin is absent, null, or
+      // matches the trusted target origin.
+      if (origin !== null && origin !== 'null' && origin !== targetOrigin) {
+        return false;
+      }
+      return true;
+    }
+
+    if (site === 'same-site') {
+      // Require an explicit trusted Origin for sibling-subdomain same-site posts
+      // (e.g. app.example.com posting to auth.example.com).
+      return origin !== null && isTrustedOrigin(config, origin);
+    }
+
+    // `sec-fetch-site: none` is a user-initiated navigation, not a same-origin POST.
+    return false;
+  }
+
+  if (origin !== null) {
+    return origin !== 'null' && isTrustedOrigin(config, origin);
+  }
+
+  if (referer !== null) {
+    try {
+      const refererOrigin = new URL(referer).origin;
+      return isTrustedOrigin(config, refererOrigin);
+    } catch {
+      return false;
+    }
+  }
+
+  // Non-browser clients (no Fetch Metadata, Origin, or Referer) are allowed when
+  // targeting a validated trusted host.
+  return true;
+}
+
+function matchesTrustedHost(candidate: URL, entry: string): boolean {
+  const normalized = entry.trim().toLowerCase();
+  if (!normalized) {
+    return false;
+  }
+
+  // Exact or wildcard origin with explicit scheme, e.g. `https://*.vercel.app`
+  if (normalized.includes('://')) {
+    const schemeEnd = normalized.indexOf('://');
+    const scheme = normalized.slice(0, schemeEnd + 1);
+    const hostPattern = normalized.slice(schemeEnd + 3);
+    if (candidate.protocol !== scheme) {
+      return false;
+    }
+    return matchesHostPattern(candidate, hostPattern);
+  }
+
+  // Host-only entries require HTTPS unless loopback.
+  return matchesHostPattern(candidate, normalized);
+}
+
+function matchesHostPattern(candidate: URL, pattern: string): boolean {
+  if (pattern.startsWith('*.')) {
+    const suffix = pattern.slice(2);
+    const { hostname, port } = splitHostAndPort(suffix);
+    if (!hostname) {
+      return false;
+    }
+    if (port && candidate.port !== port) {
+      return false;
+    }
+    if (!port && candidate.port !== '') {
+      return false;
+    }
+    const candidateHost = candidate.hostname.toLowerCase();
+    // Require at least one non-empty subdomain label before `.suffix`.
+    return (
+      candidateHost.length > hostname.length + 1 &&
+      candidateHost.endsWith(`.${hostname}`)
+    );
+  }
+
+  const { hostname, port } = splitHostAndPort(pattern);
+  if (!hostname) {
+    return false;
+  }
+
+  if (candidate.hostname.toLowerCase() !== hostname) {
+    return false;
+  }
+
+  return port ? candidate.port === port : candidate.port === '';
+}
+
+function splitHostAndPort(host: string): { hostname: string; port: string } {
+  if (host.startsWith('[')) {
+    const closing = host.indexOf(']');
+    if (closing === -1) {
+      return { hostname: '', port: '' };
+    }
+    const hostname = host.slice(0, closing + 1);
+    const rest = host.slice(closing + 1);
+    if (rest === '') {
+      return { hostname, port: '' };
+    }
+    if (rest.startsWith(':')) {
+      return { hostname, port: rest.slice(1) };
+    }
+    return { hostname: '', port: '' };
+  }
+
+  const colon = host.indexOf(':');
+  if (colon === -1) {
+    return { hostname: host, port: '' };
+  }
+  return { hostname: host.slice(0, colon), port: host.slice(colon + 1) };
 }
 
 /**
  * Builds the redirect URI sent to the identity provider.
  *
  * @param config - Validated auth configuration.
- * @param origin - Optional request origin used for preview deployments and
- * multi-host apps.
+ * @param origin - Optional trusted request origin used for preview deployments
+ * and multi-host apps.
  */
 export function getAuthorizationRedirectURL(
   config: Config,
@@ -39,8 +281,8 @@ export function getAuthorizationRedirectURL(
 /**
  * Converts either an absolute URL or application path into a URL object.
  *
- * Relative paths resolve against the request origin when provided, otherwise
- * against the configured base URL.
+ * Relative paths resolve against the trusted request origin when provided,
+ * otherwise against the configured base URL.
  */
 export function pathOrURLToURL(
   config: Config,
@@ -62,10 +304,16 @@ function joinURL(base: string, path: string): string {
   return `${base.replace(/\/+$/, '')}/${path.replace(/^\/+/, '')}`;
 }
 
-/** A mutable redirect response so adapters can attach session cookies. */
-export function redirect(url: string | URL, status: 303 | 307 = 307): Response {
+/**
+ * A mutable redirect response with explicit `private, no-store` caching so
+ * adapters can attach session cookies safely.
+ */
+export function redirect(url: string | URL, status: 303 | 307 = 303): Response {
   return new Response(null, {
     status,
-    headers: { location: new URL(url).href },
+    headers: {
+      location: new URL(url).href,
+      'cache-control': NO_STORE_CACHE_CONTROL,
+    },
   });
 }
