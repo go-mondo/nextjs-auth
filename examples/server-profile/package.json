@@ -11,13 +11,13 @@
   },
   "dependencies": {
     "@go-mondo/nextjs-auth": "workspace:*",
-    "next": "^16.0.3",
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0"
+    "next": "^16.5.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
-    "@types/node": "^24.0.0",
-    "@types/react": "^19.2.14",
+    "@types/node": "^24.19.5",
+    "@types/react": "^19.3.4",
     "typescript": "^5.9.3"
   }
 }
