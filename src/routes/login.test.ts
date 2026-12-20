@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NO_STORE_CACHE_CONTROL } from '../http/url';
 import { createTestConfig } from '../test-utils';
 
 const mocks = vi.hoisted(() => ({
@@ -54,23 +55,41 @@ describe('loginHandlerFactory', () => {
     }
   });
 
-  it('stores transaction state and redirects to the identity provider', async () => {
+  it('rejects non-GET methods with 405 so form bodies are never forwarded', async () => {
+    const response = await handler()(
+      new Request('https://app.example.com/auth/login', {
+        method: 'POST',
+        body: 'secret=form-data',
+      }),
+    );
+
+    expect(response.status).toBe(405);
+    expect(response.headers.get('allow')).toBe('GET');
+    expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
+    expect(mocks.discoverOIDC).not.toHaveBeenCalled();
+  });
+
+  it('stores transaction state and redirects with 303 on configured trusted preview hosts', async () => {
     const transactionStore = { save: vi.fn() };
     mocks.transactionStoreFactory.mockReturnValue(transactionStore);
 
-    const response = await handler({
-      authorization: {
-        max_age: 300,
-        scope: 'openid email',
+    const response = await handler(
+      {
+        authorization: {
+          max_age: 300,
+          scope: 'openid email',
+        },
+        returnTo: '/profile',
       },
-      returnTo: '/profile',
-    })(new Request('https://preview.example.com/auth/login'));
+      { trustedHosts: ['preview.example.com'] },
+    )(new Request('https://preview.example.com/auth/login'));
 
     expect(mocks.cookieFactory).toHaveBeenCalledWith();
     expect(transactionStore.save).toHaveBeenCalledWith({
       code_verifier: 'verifier',
       max_age: 300,
       nonce: 'nonce',
+      response_mode: 'query',
       return_to: '/profile',
       state: 'state',
     });
@@ -86,17 +105,46 @@ describe('loginHandlerFactory', () => {
         state: 'state',
       }),
     );
-    expect(response.status).toBe(307);
+    expect(response.status).toBe(303);
+    expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
     expect(response.headers.get('location')).toBe(
       'https://id.example.com/authorize?state=state',
     );
+  });
+
+  it('preserves explicit max_age: 0 in transaction state and authorization URL', async () => {
+    const transactionStore = { save: vi.fn() };
+    mocks.transactionStoreFactory.mockReturnValue(transactionStore);
+
+    await handler({ authorization: { max_age: 0 } })(
+      new Request('https://app.example.com/auth/login'),
+    );
+
+    expect(transactionStore.save).toHaveBeenCalledWith(
+      expect.objectContaining({ max_age: 0 }),
+    );
+    expect(mocks.buildAuthorizationUrl).toHaveBeenCalledWith(
+      { issuer: 'https://id.example.com' },
+      expect.objectContaining({ max_age: '0' }),
+    );
+  });
+
+  it('rejects login requests for untrusted hosts', async () => {
+    await expect(
+      handler()(new Request('https://evil.example.com/auth/login')),
+    ).rejects.toMatchObject({
+      code: 'ERR_LOGIN_HANDLER_FAILURE',
+      status: 400,
+    });
   });
 
   it('omits unset audience from the authorization URL parameters', async () => {
     const transactionStore = { save: vi.fn() };
     mocks.transactionStoreFactory.mockReturnValue(transactionStore);
 
-    await handler()(new Request('https://preview.example.com/auth/login'));
+    await handler(undefined, { trustedHosts: ['*.example.com'] })(
+      new Request('https://preview.example.com/auth/login'),
+    );
 
     expect(mocks.buildAuthorizationUrl).toHaveBeenCalled();
     const buildAuthorizationUrlCall = mocks.buildAuthorizationUrl.mock.calls[0];
@@ -139,7 +187,7 @@ describe('loginHandlerFactory', () => {
     );
   });
 
-  it('redirects login handler failures to the configured error route', async () => {
+  it('redirects login handler failures to the configured error route with 303', async () => {
     const transactionStore = { save: vi.fn() };
     mocks.transactionStoreFactory.mockReturnValue(transactionStore);
     mocks.discoverOIDC.mockRejectedValue(new Error('Invalid audience.'));
@@ -148,7 +196,8 @@ describe('loginHandlerFactory', () => {
       routes: { loginError: '/auth/login-problem' },
     })(new Request('https://app.example.com/auth/login'));
 
-    expect(response.status).toBe(307);
+    expect(response.status).toBe(303);
+    expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
     expect(response.headers.get('location')).toBe(
       'https://app.example.com/auth/login-problem?error=login_error',
     );

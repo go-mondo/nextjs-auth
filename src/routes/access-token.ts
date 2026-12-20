@@ -1,16 +1,56 @@
+import type { MondoInstance } from '../core/instance';
+import { AccessTokenError, AccessTokenErrorCode } from '../errors/access-token';
+import { ConfigError } from '../errors/config';
+import {
+  isLoopbackHost,
+  NO_STORE_CACHE_CONTROL,
+  verifySameOriginRequest,
+} from '../http/url';
 import {
   type AccessTokenResult,
   type GetAccessTokenOptions,
   getAccessTokenFactory,
 } from '../oauth/access-token';
-import { AccessTokenError, AccessTokenErrorCode } from '../errors/access-token';
-import { ConfigError } from '../errors/config';
-import type { MondoInstance } from '../core/instance';
 import type { Claims } from '../session/types';
+
+/** Maximum JSON body size accepted by POST `/auth/access-token`. */
+const MAX_ACCESS_TOKEN_BODY_BYTES = 16 * 1024;
+
+/** Maximum refresh skew (24h) accepted from browser requests. */
+const MAX_REFRESH_BEFORE_EXPIRES_IN = 24 * 60 * 60;
+
+/** Maximum number of scopes accepted in a single request. */
+const MAX_SCOPE_COUNT = 100;
+
+/** Maximum total length of a scope string in a single request. */
+const MAX_SCOPE_LENGTH = 4096;
+
+/** RFC 6749 §3.3 scope-token characters. */
+const SCOPE_TOKEN_REGEX = /^[\x21\x23-\x5b\x5d-\x7e]+$/;
 
 export interface AccessTokenOptions extends GetAccessTokenOptions {
   /**
+   * Optional allowlist of RFC 8707 resources that browser requests may ask for.
+   *
+   * When set, any requested resource must match an entry in this list. When
+   * omitted and `resource` is set, browser requests cannot override `resource`
+   * to a different value.
+   */
+  allowedResources?: Array<string>;
+
+  /**
+   * Optional allowlist of OAuth scopes that browser requests may ask for.
+   *
+   * When set, every scope requested by the browser must be in this list. When
+   * omitted and `scopes` is set, browser requests cannot widen beyond `scopes`.
+   */
+  allowedScopes?: Array<string>;
+
+  /**
    * Optional projection applied before the route returns JSON.
+   *
+   * Empty projections (`undefined`, `null`, `false`, `""`, or `{}`) fail closed
+   * with 403 instead of falling back to the raw token.
    */
   transform?: (token: AccessTokenResult) => unknown;
 }
@@ -31,39 +71,106 @@ export type AccessTokenHandler = (
  * Creates an access-token handler bound to one auth client instance.
  *
  * The returned handler exposes the same refresh behavior as
- * `auth.getAccessToken()` and maps stable access-token error codes to HTTP
- * statuses.
- *
- * POST requests may provide `refresh`, `refreshBeforeExpiresIn`, `resource`,
- * and `scopes` as JSON body options. Omitted body fields keep the static
- * handler options. A malformed `resource` is answered with 400
- * `ERR_INVALID_REQUEST` rather than ignored, because ignoring it would return
- * a token for a different resource.
+ * `auth.getAccessToken()`, enforces same-origin CSRF checks and strict JSON
+ * validation on `POST`, enforces application scope/resource policy, and maps
+ * stable access-token error codes to sanitized HTTP responses.
  *
  * @param instance - Validated auth client instance.
  */
 export const accessTokenHandlerFactory =
   <UserClaims extends Claims>(instance: MondoInstance): AccessTokenHandler =>
   (options?: AccessTokenOptions) => {
-    assertStaticResource(options?.resource);
+    assertStaticResource(options?.resource, 'resource');
+    assertStaticAllowedResources(options?.allowedResources);
+    assertStaticScopes(options?.scopes, 'scopes');
+    assertStaticScopes(options?.allowedScopes, 'allowedScopes');
+
+    const { allowedResources, allowedScopes, transform, ...staticOptions } =
+      options ?? {};
+
+    const allowedResourceSet = allowedResources
+      ? new Set(allowedResources)
+      : undefined;
+    const staticScopeList = parseScopeList(staticOptions.scopes);
+    const permittedScopeSet = allowedScopes
+      ? new Set(parseScopeList(allowedScopes))
+      : staticScopeList.length > 0
+        ? new Set(staticScopeList)
+        : undefined;
 
     return async (req: Request): Promise<Response> => {
-      try {
-        const { transform, ...staticOptions } = options ?? {};
-        const requestOptions = await getRequestOptions(req);
-        const token = await getAccessTokenFactory<UserClaims>(instance)({
-          ...staticOptions,
-          ...(requestOptions ?? {}),
+      if (req.method !== 'GET' && req.method !== 'POST') {
+        return new Response(null, {
+          status: 405,
+          headers: {
+            allow: 'GET, POST',
+            'cache-control': NO_STORE_CACHE_CONTROL,
+          },
         });
-        return Response.json(transform?.(token) ?? token);
+      }
+
+      if (
+        req.method === 'POST' &&
+        !verifySameOriginRequest(instance.config, req)
+      ) {
+        return Response.json(
+          {
+            error: 'ERR_FORBIDDEN',
+            error_description: 'Cross-origin request rejected.',
+          },
+          {
+            status: 403,
+            headers: { 'cache-control': NO_STORE_CACHE_CONTROL },
+          },
+        );
+      }
+
+      try {
+        const requestOptions = await getRequestOptions(req);
+        const resolvedOptions = enforcePolicy(
+          staticOptions,
+          requestOptions,
+          allowedResourceSet,
+          permittedScopeSet,
+        );
+
+        const token =
+          await getAccessTokenFactory<UserClaims>(instance)(resolvedOptions);
+
+        if (transform) {
+          const projected = transform(token);
+          if (isEmptyProjection(projected)) {
+            return Response.json(
+              {
+                error: 'ERR_FORBIDDEN',
+                error_description: 'Access token response is not permitted.',
+              },
+              {
+                status: 403,
+                headers: { 'cache-control': NO_STORE_CACHE_CONTROL },
+              },
+            );
+          }
+
+          return Response.json(projected, {
+            headers: { 'cache-control': NO_STORE_CACHE_CONTROL },
+          });
+        }
+
+        return Response.json(token, {
+          headers: { 'cache-control': NO_STORE_CACHE_CONTROL },
+        });
       } catch (error) {
         if (error instanceof AccessTokenError) {
           return Response.json(
             {
               error: error.code,
-              error_description: error.message,
+              error_description: error.publicMessage,
             },
-            { status: getStatusCode(error.code as AccessTokenErrorCode) },
+            {
+              status: getStatusCode(error.code as AccessTokenErrorCode),
+              headers: { 'cache-control': NO_STORE_CACHE_CONTROL },
+            },
           );
         }
 
@@ -72,6 +179,65 @@ export const accessTokenHandlerFactory =
     };
   };
 
+function enforcePolicy(
+  staticOptions: GetAccessTokenOptions,
+  requestOptions: AccessTokenRequestOptions | undefined,
+  allowedResourceSet: ReadonlySet<string> | undefined,
+  permittedScopeSet: ReadonlySet<string> | undefined,
+): GetAccessTokenOptions {
+  const merged: GetAccessTokenOptions = {
+    ...staticOptions,
+    ...(requestOptions ?? {}),
+  };
+
+  // Enforce resource policy independently of request defaults.
+  if (allowedResourceSet) {
+    if (
+      requestOptions?.resource !== undefined &&
+      !allowedResourceSet.has(requestOptions.resource)
+    ) {
+      throw new AccessTokenError(
+        AccessTokenErrorCode.INVALID_TARGET,
+        'The requested resource is not permitted by this application.',
+      );
+    }
+    if (
+      merged.resource !== undefined &&
+      !allowedResourceSet.has(merged.resource)
+    ) {
+      throw new AccessTokenError(
+        AccessTokenErrorCode.INVALID_TARGET,
+        'The requested resource is not permitted by this application.',
+      );
+    }
+  } else if (
+    staticOptions.resource !== undefined &&
+    requestOptions?.resource !== undefined &&
+    requestOptions.resource !== staticOptions.resource
+  ) {
+    throw new AccessTokenError(
+      AccessTokenErrorCode.INVALID_TARGET,
+      'The requested resource is not permitted by this application.',
+    );
+  }
+
+  // Enforce scope policy independently of request defaults.
+  if (permittedScopeSet && requestOptions?.scopes !== undefined) {
+    const requestedScopes = parseScopeList(requestOptions.scopes);
+    const disallowed = requestedScopes.some(
+      (scope) => !permittedScopeSet.has(scope),
+    );
+    if (disallowed) {
+      throw new AccessTokenError(
+        AccessTokenErrorCode.INSUFFICIENT_SCOPE,
+        'One or more requested scopes are not permitted by this application.',
+      );
+    }
+  }
+
+  return merged;
+}
+
 async function getRequestOptions(
   req: Request,
 ): Promise<AccessTokenRequestOptions | undefined> {
@@ -79,27 +245,85 @@ async function getRequestOptions(
     return undefined;
   }
 
-  const body = await readJsonBody(req);
-  if (!isRecord(body)) {
+  const rawBody = await readBoundedText(req, MAX_ACCESS_TOKEN_BODY_BYTES);
+  const contentType = req.headers.get('content-type')?.toLowerCase() ?? '';
+
+  if (rawBody.trim().length === 0) {
+    if (contentType && !isJsonContentType(contentType)) {
+      throw new AccessTokenError(
+        AccessTokenErrorCode.INVALID_REQUEST,
+        'Content-Type must be application/json.',
+      );
+    }
     return undefined;
   }
 
-  const options: AccessTokenRequestOptions = {};
-  const scopes = getScopes(body.scopes);
+  if (!isJsonContentType(contentType)) {
+    throw new AccessTokenError(
+      AccessTokenErrorCode.INVALID_REQUEST,
+      'Content-Type must be application/json.',
+    );
+  }
 
-  if (typeof body.refresh === 'boolean') {
+  let body: unknown;
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    throw new AccessTokenError(
+      AccessTokenErrorCode.INVALID_REQUEST,
+      'Request body must be valid JSON.',
+    );
+  }
+
+  if (!isPlainRecord(body)) {
+    throw new AccessTokenError(
+      AccessTokenErrorCode.INVALID_REQUEST,
+      'Request body must be a JSON object.',
+    );
+  }
+
+  const options: AccessTokenRequestOptions = {};
+
+  if ('refresh' in body && body.refresh !== undefined) {
+    if (typeof body.refresh !== 'boolean') {
+      throw new AccessTokenError(
+        AccessTokenErrorCode.INVALID_REQUEST,
+        'The refresh option must be a boolean.',
+      );
+    }
     options.refresh = body.refresh;
   }
 
-  if (typeof body.refreshBeforeExpiresIn === 'number') {
+  if (
+    'refreshBeforeExpiresIn' in body &&
+    body.refreshBeforeExpiresIn !== undefined
+  ) {
+    if (
+      typeof body.refreshBeforeExpiresIn !== 'number' ||
+      !Number.isFinite(body.refreshBeforeExpiresIn) ||
+      body.refreshBeforeExpiresIn < 0 ||
+      body.refreshBeforeExpiresIn > MAX_REFRESH_BEFORE_EXPIRES_IN
+    ) {
+      throw new AccessTokenError(
+        AccessTokenErrorCode.INVALID_REQUEST,
+        `The refreshBeforeExpiresIn option must be a finite number between 0 and ${MAX_REFRESH_BEFORE_EXPIRES_IN}.`,
+      );
+    }
     options.refreshBeforeExpiresIn = body.refreshBeforeExpiresIn;
   }
 
-  if (scopes) {
-    options.scopes = scopes;
+  if ('scopes' in body && body.scopes !== undefined) {
+    const validatedScopes = validateScopes(body.scopes);
+    if (validatedScopes.error) {
+      throw new AccessTokenError(
+        AccessTokenErrorCode.INVALID_REQUEST,
+        validatedScopes.error,
+      );
+    }
+    options.scopes = validatedScopes.value;
   }
 
-  if ('resource' in body) {
+  if ('resource' in body && body.resource !== undefined) {
     const resource = getResourceError(body.resource);
     if (resource.error) {
       throw new AccessTokenError(
@@ -114,9 +338,119 @@ async function getRequestOptions(
   return options;
 }
 
+async function readBoundedText(
+  req: Request,
+  maxBytes: number,
+): Promise<string> {
+  const declaredLength = req.headers.get('content-length');
+  if (declaredLength !== null) {
+    const parsedLength = Number(declaredLength);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      throw new AccessTokenError(
+        AccessTokenErrorCode.INVALID_REQUEST,
+        'Request body exceeds the maximum allowed size.',
+      );
+    }
+  }
+
+  if (!req.body) {
+    return '';
+  }
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new AccessTokenError(
+          AccessTokenErrorCode.INVALID_REQUEST,
+          'Request body exceeds the maximum allowed size.',
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
+}
+
+function isJsonContentType(contentType: string): boolean {
+  const mime = contentType.split(';', 1)[0]?.trim() ?? '';
+  return mime === 'application/json';
+}
+
+function validateScopes(
+  value: unknown,
+):
+  | { value: string | Array<string>; error?: undefined }
+  | { value?: undefined; error: string } {
+  let rawTokens: string[];
+
+  if (typeof value === 'string') {
+    if (value.length > MAX_SCOPE_LENGTH) {
+      return { error: 'The scopes option exceeds the maximum allowed length.' };
+    }
+    rawTokens = value.trim().split(/\s+/).filter(Boolean);
+    if (rawTokens.length === 0) {
+      return { error: 'The scopes option must not be empty.' };
+    }
+  } else if (Array.isArray(value)) {
+    if (value.length === 0) {
+      return { error: 'The scopes option must not be empty.' };
+    }
+    if (!value.every((scope): scope is string => typeof scope === 'string')) {
+      return {
+        error: 'The scopes option must be a string or array of strings.',
+      };
+    }
+    const joined = value.join(' ');
+    if (joined.length > MAX_SCOPE_LENGTH) {
+      return { error: 'The scopes option exceeds the maximum allowed length.' };
+    }
+    rawTokens = value
+      .flatMap((entry) => entry.trim().split(/\s+/))
+      .filter(Boolean);
+    if (rawTokens.length === 0) {
+      return { error: 'The scopes option must not be empty.' };
+    }
+  } else {
+    return { error: 'The scopes option must be a string or array of strings.' };
+  }
+
+  if (rawTokens.length > MAX_SCOPE_COUNT) {
+    return { error: 'Too many scopes requested.' };
+  }
+
+  if (!rawTokens.every((token) => SCOPE_TOKEN_REGEX.test(token))) {
+    return { error: 'The scopes option contains invalid scope characters.' };
+  }
+
+  return { value };
+}
+
+function parseScopeList(scopes: string | Array<string> | undefined): string[] {
+  if (!scopes) return [];
+  const raw = Array.isArray(scopes) ? scopes.join(' ') : scopes;
+  return raw.trim().split(/\s+/).filter(Boolean);
+}
+
 /**
  * Validates an RFC 8707 resource indicator: an absolute `https:` URL (or
- * `http:` for localhost) without a fragment.
+ * `http:` for parsed loopback hosts) without a fragment or credentials.
  */
 function getResourceError(
   value: unknown,
@@ -140,12 +474,14 @@ function getResourceError(
     return { error: 'The resource must be an absolute URL.' };
   }
 
-  const isLocalDevelopment =
-    url.hostname === 'localhost' || url.hostname === '127.0.0.1';
+  if (url.username !== '' || url.password !== '') {
+    return { error: 'The resource must not contain embedded credentials.' };
+  }
+
   if (
     !/^https?:\/\//i.test(value) ||
     (url.protocol !== 'https:' &&
-      !(url.protocol === 'http:' && isLocalDevelopment))
+      !(url.protocol === 'http:' && isLoopbackHost(url.hostname)))
   ) {
     return { error: 'The resource must be an https URL.' };
   }
@@ -157,31 +493,29 @@ function getResourceError(
   return { value };
 }
 
-async function readJsonBody(req: Request): Promise<unknown> {
-  try {
-    return await req.json();
-  } catch {
-    return undefined;
-  }
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value));
 }
 
-function getScopes(value: unknown): string | Array<string> | undefined {
-  if (typeof value === 'string') {
-    return value;
+function isEmptyProjection(value: unknown): boolean {
+  if (
+    value === undefined ||
+    value === null ||
+    value === false ||
+    value === ''
+  ) {
+    return true;
   }
 
   if (
-    Array.isArray(value) &&
-    value.every((scope) => typeof scope === 'string')
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.keys(value).length === 0
   ) {
-    return value;
+    return true;
   }
 
-  return undefined;
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return Boolean(value && typeof value === 'object');
+  return false;
 }
 
 function hasControlCharacter(value: string): boolean {
@@ -195,7 +529,7 @@ function hasControlCharacter(value: string): boolean {
   return false;
 }
 
-function assertStaticResource(resource: string | undefined) {
+function assertStaticResource(resource: string | undefined, pathKey: string) {
   if (resource === undefined) {
     return;
   }
@@ -203,7 +537,33 @@ function assertStaticResource(resource: string | undefined) {
   const { error } = getResourceError(resource);
   if (error) {
     throw new ConfigError([
-      { message: error, path: ['accessTokenHandler', 'resource'] },
+      { message: error, path: ['accessTokenHandler', pathKey] },
+    ]);
+  }
+}
+
+function assertStaticAllowedResources(resources: Array<string> | undefined) {
+  if (resources === undefined) {
+    return;
+  }
+
+  for (const resource of resources) {
+    assertStaticResource(resource, 'allowedResources');
+  }
+}
+
+function assertStaticScopes(
+  scopes: string | Array<string> | undefined,
+  pathKey: string,
+) {
+  if (scopes === undefined) {
+    return;
+  }
+
+  const { error } = validateScopes(scopes);
+  if (error) {
+    throw new ConfigError([
+      { message: error, path: ['accessTokenHandler', pathKey] },
     ]);
   }
 }

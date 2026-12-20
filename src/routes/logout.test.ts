@@ -100,11 +100,13 @@ describe('logoutHandlerFactory', () => {
     expect(store.delete).toHaveBeenCalledTimes(1);
   });
 
-  // A preview deployment or another of the app's hosts, as login allows.
-  it("takes a post from the page of the request's own host, returning to that host", async () => {
+  // A preview deployment or another configured trusted host.
+  it('takes a post from the page of a configured trusted host, returning to that host', async () => {
     const store = mockStore();
 
-    const response = await handler()(
+    const response = await handler(undefined, {
+      trustedHosts: ['preview.example.dev'],
+    })(
       new Request('https://preview.example.dev/auth/logout?returnTo=/bye', {
         method: 'POST',
         headers: { origin: 'https://preview.example.dev' },
@@ -118,10 +120,27 @@ describe('logoutHandlerFactory', () => {
     );
   });
 
-  it("sends a single logout from another host back to that host's registered URI", async () => {
+  it('refuses a logout post targeting an untrusted host', async () => {
+    const store = mockStore();
+
+    const response = await handler()(
+      new Request('https://untrusted.example.dev/auth/logout', {
+        method: 'POST',
+        headers: { origin: 'https://untrusted.example.dev' },
+      }),
+    );
+
+    expect(response.status).toBe(403);
+    expect(store.delete).not.toHaveBeenCalled();
+  });
+
+  it("sends a single logout from a configured trusted host back to that host's registered URI", async () => {
     mockStore(session({ idToken: 'id-token-1' }));
 
-    const response = await handler({ singleLogOut: true })(
+    const response = await handler(
+      { singleLogOut: true },
+      { trustedHosts: ['*.example.dev'] },
+    )(
       new Request('https://preview.example.dev/auth/logout', {
         method: 'POST',
       }),
@@ -133,11 +152,13 @@ describe('logoutHandlerFactory', () => {
     );
   });
 
-  // Auth routes on a sibling host of the app's pages.
-  it("takes a same-site post from the base URL's page", async () => {
+  // Auth routes on a configured trusted sibling host of the app's pages.
+  it("takes a same-site post from the base URL's page to a trusted auth host", async () => {
     const store = mockStore();
 
-    const response = await handler()(
+    const response = await handler(undefined, {
+      trustedHosts: ['auth.example.com'],
+    })(
       new Request('https://auth.example.com/auth/logout', {
         method: 'POST',
         headers: {
@@ -336,10 +357,12 @@ describe('logoutHandlerFactory', () => {
 
 function handler(
   options?: Parameters<ReturnType<typeof logoutHandlerFactory>>[0],
+  config?: Parameters<typeof createTestConfig>[0],
 ) {
-  return logoutHandlerFactory({ cookies: vi.fn(), config: createTestConfig() })(
-    options,
-  );
+  return logoutHandlerFactory({
+    cookies: vi.fn(),
+    config: createTestConfig(config),
+  })(options);
 }
 
 function logout(search = '', headers: Record<string, string> = {}) {

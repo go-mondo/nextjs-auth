@@ -1,5 +1,6 @@
 import * as oidc from 'openid-client';
 import { assert, describe, expect, it, vi } from 'vitest';
+import { NO_STORE_CACHE_CONTROL } from './http/url';
 import { createAuthHandler } from './server';
 import { createIdToken, createTestConfig } from './test-utils';
 
@@ -51,15 +52,19 @@ function browser(handle: (request: Request) => Promise<Response>) {
 }
 
 describe('standalone auth handler', () => {
-  it('carries independent cookies through login, callback, session, resource refresh and logout', async () => {
+  it('carries bound cookies through login, callback, session, resource refresh and logout', async () => {
     const handle = createAuthHandler(createTestConfig());
     const visit = browser(handle);
     const login = await visit('/auth/login?returnTo=/apps/123');
+    expect(login.status).toBe(303);
+    expect(login.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
     const location = login.headers.get('location');
     assert(location);
     const authorize = new URL(location);
     expect(authorize.searchParams.get('code_challenge_method')).toBe('S256');
-    expect(login.headers.getSetCookie()).toHaveLength(4);
+    // Only the verification cookie is written; any existing session is preserved.
+    expect(login.headers.getSetCookie()).toHaveLength(1);
+
     const grant = vi.mocked(oidc.authorizationCodeGrant);
     grant.mockResolvedValue({
       access_token: 'sign-in',
@@ -69,15 +74,14 @@ describe('standalone auth handler', () => {
       refresh_token: 'first',
     } as Awaited<ReturnType<typeof oidc.authorizationCodeGrant>>);
     const callback = await visit(
-      '/auth/callback?code=accepted&state=' +
-        authorize.searchParams.get('state'),
+      `/auth/callback?code=accepted&state=${authorize.searchParams.get('state')}`,
     );
     expect(grant.mock.calls[0]?.[2]).toMatchObject({
       expectedState: authorize.searchParams.get('state'),
       expectedNonce: authorize.searchParams.get('nonce'),
       pkceCodeVerifier: expect.any(String),
     });
-    expect(callback.status).toBe(307);
+    expect(callback.status).toBe(303);
     expect(callback.headers.get('location')).toBe(`${origin}/apps/123`);
     expect(callback.headers.getSetCookie()).toHaveLength(4);
 
@@ -88,8 +92,9 @@ describe('standalone auth handler', () => {
       'updatedAt',
       'user',
     ]);
-    expect(session.headers.get('cache-control')).toBe('no-store');
-    expect(session.headers.getSetCookie()).toHaveLength(3);
+    expect(session.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
+    // Touching rewrites only the Session cookie to avoid clobbering concurrent refreshes.
+    expect(session.headers.getSetCookie()).toHaveLength(1);
     expect((await browser(handle)('/auth/session')).status).toBe(401);
 
     const refresh = vi.mocked(oidc.refreshTokenGrant);
@@ -112,7 +117,8 @@ describe('standalone auth handler', () => {
       resource,
       accessToken: 'workspace-access',
     });
-    expect(scoped.headers.getSetCookie()).toHaveLength(3);
+    // Only the Authorization cookie is rewritten for a refresh rotation.
+    expect(scoped.headers.getSetCookie()).toHaveLength(1);
     expect(refresh.mock.calls[0]?.[2]?.toString()).toBe(
       new URLSearchParams({ resource }).toString(),
     );
@@ -127,11 +133,84 @@ describe('standalone auth handler', () => {
 
     const logout = await visit('/auth/logout', { method: 'POST' });
     expect(logout.headers.getSetCookie()).toHaveLength(3);
-    // The latest refresh token the session held is revoked with it
     expect(
       vi.mocked(oidc.tokenRevocation).mock.calls.map((call) => call[1]),
     ).toEqual(['second']);
     expect((await visit('/auth/session')).status).toBe(401);
+  });
+
+  it('preserves an existing session across cancelled login, provider failure, and replaces it on explicit account switching', async () => {
+    const handle = createAuthHandler(createTestConfig());
+    const visit = browser(handle);
+    const grant = vi.mocked(oidc.authorizationCodeGrant);
+
+    // Sign in as user A
+    const loginA = await visit('/auth/login');
+    const stateA = new URL(
+      loginA.headers.get('location') ?? '',
+    ).searchParams.get('state');
+    grant.mockResolvedValueOnce({
+      access_token: 'token-a',
+      token_type: 'Bearer',
+      id_token: createIdToken({ sub: 'user_a', email: 'a@example.com' }),
+      expires_in: 3600,
+    } as Awaited<ReturnType<typeof oidc.authorizationCodeGrant>>);
+    await visit(`/auth/callback?code=code-a&state=${stateA}`);
+    expect((await (await visit('/auth/session')).json()).user.sub).toBe(
+      'user_a',
+    );
+
+    // Start replacement login and cancel (access_denied) -> user A remains signed in
+    const loginCancel = await visit('/auth/login');
+    const stateCancel = new URL(
+      loginCancel.headers.get('location') ?? '',
+    ).searchParams.get('state');
+    const denied = await visit(
+      `/auth/callback?error=access_denied&state=${stateCancel}`,
+    );
+    expect(denied.status).toBe(403);
+    expect((await (await visit('/auth/session')).json()).user.sub).toBe(
+      'user_a',
+    );
+
+    // Start replacement login and encounter provider failure -> user A remains signed in
+    const loginFail = await visit('/auth/login');
+    const stateFail = new URL(
+      loginFail.headers.get('location') ?? '',
+    ).searchParams.get('state');
+    grant.mockRejectedValueOnce(new Error('provider down'));
+    const failed = await visit(`/auth/callback?code=bad&state=${stateFail}`);
+    expect(failed.status).toBe(500);
+    expect((await (await visit('/auth/session')).json()).user.sub).toBe(
+      'user_a',
+    );
+
+    // Explicit account switch succeeds -> session cleanly replaced by user B
+    const loginB = await visit('/auth/login');
+    const stateB = new URL(
+      loginB.headers.get('location') ?? '',
+    ).searchParams.get('state');
+    grant.mockResolvedValueOnce({
+      access_token: 'token-b',
+      token_type: 'Bearer',
+      id_token: createIdToken({ sub: 'user_b', email: 'b@example.com' }),
+      expires_in: 3600,
+    } as Awaited<ReturnType<typeof oidc.authorizationCodeGrant>>);
+    const switched = await visit(`/auth/callback?code=code-b&state=${stateB}`);
+    expect(switched.status).toBe(303);
+    expect((await (await visit('/auth/session')).json()).user.sub).toBe(
+      'user_b',
+    );
+  });
+
+  it('rejects POST requests to /auth/login so bodies are never forwarded', async () => {
+    const visit = browser(createAuthHandler(createTestConfig()));
+    const response = await visit('/auth/login', {
+      method: 'POST',
+      body: 'secret=1',
+    });
+    expect(response.status).toBe(405);
+    expect(response.headers.get('allow')).toBe('GET');
   });
 
   it('splits a session part over the cookie limit across cookies, and signs in', async () => {
@@ -148,7 +227,7 @@ describe('standalone auth handler', () => {
       expires_in: 3600,
     } as Awaited<ReturnType<typeof oidc.authorizationCodeGrant>>);
     const signedIn = await visit(`/auth/callback?code=accepted&state=${state}`);
-    expect(signedIn.status).toBe(307);
+    expect(signedIn.status).toBe(303);
     const fields = signedIn.headers.getSetCookie();
     expect(
       fields.some((field) => field.startsWith('__Host-Mondo.Authorization.1=')),
@@ -174,6 +253,7 @@ describe('standalone auth handler', () => {
     expect(failed.status).toBe(500);
     expect(await failed.json()).toEqual({
       error: 'ERR_CALLBACK_HANDLER_FAILURE',
+      error_description: 'Callback handler failed.',
     });
     const fields = failed.headers.getSetCookie();
     expect(fields).toHaveLength(1);
@@ -188,23 +268,25 @@ describe('standalone auth handler', () => {
     expect(failed.status).toBe(400);
     expect(await failed.json()).toEqual({
       error: 'ERR_CALLBACK_HANDLER_FAILURE',
+      error_description: 'Callback handler failed.',
     });
   });
 
-  it.each([
-    'error=access_denied',
-    'code=accepted',
-  ])('clears the transaction for %s with mismatched state', async (result) => {
-    const visit = browser(createAuthHandler(createTestConfig()));
-    await visit('/auth/login');
-    const refused = await visit(`/auth/callback?${result}&state=wrong`);
-    expect(refused.status).toBe(400);
-    expect(await refused.json()).toEqual({
-      error: 'ERR_CALLBACK_HANDLER_FAILURE',
-    });
-    expect(refused.headers.getSetCookie()).toHaveLength(1);
-    expect(refused.headers.getSetCookie()[0]).toContain('Max-Age=0');
-  });
+  it.each(['error=access_denied', 'code=accepted'])(
+    'clears the transaction for %s with mismatched state',
+    async (result) => {
+      const visit = browser(createAuthHandler(createTestConfig()));
+      await visit('/auth/login');
+      const refused = await visit(`/auth/callback?${result}&state=wrong`);
+      expect(refused.status).toBe(400);
+      expect(await refused.json()).toEqual({
+        error: 'ERR_CALLBACK_HANDLER_FAILURE',
+        error_description: 'Callback handler failed.',
+      });
+      expect(refused.headers.getSetCookie()).toHaveLength(1);
+      expect(refused.headers.getSetCookie()[0]).toContain('Max-Age=0');
+    },
+  );
 
   it('refuses unsupported methods', async () => {
     const visit = browser(createAuthHandler(createTestConfig()));

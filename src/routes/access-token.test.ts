@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccessTokenError, AccessTokenErrorCode } from '../errors/access-token';
 import { ConfigError } from '../errors/config';
+import { NO_STORE_CACHE_CONTROL } from '../http/url';
+import { createTestConfig } from '../test-utils';
 
 const mocks = vi.hoisted(() => ({
   getAccessToken: vi.fn(),
@@ -17,7 +19,7 @@ describe('accessTokenHandlerFactory', () => {
     vi.clearAllMocks();
   });
 
-  it('returns token JSON', async () => {
+  it('returns token JSON with private, no-store cache headers', async () => {
     mocks.getAccessToken.mockResolvedValue({
       accessToken: 'access-token',
       expiresAt: 123,
@@ -26,6 +28,7 @@ describe('accessTokenHandlerFactory', () => {
 
     const response = await handler()(new Request('https://app.example.com'));
 
+    expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
     await expect(response.json()).resolves.toEqual({
       accessToken: 'access-token',
       expiresAt: 123,
@@ -33,7 +36,33 @@ describe('accessTokenHandlerFactory', () => {
     });
   });
 
-  it('supports response transforms', async () => {
+  it('rejects unsupported HTTP methods with 405', async () => {
+    const response = await handler()(
+      new Request('https://app.example.com', { method: 'DELETE' }),
+    );
+
+    expect(response.status).toBe(405);
+    expect(response.headers.get('allow')).toBe('GET, POST');
+    expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
+  });
+
+  it('rejects cross-origin POST requests with 403', async () => {
+    const response = await handler()(
+      new Request('https://app.example.com', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          origin: 'https://evil.example.com',
+        },
+        body: JSON.stringify({ refresh: true }),
+      }),
+    );
+
+    expect(response.status).toBe(403);
+    expect(mocks.getAccessToken).not.toHaveBeenCalled();
+  });
+
+  it('supports response transforms and fails closed on empty projections', async () => {
     mocks.getAccessToken.mockResolvedValue({
       accessToken: 'access-token',
       expiresAt: 123,
@@ -42,8 +71,17 @@ describe('accessTokenHandlerFactory', () => {
     const response = await handler({
       transform: (token) => ({ expiresAt: token.expiresAt }),
     })(new Request('https://app.example.com'));
-
     await expect(response.json()).resolves.toEqual({ expiresAt: 123 });
+
+    for (const empty of [undefined, null, false, '', {}]) {
+      const withheld = await handler({
+        transform: () => empty,
+      })(new Request('https://app.example.com'));
+      expect(withheld.status).toBe(403);
+      await expect(withheld.json()).resolves.toMatchObject({
+        error: 'ERR_FORBIDDEN',
+      });
+    }
   });
 
   it('uses POST body options when returning an access token', async () => {
@@ -54,13 +92,10 @@ describe('accessTokenHandlerFactory', () => {
     });
 
     const response = await handler()(
-      new Request('https://app.example.com', {
-        body: JSON.stringify({
-          refresh: true,
-          refreshBeforeExpiresIn: 120,
-          scopes: ['reports:read'],
-        }),
-        method: 'POST',
+      post({
+        refresh: true,
+        refreshBeforeExpiresIn: 120,
+        scopes: ['reports:read'],
       }),
     );
 
@@ -83,12 +118,7 @@ describe('accessTokenHandlerFactory', () => {
       scope: 'reports:read',
     });
 
-    await handler()(
-      new Request('https://app.example.com', {
-        body: JSON.stringify({ scopes: 'reports:read' }),
-        method: 'POST',
-      }),
-    );
+    await handler()(post({ scopes: 'reports:read' }));
 
     expect(mocks.getAccessToken).toHaveBeenCalledWith({
       scopes: 'reports:read',
@@ -101,12 +131,7 @@ describe('accessTokenHandlerFactory', () => {
       expiresAt: 123,
     });
 
-    await handler({ refresh: true })(
-      new Request('https://app.example.com', {
-        body: JSON.stringify({}),
-        method: 'POST',
-      }),
-    );
+    await handler({ refresh: true })(post({}));
 
     expect(mocks.getAccessToken).toHaveBeenCalledWith({
       refresh: true,
@@ -129,7 +154,8 @@ describe('accessTokenHandlerFactory', () => {
   it.each([
     'http://localhost:3000/workspaces/tenant_123',
     'http://127.0.0.1/workspaces/tenant_123',
-  ])('allows http resources on localhost (%s)', async (resource) => {
+    'http://[::1]:3000/workspaces/tenant_123',
+  ])('allows http resources on loopback (%s)', async (resource) => {
     mocks.getAccessToken.mockResolvedValue({
       accessToken: 'access-token',
       expiresAt: 123,
@@ -141,7 +167,7 @@ describe('accessTokenHandlerFactory', () => {
     expect(mocks.getAccessToken).toHaveBeenCalledWith({ resource });
   });
 
-  it('uses a static resource option', async () => {
+  it('uses a static resource option and prevents client override outside policy', async () => {
     mocks.getAccessToken.mockResolvedValue({
       accessToken: 'access-token',
       expiresAt: 123,
@@ -150,20 +176,99 @@ describe('accessTokenHandlerFactory', () => {
     await handler({ resource: RESOURCE })(
       new Request('https://app.example.com'),
     );
-
     expect(mocks.getAccessToken).toHaveBeenCalledWith({ resource: RESOURCE });
+
+    const other = 'https://api.example.com/workspaces/tenant_456';
+    const refused = await handler({ resource: RESOURCE })(
+      post({ resource: other }),
+    );
+    expect(refused.status).toBe(403);
+    await expect(refused.json()).resolves.toMatchObject({
+      error: AccessTokenErrorCode.INVALID_TARGET,
+    });
   });
 
-  it('lets a POST body resource override the static resource', async () => {
+  it('enforces allowedResources and allowedScopes policies independently of request defaults', async () => {
     mocks.getAccessToken.mockResolvedValue({
       accessToken: 'access-token',
       expiresAt: 123,
     });
-    const resource = 'https://api.example.com/workspaces/tenant_456';
+    const resourceA = 'https://api.example.com/workspaces/a';
+    const resourceB = 'https://api.example.com/workspaces/b';
+    const resourceEvil = 'https://evil-api.example.com/workspaces/c';
 
-    await handler({ resource: RESOURCE })(post({ resource }));
+    const route = handler({
+      resource: resourceA,
+      allowedResources: [resourceA, resourceB],
+      scopes: ['reports:read'],
+      allowedScopes: ['reports:read', 'reports:export'],
+    });
 
-    expect(mocks.getAccessToken).toHaveBeenCalledWith({ resource });
+    const ok = await route(
+      post({ resource: resourceB, scopes: ['reports:export'] }),
+    );
+    expect(ok.status).toBe(200);
+    expect(mocks.getAccessToken).toHaveBeenCalledWith({
+      resource: resourceB,
+      scopes: ['reports:export'],
+    });
+
+    const badResource = await route(post({ resource: resourceEvil }));
+    expect(badResource.status).toBe(403);
+    await expect(badResource.json()).resolves.toMatchObject({
+      error: AccessTokenErrorCode.INVALID_TARGET,
+    });
+
+    const badScope = await route(post({ scopes: ['admin:delete'] }));
+    expect(badScope.status).toBe(403);
+    await expect(badScope.json()).resolves.toMatchObject({
+      error: AccessTokenErrorCode.INSUFFICIENT_SCOPE,
+    });
+  });
+
+  it('rejects non-JSON content types, malformed JSON, oversized bodies, invalid scopes, and invalid refreshBeforeExpiresIn', async () => {
+    const wrongContentType = await handler()(
+      new Request('https://app.example.com', {
+        method: 'POST',
+        headers: { 'content-type': 'text/plain' },
+        body: JSON.stringify({ refresh: true }),
+      }),
+    );
+    expect(wrongContentType.status).toBe(400);
+
+    const malformedJson = await handler()(
+      new Request('https://app.example.com', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: '{not-json',
+      }),
+    );
+    expect(malformedJson.status).toBe(400);
+
+    const arrayBody = await handler()(post(['not-an-object']));
+    expect(arrayBody.status).toBe(400);
+
+    const oversized = await handler()(
+      new Request('https://app.example.com', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ scopes: 'a'.repeat(20_000) }),
+      }),
+    );
+    expect(oversized.status).toBe(400);
+
+    const badTiming = await handler()(post({ refreshBeforeExpiresIn: -5 }));
+    expect(badTiming.status).toBe(400);
+
+    const badRefresh = await handler()(post({ refresh: 'yes' }));
+    expect(badRefresh.status).toBe(400);
+
+    const badScopeChars = await handler()(
+      post({ scopes: ['valid', 'bad"scope'] }),
+    );
+    expect(badScopeChars.status).toBe(400);
+
+    expect(mocks.getAccessToken).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -202,19 +307,29 @@ describe('accessTokenHandlerFactory', () => {
     [AccessTokenErrorCode.INVALID_TARGET, 403],
     [AccessTokenErrorCode.FAILED_REFRESH_GRANT, 502],
     [AccessTokenErrorCode.FAILED_SESSION_UPDATE, 500],
-  ])('maps %s to %i', async (code, status) => {
-    mocks.getAccessToken.mockRejectedValue(
-      new AccessTokenError(code, 'Token failed.'),
-    );
+  ])(
+    'maps %s to %i with sanitized public error_description',
+    async (code, status) => {
+      mocks.getAccessToken.mockRejectedValue(
+        new AccessTokenError(
+          code,
+          'Token failed.',
+          new Error('secret upstream refresh_token=super-secret'),
+        ),
+      );
 
-    const response = await handler()(new Request('https://app.example.com'));
+      const response = await handler()(new Request('https://app.example.com'));
 
-    expect(response.status).toBe(status);
-    await expect(response.json()).resolves.toEqual({
-      error: code,
-      error_description: 'Token failed.',
-    });
-  });
+      expect(response.status).toBe(status);
+      expect(response.headers.get('cache-control')).toBe(
+        NO_STORE_CACHE_CONTROL,
+      );
+      await expect(response.json()).resolves.toEqual({
+        error: code,
+        error_description: 'Token failed.',
+      });
+    },
+  );
 
   it('rethrows unexpected errors', async () => {
     mocks.getAccessToken.mockRejectedValue(new Error('boom'));
@@ -230,6 +345,7 @@ const RESOURCE = 'https://api.example.com/workspaces/tenant_123';
 function post(body: unknown) {
   return new Request('https://app.example.com', {
     body: JSON.stringify(body),
+    headers: { 'content-type': 'application/json' },
     method: 'POST',
   });
 }
@@ -237,7 +353,8 @@ function post(body: unknown) {
 function handler(
   options?: Parameters<ReturnType<typeof accessTokenHandlerFactory>>[0],
 ) {
-  return accessTokenHandlerFactory({ cookies: vi.fn(), config: {} as never })(
-    options,
-  );
+  return accessTokenHandlerFactory({
+    cookies: vi.fn(),
+    config: createTestConfig(),
+  })(options);
 }

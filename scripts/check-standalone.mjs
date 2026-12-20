@@ -12,10 +12,10 @@ for (const peer of ['next', 'react', '@tanstack/react-query']) {
 // Supply discovery metadata locally while exercising the packaged OIDC import.
 const issuer = 'https://issuer.example.test';
 globalThis.fetch = async (url) => {
-  assert.equal(String(url), issuer + '/.well-known/openid-configuration');
+  assert.equal(String(url), `${issuer}/.well-known/openid-configuration`);
   return Response.json({
     issuer,
-    authorization_endpoint: issuer + '/authorize',
+    authorization_endpoint: `${issuer}/authorize`,
   });
 };
 
@@ -30,13 +30,16 @@ for (const create of [createAuthHandler, commonjs.createAuthHandler]) {
     secret: 'standalone-package-test-configuration',
   });
   const login = await handle(new Request(new URL('/auth/login', origin)));
-  assert.equal(login.status, 307);
+  assert.equal(login.status, 303);
+  assert.equal(login.headers.get('cache-control'), 'private, no-store');
   assert.equal(new URL(login.headers.get('location')).origin, issuer);
   const session = await handle(new Request(new URL('/auth/session', origin)));
   assert.equal(session.status, 401);
+  assert.equal(session.headers.get('cache-control'), 'private, no-store');
   const logout = await handle(
     new Request(new URL('/auth/logout', origin), { method: 'POST' }),
   );
   assert.equal(logout.status, 303);
+  assert.equal(logout.headers.get('cache-control'), 'private, no-store');
   assert.equal(logout.headers.getSetCookie().length, 3);
 }

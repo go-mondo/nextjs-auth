@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { NO_STORE_CACHE_CONTROL } from '../http/url';
 import { Session } from '../session/model';
 import { epoch } from '../session/utils';
 import { createTestConfig } from '../test-utils';
@@ -18,6 +19,16 @@ describe('sessionHandlerFactory', () => {
     vi.clearAllMocks();
   });
 
+  it('returns 405 for non-GET methods', async () => {
+    const response = await handler()(
+      new Request('https://app.example.com/auth/session', { method: 'POST' }),
+    );
+
+    expect(response.status).toBe(405);
+    expect(response.headers.get('allow')).toBe('GET');
+    expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
+  });
+
   it('returns a 401 when no session exists', async () => {
     mockStore(undefined);
 
@@ -27,9 +38,10 @@ describe('sessionHandlerFactory', () => {
       error: 'SessionNotFound',
     });
     expect(response.status).toBe(401);
+    expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
   });
 
-  it('touches the session by default', async () => {
+  it('returns only safe user fields and timestamps when access, refresh, and ID tokens are present', async () => {
     const session = createSession();
     const store = mockStore(session);
 
@@ -37,8 +49,13 @@ describe('sessionHandlerFactory', () => {
 
     expect(store.touch).toHaveBeenCalledTimes(1);
     expect(store.get).not.toHaveBeenCalled();
-    await expect(response.json()).resolves.toMatchObject({
-      user: { tnt: 'tenant' },
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
+    await expect(response.json()).resolves.toEqual({
+      user: session.user,
+      issuedAt: session.issuedAt,
+      updatedAt: session.updatedAt,
+      expiresAt: session.expiresAt,
     });
   });
 
@@ -54,6 +71,22 @@ describe('sessionHandlerFactory', () => {
     expect(store.touch).not.toHaveBeenCalled();
     await expect(response.json()).resolves.toEqual({ tenant: 'tenant' });
   });
+
+  it.each([undefined, null, false, '', {}])(
+    'fails closed with 403 when transform returns an empty projection (%j)',
+    async (projection) => {
+      mockStore(createSession());
+
+      const response = await handler({
+        transform: () => projection,
+      })(new Request('https://app.example.com'));
+
+      expect(response.status).toBe(403);
+      expect(response.headers.get('cache-control')).toBe(
+        NO_STORE_CACHE_CONTROL,
+      );
+    },
+  );
 });
 
 function handler(
@@ -84,5 +117,17 @@ function createSession() {
     issuedAt: now,
     updatedAt: now,
     expiresAt: now + 3600,
+    authorization: {
+      accessToken: 'secret-access-token',
+      refreshToken: 'secret-refresh-token',
+      expiresAt: now + 600,
+      scope: 'openid profile',
+      type: 'Bearer',
+    },
+    authentication: {
+      idToken: 'secret-id-token',
+    },
+    sid: 'internal-sid',
+    extensions: { vendor_extra: 'secret' },
   });
 }

@@ -2,7 +2,9 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { text } from 'node:stream/consumers';
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createTestConfig } from '../test-utils';
+import { NO_STORE_CACHE_CONTROL } from '../http/url';
+import { epoch } from '../session/utils';
+import { createIdToken, createTestConfig } from '../test-utils';
 
 const mocks = vi.hoisted(() => ({
   authorizationCodeGrant: vi.fn(),
@@ -21,7 +23,8 @@ vi.mock('../session/stores/stateless-store', () => ({
   sessionStoreFactory: mocks.sessionStoreFactory,
 }));
 
-vi.mock('../session/model', () => ({
+vi.mock('../session/model', async (load) => ({
+  ...(await load<typeof import('../session/model')>()),
   fromTokenEndpointResponse: mocks.fromTokenEndpointResponse,
 }));
 
@@ -35,27 +38,48 @@ vi.mock('openid-client', () => ({
 
 const { callbackHandlerFactory } = await import('./callback');
 
+function mockTx(transaction?: Record<string, unknown>) {
+  return {
+    consume: vi.fn(async (state: string) => {
+      if (!transaction) return { status: 'missing' as const };
+      if (transaction.state !== state) return { status: 'mismatch' as const };
+      return { status: 'ok' as const, transaction };
+    }),
+    read: vi.fn().mockResolvedValue(transaction),
+  };
+}
+
 describe('callbackHandlerFactory', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.cookieFactory.mockResolvedValue({ get: vi.fn(), set: vi.fn() });
     mocks.discoverOIDC.mockResolvedValue({ issuer: 'https://id.example.com' });
-    mocks.authorizationCodeGrant.mockResolvedValue({ id_token: 'id-token' });
+    mocks.authorizationCodeGrant.mockResolvedValue({
+      id_token: createIdToken({ auth_time: epoch() }),
+    });
     mocks.fromTokenEndpointResponse.mockReturnValue({
       user: { tnt: 'tenant' },
     });
   });
 
-  it('exchanges the code, stores the session, and redirects to returnTo', async () => {
-    const transactionStore = {
-      read: vi.fn().mockResolvedValue({
-        code_verifier: 'verifier',
-        max_age: 300,
-        nonce: 'nonce',
-        return_to: 'https://app.example.com/profile',
-        state: 'state',
-      }),
-    };
+  it('rejects unsupported HTTP methods with 405', async () => {
+    const response = await handler()(
+      new Request('https://app.example.com/auth/callback', { method: 'PUT' }),
+    );
+    expect(response.status).toBe(405);
+    expect(response.headers.get('allow')).toBe('GET, POST');
+    expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
+  });
+
+  it('exchanges the code, stores the session, and redirects to returnTo with 303', async () => {
+    const transactionStore = mockTx({
+      code_verifier: 'verifier',
+      max_age: 300,
+      nonce: 'nonce',
+      response_mode: 'query',
+      return_to: 'https://app.example.com/profile',
+      state: 'state',
+    });
     const sessionStore = { set: vi.fn() };
     mocks.transactionStoreFactory.mockReturnValue(transactionStore);
     mocks.sessionStoreFactory.mockReturnValue(sessionStore);
@@ -79,20 +103,166 @@ describe('callbackHandlerFactory', () => {
       },
       { audience: 'api' },
     );
-    expect(mocks.fromTokenEndpointResponse).toHaveBeenCalledWith({
-      id_token: 'id-token',
-    });
     expect(sessionStore.set).toHaveBeenCalledWith({
       user: { tnt: 'tenant' },
     });
-    expect(response.status).toBe(307);
+    expect(response.status).toBe(303);
+    expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
     expect(response.headers.get('location')).toBe(
       'https://app.example.com/profile',
     );
   });
 
+  it('validates explicit max_age: 0 and rejects missing or stale auth_time', async () => {
+    const tx = {
+      code_verifier: 'verifier',
+      max_age: 0,
+      nonce: 'nonce',
+      response_mode: 'query',
+      state: 'state',
+    };
+    mocks.sessionStoreFactory.mockReturnValue({ set: vi.fn() });
+
+    // Fresh auth_time succeeds
+    mocks.transactionStoreFactory.mockReturnValue(mockTx(tx));
+    mocks.authorizationCodeGrant.mockResolvedValueOnce({
+      id_token: createIdToken({ auth_time: epoch() }),
+    });
+    const ok = await handler()(
+      new Request('https://app.example.com/auth/callback?code=abc&state=state'),
+    );
+    expect(ok.status).toBe(303);
+    expect(mocks.authorizationCodeGrant).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.objectContaining({ maxAge: 0 }),
+      undefined,
+    );
+
+    // Missing auth_time rejected
+    mocks.transactionStoreFactory.mockReturnValue(mockTx(tx));
+    mocks.authorizationCodeGrant.mockResolvedValueOnce({
+      id_token: createIdToken(),
+    });
+    await expect(
+      handler()(
+        new Request(
+          'https://app.example.com/auth/callback?code=abc&state=state',
+        ),
+      ),
+    ).rejects.toMatchObject({
+      code: 'ERR_CALLBACK_HANDLER_FAILURE',
+      status: 400,
+    });
+
+    // Stale auth_time rejected
+    mocks.transactionStoreFactory.mockReturnValue(mockTx(tx));
+    mocks.authorizationCodeGrant.mockResolvedValueOnce({
+      id_token: createIdToken({ auth_time: epoch() - 120 }),
+    });
+    await expect(
+      handler()(
+        new Request(
+          'https://app.example.com/auth/callback?code=abc&state=state',
+        ),
+      ),
+    ).rejects.toMatchObject({
+      code: 'ERR_CALLBACK_HANDLER_FAILURE',
+      status: 400,
+    });
+  });
+
+  it('rejects response_mode mismatches, duplicate params, mixed query+body, and ambiguous code+error', async () => {
+    mocks.sessionStoreFactory.mockReturnValue({ set: vi.fn() });
+
+    // POST received when query mode was requested -> 400
+    mocks.transactionStoreFactory.mockReturnValue(
+      mockTx({
+        code_verifier: 'verifier',
+        nonce: 'nonce',
+        response_mode: 'query',
+        state: 'state',
+      }),
+    );
+    await expect(
+      handler()(
+        new Request('https://app.example.com/auth/callback', {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ code: 'abc', state: 'state' }),
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+
+    // GET received when form_post mode was requested -> 400
+    mocks.transactionStoreFactory.mockReturnValue(
+      mockTx({
+        code_verifier: 'verifier',
+        nonce: 'nonce',
+        response_mode: 'form_post',
+        state: 'state',
+      }),
+    );
+    await expect(
+      handler()(
+        new Request(
+          'https://app.example.com/auth/callback?code=abc&state=state',
+        ),
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+
+    // Duplicate query parameters -> 400
+    mocks.transactionStoreFactory.mockReturnValue(
+      mockTx({
+        code_verifier: 'verifier',
+        nonce: 'nonce',
+        response_mode: 'query',
+        state: 'state',
+      }),
+    );
+    await expect(
+      handler()(
+        new Request(
+          'https://app.example.com/auth/callback?code=a&code=b&state=state',
+        ),
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+
+    // Mixed query + form_post body -> 400
+    await expect(
+      handler(undefined, { authorization: { response_mode: 'form_post' } })(
+        new Request('https://app.example.com/auth/callback?state=query', {
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body: new URLSearchParams({ code: 'abc', state: 'state' }),
+        }),
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+
+    // Both code and error present -> 400
+    await expect(
+      handler()(
+        new Request(
+          'https://app.example.com/auth/callback?code=abc&error=access_denied&state=state',
+        ),
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
+  it('rejects callbacks on untrusted hosts', async () => {
+    await expect(
+      handler()(
+        new Request(
+          'https://evil.example.com/auth/callback?code=abc&state=state',
+        ),
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+  });
+
   it('follows a successful form_post callback to a GET-only landing page', async () => {
-    const callback = handler();
+    const callback = handler(undefined, {
+      authorization: { response_mode: 'form_post' },
+    });
     const server = createServer(async (req, res) => {
       if (req.url === '/apps') {
         res.writeHead(req.method === 'GET' ? 200 : 405).end();
@@ -115,14 +285,15 @@ describe('callbackHandlerFactory', () => {
       const address = server.address();
       assert(address && typeof address === 'object');
       const origin = `http://127.0.0.1:${address.port}`;
-      mocks.transactionStoreFactory.mockReturnValue({
-        read: vi.fn().mockResolvedValue({
+      mocks.transactionStoreFactory.mockReturnValue(
+        mockTx({
           code_verifier: 'verifier',
           nonce: 'nonce',
+          response_mode: 'form_post',
           state: 'state',
           return_to: new URL('/apps', origin).href,
         }),
-      });
+      );
       mocks.sessionStoreFactory.mockReturnValue({ set: vi.fn() });
       const landing = await fetch(new URL('/auth/callback', origin), {
         method: 'POST',
@@ -138,13 +309,14 @@ describe('callbackHandlerFactory', () => {
   });
 
   it('redirects to the configured base URL when returnTo is missing', async () => {
-    mocks.transactionStoreFactory.mockReturnValue({
-      read: vi.fn().mockResolvedValue({
+    mocks.transactionStoreFactory.mockReturnValue(
+      mockTx({
         code_verifier: 'verifier',
         nonce: 'nonce',
+        response_mode: 'query',
         state: 'state',
       }),
-    });
+    );
     mocks.sessionStoreFactory.mockReturnValue({ set: vi.fn() });
 
     const response = await handler()(
@@ -154,14 +326,13 @@ describe('callbackHandlerFactory', () => {
     expect(response.headers.get('location')).toBe('https://app.example.com/');
   });
 
-  it('cleans up the transaction and displays a message when consent is denied', async () => {
-    const transactionStore = {
-      read: vi.fn().mockResolvedValue({
-        code_verifier: 'verifier',
-        nonce: 'nonce',
-        state: 'state',
-      }),
-    };
+  it('cleans up the transaction and displays a sanitized message when consent is denied', async () => {
+    const transactionStore = mockTx({
+      code_verifier: 'verifier',
+      nonce: 'nonce',
+      response_mode: 'query',
+      state: 'state',
+    });
     const sessionStore = { set: vi.fn() };
     mocks.transactionStoreFactory.mockReturnValue(transactionStore);
     mocks.sessionStoreFactory.mockReturnValue(sessionStore);
@@ -172,32 +343,31 @@ describe('callbackHandlerFactory', () => {
       ),
     );
 
-    expect(transactionStore.read).toHaveBeenCalledWith();
+    expect(transactionStore.consume).toHaveBeenCalledWith('state');
     expect(mocks.discoverOIDC).not.toHaveBeenCalled();
     expect(mocks.authorizationCodeGrant).not.toHaveBeenCalled();
     expect(sessionStore.set).not.toHaveBeenCalled();
     expect(response.status).toBe(403);
+    expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
     expect(response.headers.get('content-type')).toBe(
       'text/html; charset=utf-8',
     );
     const body = await response.text();
     expect(body).toContain('Sign-in was not completed');
     expect(body).toContain('You did not grant permission to continue.');
-    expect(body).not.toContain('<p>The resource owner denied the request.</p>');
-    expect(body).toContain('window.opener');
+    expect(body).not.toContain('The resource owner denied the request.');
     expect(body).toContain('window.opener.postMessage');
     expect(body).toContain('"type":"mondo-auth:authorization-error"');
     expect(body).toContain('window.close()');
   });
 
-  it('redirects verified authorization errors to the configured error route', async () => {
-    const transactionStore = {
-      read: vi.fn().mockResolvedValue({
-        code_verifier: 'verifier',
-        nonce: 'nonce',
-        state: 'state',
-      }),
-    };
+  it('redirects verified authorization errors to the configured error route with 303', async () => {
+    const transactionStore = mockTx({
+      code_verifier: 'verifier',
+      nonce: 'nonce',
+      response_mode: 'query',
+      state: 'state',
+    });
     const sessionStore = { set: vi.fn() };
     mocks.transactionStoreFactory.mockReturnValue(transactionStore);
     mocks.sessionStoreFactory.mockReturnValue(sessionStore);
@@ -210,29 +380,29 @@ describe('callbackHandlerFactory', () => {
       ),
     );
 
-    expect(transactionStore.read).toHaveBeenCalledWith();
+    expect(transactionStore.consume).toHaveBeenCalledWith('state');
     expect(mocks.discoverOIDC).not.toHaveBeenCalled();
     expect(mocks.authorizationCodeGrant).not.toHaveBeenCalled();
     expect(sessionStore.set).not.toHaveBeenCalled();
-    expect(response.status).toBe(307);
+    expect(response.status).toBe(303);
     expect(response.headers.get('location')).toBe(
       'https://app.example.com/auth/denied?error=access_denied',
     );
   });
 
   it('handles form_post authorization errors', async () => {
-    const transactionStore = {
-      read: vi.fn().mockResolvedValue({
-        code_verifier: 'verifier',
-        nonce: 'nonce',
-        state: 'state',
-      }),
-    };
+    const transactionStore = mockTx({
+      code_verifier: 'verifier',
+      nonce: 'nonce',
+      response_mode: 'form_post',
+      state: 'state',
+    });
     const sessionStore = { set: vi.fn() };
     mocks.transactionStoreFactory.mockReturnValue(transactionStore);
     mocks.sessionStoreFactory.mockReturnValue(sessionStore);
 
     const response = await handler(undefined, {
+      authorization: { response_mode: 'form_post' },
       routes: { authorizationError: '/auth/denied' },
     })(
       new Request('https://app.example.com/auth/callback', {
@@ -257,14 +427,15 @@ describe('callbackHandlerFactory', () => {
     );
   });
 
-  it('escapes provider error descriptions before displaying them', async () => {
-    mocks.transactionStoreFactory.mockReturnValue({
-      read: vi.fn().mockResolvedValue({
+  it('does not reflect untrusted provider error_description in HTML or popup script', async () => {
+    mocks.transactionStoreFactory.mockReturnValue(
+      mockTx({
         code_verifier: 'verifier',
         nonce: 'nonce',
+        response_mode: 'query',
         state: 'state',
       }),
-    });
+    );
     mocks.sessionStoreFactory.mockReturnValue({ set: vi.fn() });
 
     const response = await handler()(
@@ -275,42 +446,19 @@ describe('callbackHandlerFactory', () => {
 
     expect(response.status).toBe(400);
     const body = await response.text();
-    expect(body).toContain('&lt;script&gt;alert(1)&lt;/script&gt;');
+    expect(body).not.toContain('alert(1)');
     expect(body).not.toContain('window.close()');
   });
 
-  it('escapes denied consent descriptions inside the popup script', async () => {
-    mocks.transactionStoreFactory.mockReturnValue({
-      read: vi.fn().mockResolvedValue({
-        code_verifier: 'verifier',
-        nonce: 'nonce',
-        state: 'state',
-      }),
-    });
-    mocks.sessionStoreFactory.mockReturnValue({ set: vi.fn() });
-
-    const response = await handler()(
-      new Request(
-        'https://app.example.com/auth/callback?error=access_denied&error_description=%3C%2Fscript%3E%3Cscript%3Ealert(1)%3C%2Fscript%3E&state=state',
-      ),
-    );
-
-    const body = await response.text();
-    expect(body).not.toContain(
-      '&lt;/script&gt;&lt;script&gt;alert(1)&lt;/script&gt;',
-    );
-    expect(body).toContain('\\u003c/script\\u003e');
-    expect(body).not.toContain('</script><script>alert(1)</script>');
-  });
-
   it('wraps authorization errors with mismatched state as a callback handler error', async () => {
-    mocks.transactionStoreFactory.mockReturnValue({
-      read: vi.fn().mockResolvedValue({
+    mocks.transactionStoreFactory.mockReturnValue(
+      mockTx({
         code_verifier: 'verifier',
         nonce: 'nonce',
+        response_mode: 'query',
         state: 'state',
       }),
-    });
+    );
     mocks.sessionStoreFactory.mockReturnValue({ set: vi.fn() });
 
     await expect(
@@ -328,10 +476,8 @@ describe('callbackHandlerFactory', () => {
     });
   });
 
-  it('redirects callback handler failures to the configured error route', async () => {
-    mocks.transactionStoreFactory.mockReturnValue({
-      read: vi.fn().mockResolvedValue(undefined),
-    });
+  it('redirects callback handler failures to the configured error route with 303', async () => {
+    mocks.transactionStoreFactory.mockReturnValue(mockTx(undefined));
     mocks.sessionStoreFactory.mockReturnValue({ set: vi.fn() });
 
     const response = await handler(undefined, {
@@ -340,21 +486,20 @@ describe('callbackHandlerFactory', () => {
       new Request('https://app.example.com/auth/callback?code=abc&state=state'),
     );
 
-    expect(response.status).toBe(307);
+    expect(response.status).toBe(303);
     expect(response.headers.get('location')).toBe(
       'https://app.example.com/auth/callback-problem?error=callback_error',
     );
   });
 
   it('sends a failed POST callback to its configured error page with a GET redirect', async () => {
-    mocks.transactionStoreFactory.mockReturnValue({
-      read: vi.fn().mockResolvedValue(undefined),
-    });
+    mocks.transactionStoreFactory.mockReturnValue(mockTx(undefined));
     const response = await handler(undefined, {
       routes: { callbackError: '/auth/problem' },
     })(
       new Request('https://app.example.com/auth/callback', {
         method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams({ code: 'expired', state: 'old' }),
       }),
     );
@@ -365,9 +510,7 @@ describe('callbackHandlerFactory', () => {
   });
 
   it('wraps missing transaction state as a callback handler error', async () => {
-    mocks.transactionStoreFactory.mockReturnValue({
-      read: vi.fn().mockResolvedValue(undefined),
-    });
+    mocks.transactionStoreFactory.mockReturnValue(mockTx(undefined));
     mocks.sessionStoreFactory.mockReturnValue({ set: vi.fn() });
 
     await expect(

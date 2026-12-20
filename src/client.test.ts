@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { NO_STORE_CACHE_CONTROL } from './http/url';
 import { Session } from './session/model';
 import { epoch } from './session/utils';
 import { testSecret } from './test-utils';
@@ -27,40 +28,107 @@ describe('MondoAuthClient', () => {
     );
   });
 
-  it('returns 404s for unmatched auth routes', async () => {
-    const auth = createAuth({
-      secret: testSecret,
-      issuerBaseURL: 'https://id.example.com',
-      baseURL: 'https://app.example.com',
-      clientId: 'client-id',
-      clientSecret: 'client-secret',
-    });
+  it('returns sanitized 404s for unmatched auth routes and disabled access-token routes', async () => {
+    const auth = createConfiguredAuth();
 
     const response = await auth.handleAuth()(
       new Request('https://app.example.com/auth/unknown'),
     );
 
     expect(response.status).toBe(404);
-    await expect(response.json()).resolves.toMatchObject({
+    expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
+    await expect(response.json()).resolves.toEqual({
       error: 'NotFound',
+      error_description: 'No Mondo auth route is configured for this path.',
     });
+
+    // Disabled via handleAuth option
+    const disabledByOption = await auth.handleAuth({ accessToken: false })(
+      new Request('https://app.example.com/auth/access-token'),
+    );
+    expect(disabledByOption.status).toBe(404);
+
+    // Disabled via config.routes.accessToken: false
+    const serverOnlyAuth = createAuth({
+      secret: testSecret,
+      issuerBaseURL: 'https://id.example.com',
+      baseURL: 'https://app.example.com',
+      clientId: 'client-id',
+      clientSecret: 'client-secret',
+      routes: { accessToken: false },
+    });
+    const disabledByConfig = await serverOnlyAuth.handleAuth()(
+      new Request('https://app.example.com/auth/access-token'),
+    );
+    expect(disabledByConfig.status).toBe(404);
   });
 
-  it('lets auth and public paths pass through proxy', async () => {
+  it('shares the safe default session JSON response across Next.js handlers without exposing tokens', async () => {
     const auth = createConfiguredAuth();
+    const session = createSessionWithTokens();
+    mockStore(session);
 
-    await expect(
-      auth.proxy(new Request('https://app.example.com/auth/login')),
-    ).resolves.toBeUndefined();
-    await expect(
-      auth.proxy(new Request('https://app.example.com/public/page'), {
-        publicPaths: ['/public'],
-      }),
-    ).resolves.toBeUndefined();
-    expect(mocks.sessionStoreFactory).not.toHaveBeenCalled();
+    const response = await auth.handleAuth()(
+      new Request('https://app.example.com/auth/session'),
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
+    await expect(response.json()).resolves.toEqual({
+      user: session.user,
+      issuedAt: session.issuedAt,
+      updatedAt: session.updatedAt,
+      expiresAt: session.expiresAt,
+    });
+
+    mockStore(undefined);
+    const missing = await auth.handleSession()(
+      new Request('https://app.example.com/auth/session'),
+    );
+    expect(missing.status).toBe(401);
   });
 
-  it('lets configured error routes pass through proxy', async () => {
+  it('matches the public home page exactly and scopes public subtrees to path segments', async () => {
+    const auth = createConfiguredAuth();
+    const publicPaths = ['/', '/pricing', /^\/blog(\/.*)?$/];
+
+    // Public: exact home page, exact subtree root, intended descendants, regex match
+    for (const path of [
+      '/',
+      '/pricing',
+      '/pricing/',
+      '/pricing/pro',
+      '/blog',
+      '/blog/post-1',
+    ]) {
+      await expect(
+        auth.proxy(new Request(`https://app.example.com${path}`), {
+          publicPaths,
+        }),
+      ).resolves.toBeUndefined();
+    }
+    expect(mocks.sessionStoreFactory).not.toHaveBeenCalled();
+
+    // Protected: similarly named siblings and unrelated private pages MUST NOT match
+    mockStore(undefined);
+    for (const path of [
+      '/pricing-admin',
+      '/pricing2',
+      '/dashboard',
+      '/settings/billing',
+    ]) {
+      const response = await auth.proxy(
+        new Request(`https://app.example.com${path}`),
+        { publicPaths },
+      );
+      expect(response?.status).toBe(303);
+      expect(response?.headers.get('location')).toBe(
+        `https://app.example.com/auth/login?returnTo=${encodeURIComponent(path)}`,
+      );
+    }
+  });
+
+  it('lets auth and configured error routes pass through proxy', async () => {
     const auth = createAuth({
       secret: testSecret,
       issuerBaseURL: 'https://id.example.com',
@@ -74,19 +142,20 @@ describe('MondoAuthClient', () => {
       },
     });
 
-    await expect(
-      auth.proxy(new Request('https://app.example.com/auth/denied')),
-    ).resolves.toBeUndefined();
-    await expect(
-      auth.proxy(new Request('https://app.example.com/auth/login-error')),
-    ).resolves.toBeUndefined();
-    await expect(
-      auth.proxy(new Request('https://app.example.com/auth/callback-error')),
-    ).resolves.toBeUndefined();
+    for (const path of [
+      '/auth/login',
+      '/auth/denied',
+      '/auth/login-error',
+      '/auth/callback-error',
+    ]) {
+      await expect(
+        auth.proxy(new Request(`https://app.example.com${path}`)),
+      ).resolves.toBeUndefined();
+    }
     expect(mocks.sessionStoreFactory).not.toHaveBeenCalled();
   });
 
-  it('redirects unauthenticated proxy requests to login', async () => {
+  it('redirects unauthenticated GET/HEAD proxy requests with 303 and private, no-store', async () => {
     const auth = createConfiguredAuth();
     mockStore(undefined);
 
@@ -94,11 +163,36 @@ describe('MondoAuthClient', () => {
       new Request('https://app.example.com/dashboard?tab=home'),
     );
 
-    expect(response?.status).toBe(307);
+    expect(response?.status).toBe(303);
+    expect(response?.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
     expect(response?.headers.get('location')).toBe(
       'https://app.example.com/auth/login?returnTo=%2Fdashboard%3Ftab%3Dhome',
     );
   });
+
+  it.each(['POST', 'PUT', 'PATCH', 'DELETE'])(
+    'returns 401 for unauthenticated unsafe %s proxy requests without forwarding bodies',
+    async (method) => {
+      const auth = createConfiguredAuth();
+      mockStore(undefined);
+
+      const response = await auth.proxy(
+        new Request('https://app.example.com/account/update', {
+          method,
+          body: 'password=secret',
+        }),
+      );
+
+      expect(response?.status).toBe(401);
+      expect(response?.headers.get('location')).toBeNull();
+      expect(response?.headers.get('cache-control')).toBe(
+        NO_STORE_CACHE_CONTROL,
+      );
+      await expect(response?.json()).resolves.toMatchObject({
+        error: 'SessionNotFound',
+      });
+    },
+  );
 
   it('supports custom proxy returnTo values', async () => {
     const auth = createConfiguredAuth();
@@ -111,26 +205,28 @@ describe('MondoAuthClient', () => {
       },
     );
 
+    expect(response?.status).toBe(303);
     expect(response?.headers.get('location')).toBe(
       'https://app.example.com/auth/login?returnTo=%2Fafter-login',
     );
   });
 
-  it('touches authenticated proxy sessions', async () => {
+  it('touches authenticated proxy sessions and sets private, no-store cache headers', async () => {
     const auth = createConfiguredAuth();
-    const store = mockStore(createSession());
+    const store = mockStore(createSessionWithTokens());
 
     const response = await auth.proxy(
       new Request('https://app.example.com/dashboard'),
     );
 
     expect(response?.status).toBe(200);
+    expect(response?.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
     expect(store.get).toHaveBeenCalledTimes(1);
     expect(store.touch).toHaveBeenCalledTimes(1);
   });
 
   it('delegates getSession to the configured session store', async () => {
-    const session = createSession();
+    const session = createSessionWithTokens();
     mockStore(session);
     const auth = createConfiguredAuth();
 
@@ -159,7 +255,7 @@ function mockStore(session: Session | undefined) {
   return store;
 }
 
-function createSession() {
+function createSessionWithTokens() {
   const now = epoch();
 
   return new Session({
@@ -167,5 +263,14 @@ function createSession() {
     issuedAt: now,
     updatedAt: now,
     expiresAt: now + 3600,
+    authorization: {
+      accessToken: 'secret-access-token',
+      refreshToken: 'secret-refresh-token',
+      expiresAt: now + 600,
+    },
+    authentication: {
+      idToken: 'secret-id-token',
+    },
+    sid: 'sid-1',
   });
 }

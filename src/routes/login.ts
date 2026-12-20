@@ -1,22 +1,24 @@
 import type { Config } from '../config/types';
-import { type HandlerErrorCause, LoginHandlerError } from '../errors/handlers';
 import type { MondoInstance } from '../core/instance';
+import { type HandlerErrorCause, LoginHandlerError } from '../errors/handlers';
 import {
-  type AuthVerification,
-  type TransactionStore,
-  transactionStoreFactory,
-} from '../transactions/store';
+  getAuthorizationRedirectURL,
+  NO_STORE_CACHE_CONTROL,
+  redirect,
+  resolveTrustedRequestOrigin,
+  toSafeRedirect,
+} from '../http/url';
+import { discoverOIDC } from '../oauth/oidc';
 import {
   type AuthorizationCodeParams,
   CodeChallengeMethod,
   type OverrideAuthorizationParams,
 } from '../oauth/types';
-import { discoverOIDC } from '../oauth/oidc';
 import {
-  getAuthorizationRedirectURL,
-  toSafeRedirect,
-  redirect,
-} from '../http/url';
+  type AuthVerification,
+  type TransactionStore,
+  transactionStoreFactory,
+} from '../transactions/store';
 import { redirectToErrorRoute } from './error-route';
 
 type AuthorizationParams = OverrideAuthorizationParams;
@@ -43,8 +45,10 @@ export type LoginHandler = (
 /**
  * Creates a login handler bound to one auth client instance.
  *
- * The returned handler creates PKCE verification state, stores it in the
- * transaction cookie, and redirects the user to the provider authorization URL.
+ * The returned handler accepts only `GET`, validates the request origin
+ * against configured trusted hosts, creates PKCE verification state, stores it
+ * in a short-lived transaction cookie without clearing any existing session,
+ * and redirects with `303 See Other` to the provider authorization URL.
  *
  * @param instance - Validated auth client instance.
  */
@@ -52,8 +56,26 @@ export const loginHandlerFactory =
   (instance: MondoInstance) =>
   (options?: LoginOptions) =>
   async (req: Request): Promise<Response> => {
+    if (req.method !== 'GET') {
+      return new Response(null, {
+        status: 405,
+        headers: {
+          allow: 'GET',
+          'cache-control': NO_STORE_CACHE_CONTROL,
+        },
+      });
+    }
+
     try {
       const url = new URL(req.url);
+      const trustedOrigin = resolveTrustedRequestOrigin(instance.config, url);
+      if (!trustedOrigin) {
+        const error = Object.assign(
+          new Error('Request origin is not in the configured trusted hosts.'),
+          { status: 400, statusCode: 400 },
+        );
+        throw error;
+      }
 
       return await handler(
         instance,
@@ -62,9 +84,9 @@ export const loginHandlerFactory =
           instance.config,
           options,
           url.searchParams.get('returnTo'),
-          url.origin,
+          trustedOrigin,
         ),
-        url.origin,
+        trustedOrigin,
       );
     } catch (e) {
       if (instance.config.routes.loginError) {
@@ -72,6 +94,7 @@ export const loginHandlerFactory =
           instance.config,
           instance.config.routes.loginError,
           'login_error',
+          303,
         );
       }
 
@@ -87,28 +110,33 @@ async function handler(
 ): Promise<Response> {
   const oidc = await import('openid-client');
 
-  const returnTo = options?.returnTo || config.baseURL;
-
-  const authVerification: AuthVerification = {
-    nonce: oidc.randomNonce(),
-    state: oidc.randomState(),
-    code_verifier: oidc.randomPKCECodeVerifier(),
-    return_to: returnTo,
-  };
+  const returnTo = options?.returnTo || requestOrigin || config.baseURL;
 
   const parameters: AuthorizationCodeParams = {
     redirect_uri: getAuthorizationRedirectURL(config, requestOrigin).toString(),
     ...config.authorization,
     ...(options?.authorization || {}),
-    nonce: authVerification.nonce,
-    state: authVerification.state,
+    nonce: oidc.randomNonce(),
+    state: oidc.randomState(),
     code_challenge_method: CodeChallengeMethod.S256,
-    code_challenge: await oidc.calculatePKCECodeChallenge(
-      authVerification.code_verifier,
-    ),
+    code_challenge: '',
   };
 
-  if (parameters.max_age) {
+  const codeVerifier = oidc.randomPKCECodeVerifier();
+  parameters.code_challenge =
+    await oidc.calculatePKCECodeChallenge(codeVerifier);
+
+  const authVerification: AuthVerification = {
+    nonce: parameters.nonce,
+    state: parameters.state,
+    code_verifier: codeVerifier,
+    return_to: returnTo,
+    response_mode:
+      parameters.response_mode ?? config.authorization.response_mode,
+  };
+
+  // Explicitly preserve max_age: 0 so immediate re-authentication is enforced.
+  if (parameters.max_age !== undefined) {
     authVerification.max_age = parameters.max_age;
   }
 
@@ -121,7 +149,7 @@ async function handler(
     toAuthorizationUrlParameters(parameters),
   );
 
-  return redirect(authorizationUrl);
+  return redirect(authorizationUrl, 303);
 }
 
 function toAuthorizationUrlParameters(
@@ -142,7 +170,7 @@ function toAuthorizationUrlParameters(
  * Merges static login options with a request `returnTo` value.
  *
  * The query string value is treated as untrusted input and must resolve to the
- * same origin as the application or current request.
+ * same origin as the trusted application or current request.
  */
 const buildOptions = (
   config: Config,
