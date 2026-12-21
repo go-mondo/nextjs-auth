@@ -426,15 +426,17 @@ invalidation across tabs. A change to the profile subject (`sub`) or a switch
 between known tenants (`tnt`) does the same. If a profile omits `tnt`, the
 SDK keeps the last known tenant for that subject.
 
-Auth hooks accept hydrated preloads and `initialData` from hook options or
-query defaults during a `QueryClient`'s first session. After logout, an
-identity change, or an explicit auth cache clear, hooks on that client
-ignore new preloads and `initialData` that could belong to the old session.
-Enabled queries can fetch fresh data. Clearing credentials bypasses custom
-`structuralSharing` functions, and `resetQueries()` after logout keeps
-the previous credentials cleared.
-`useAccessToken` ignores `placeholderData`, including `keepPreviousData`,
-so a pending query cannot display a token from another account or resource.
+Auth hooks accept hydrated data and `initialData` until the first logout,
+identity change, terminal session failure, or explicit auth cache clear on
+the page. After that, even a newly mounted `QueryClient` ignores those
+preloads until the page reloads. A server request started under the previous
+login can finish later and carry a newer timestamp. Enabled hooks fetch
+fresh data when needed. Disabled hooks can use `refetch()`.
+
+Both hooks ignore `placeholderData`, including `keepPreviousData`, so a
+pending query cannot display a profile or token from another account.
+Clearing credentials bypasses custom `structuralSharing` functions, and
+`resetQueries()` after logout keeps the previous credentials cleared.
 Each tab clears its caches on every terminal failure and deduplicates public
 logout notifications locally.
 

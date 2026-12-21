@@ -7,7 +7,6 @@ import type {
 import {
   type AuthStateChangeEvent,
   getAuthGeneration,
-  isLogoutPending,
   identitiesDiffer,
   type ProfileIdentity,
   profileIdentity,
@@ -32,13 +31,7 @@ type ClientAuthRegistry = {
 };
 
 const registries = new WeakMap<QueryClient, ClientAuthRegistry>();
-// Query defaults and hook props can outlive every cache entry and observer.
-// Treat them as bootstrap data for the client's original auth generation.
-const seedGenerations = new WeakMap<QueryClient, number>();
-// Only queries already coordinated by the SDK can carry across an auth
-// boundary. A streamed preload may finish later and increment dataUpdateCount
-// even though it belongs to the old session.
-const managedQueries = new WeakSet<Query>();
+const guardedQueries = new WeakSet<Query>();
 const profileReaders = new Set<
   NonNullable<ClientAuthRegistry['readProfile']>
 >();
@@ -60,13 +53,12 @@ export function seedAuthQuery(
 ): void {
   const cache = client.getQueryCache?.();
   if (!cache) return;
-  const generation = getAuthGeneration();
-  if (!seedGenerations.has(client)) seedGenerations.set(client, generation);
-
-  const bootstrap =
-    seedGenerations.get(client) === generation && !isLogoutPending();
+  // A QueryClient can have been hydrated before its first auth hook, even
+  // before a logout reported by a standalone request. Only the page's initial
+  // generation can safely bootstrap from unversioned data.
   const existing = cache.get(queryHash);
-  if (!bootstrap && (!existing || !managedQueries.has(existing))) {
+  if (getAuthGeneration() !== 0) {
+    if (existing && guardedQueries.has(existing)) return;
     // An unregistered key may have hydrated before or after invalidation.
     // Adopt it only as an empty query. Never cancel unrelated application
     // queries until an auth hook actually claims the key.
@@ -78,10 +70,7 @@ export function seedAuthQuery(
         queryHash,
         initialData: undefined,
       });
-    managedQueries.add(query);
-    void query.cancel({ silent: true, revert: false });
-    clearResetSnapshot(query);
-    clearTokenQueryState(query);
+    adoptAfterInvalidation(query);
     return;
   }
   if (existing) {
@@ -237,12 +226,8 @@ export function registerAuthQuery(
   tracked.mounts += 1;
   registry.keys.set(queryHash, tracked);
   const query = queryClient.getQueryCache?.()?.get(queryHash);
-  if (query) managedQueries.add(query);
   ensureSubscribed(queryClient, registry);
-  if (kind === 'profile') {
-    const identity = profileIdentity(query?.state.data);
-    if (identity) rememberCachedIdentity(identity, { queryClient, queryHash });
-  }
+  if (kind === 'profile' && query) observeCachedProfile(queryClient, query);
 
   const activeRegistry = registry;
   return () => {
@@ -251,6 +236,21 @@ export function registerAuthQuery(
       forgetUnmountedQuery(activeRegistry, queryHash);
     }
   };
+}
+
+function observeCachedProfile(queryClient: QueryClient, query: Query): void {
+  const identity = profileIdentity(query.state.data);
+  if (!identity) return;
+  const switched = rememberCachedIdentity(identity, {
+    queryClient,
+    queryHash: query.queryHash,
+  });
+  if (switched && query.state.fetchStatus !== 'idle') {
+    // The incoming identity came from the cache. An older background fetch
+    // for this same key must not settle over it or revert to the old user.
+    void query.cancel({ silent: true, revert: false });
+    query.setState({ fetchStatus: 'idle' });
+  }
 }
 
 // Hydration can populate SDK keys before their components ever mount.
@@ -293,16 +293,12 @@ function ensureSubscribed(
     const cache = queryClient.getQueryCache();
     if (cache && typeof cache.subscribe === 'function') {
       const observeAdded = (query: Query) => {
-        if (
-          registry.keys.get(query.queryHash)?.mounts &&
-          query.options.queryFn
-        ) {
-          managedQueries.add(query);
-        } else if (
-          seedGenerations.get(queryClient) === getAuthGeneration() &&
-          !isLogoutPending()
-        ) {
+        if (getAuthGeneration() === 0) {
           trackPreload(registry, query);
+        } else if (registry.keys.get(query.queryHash)?.mounts) {
+          // A mounted observer can reattach after clear()/removeQueries().
+          // Hydration may have recreated the key before its next refetch.
+          adoptAfterInvalidation(query);
         }
       };
       for (const query of cache.getAll()) observeAdded(query);
@@ -322,6 +318,19 @@ function ensureSubscribed(
           observeAdded(cacheEvent.query);
           return;
         }
+        if (cacheEvent.type === 'updated') {
+          // A late snapshot or streamed result can populate an already
+          // mounted profile without running the hook's query function.
+          const { query, action } = cacheEvent;
+          if (
+            registry.keys.get(query.queryHash)?.kind === 'profile' &&
+            (action.type === 'success' ||
+              (action.type === 'setState' && 'data' in action.state))
+          ) {
+            observeCachedProfile(queryClient, query);
+          }
+          return;
+        }
         if (cacheEvent.type !== 'removed') {
           return;
         }
@@ -331,7 +340,7 @@ function ensureSubscribed(
         // continue to read its state until a render or refetch replaces it.
         if (tracked && query.getObserversCount() > 0) {
           if (tracked.kind === 'profile') clearProfileQueryState(query, true);
-          else clearTokenQueryState(query);
+          else clearPendingQueryState(query);
         }
         forgetUnmountedQuery(registry, query.queryHash);
       });
@@ -374,6 +383,7 @@ function handleAuthStateEvent(
       const isInitiatingQuery =
         event.source?.queryClient === queryClient &&
         event.source.queryHash === queryHash;
+      guardHydration(query);
       clearResetSnapshot(query);
       // Keep the incoming profile even if it was just seeded and is waiting
       // for its first observer to subscribe.
@@ -395,7 +405,6 @@ function handleAuthStateEvent(
         // cancellation cannot restore credentials. Let the request settle.
         query.setData(kind === 'profile' ? null : undefined, {
           manual: true,
-          updatedAt: clearedAt(query),
         });
         if (kind === 'access-token') query.invalidate();
         continue;
@@ -405,7 +414,7 @@ function handleAuthStateEvent(
       if (kind === 'profile') {
         clearProfileQueryState(query, event.reason !== 'logout');
       } else {
-        clearTokenQueryState(query);
+        clearPendingQueryState(query);
       }
       if (event.reason === 'identity-change' && query.isActive()) {
         void queryClient.invalidateQueries({
@@ -436,10 +445,41 @@ function handleAuthStateEvent(
   }
 }
 
-// TanStack compares timestamps when it hydrates. A cleared query, including
-// its reset state, must be at least as recent as the snapshot it supersedes.
-function clearedAt(query: Query): number {
-  return Math.max(Date.now(), query.state.dataUpdatedAt);
+function adoptAfterInvalidation(query: Query): void {
+  if (guardedQueries.has(query)) return;
+  guardHydration(query);
+  void query.cancel({ silent: true, revert: false });
+  clearResetSnapshot(query);
+  clearPendingQueryState(query);
+}
+
+// TanStack v5 restores snapshots with setState (omitting fetchStatus) or
+// fetch(undefined, {initialPromise}) for streams. A server fetch can finish after a
+// switch with the previous login's cookies. Timestamps cannot identify it,
+// and cache notifications arrive *after* observers have seen the data.
+// Guard only this auth query instance. Normal fetches, manual setQueryData,
+// cancellation and reset still use TanStack's own implementation.
+function guardHydration(query: Query): void {
+  if (guardedQueries.has(query)) return;
+  guardedQueries.add(query);
+  const setState = query.setState.bind(query);
+  const fetch = query.fetch.bind(query);
+  query.setState = (state) => {
+    if (
+      'data' in state &&
+      'dataUpdatedAt' in state &&
+      !('fetchStatus' in state)
+    )
+      return;
+    setState(state);
+  };
+  query.fetch = (options, fetchOptions) => {
+    if (fetchOptions?.initialPromise) {
+      void fetchOptions.initialPromise.catch(() => {});
+      return Promise.resolve(query.state.data);
+    }
+    return fetch(options, fetchOptions);
+  };
 }
 
 function clearResetSnapshot(query: Query) {
@@ -447,14 +487,14 @@ function clearResetSnapshot(query: Query) {
   if (!snapshot) return;
   if (snapshot === query.state) query.setState({});
   snapshot.data = undefined;
-  snapshot.dataUpdatedAt = clearedAt(query);
+  snapshot.dataUpdatedAt = 0;
   snapshot.status = 'pending';
 }
 
 function clearProfileQueryState(query: Query, isInvalidated: boolean): void {
   query.setState({
     data: null,
-    dataUpdatedAt: clearedAt(query),
+    dataUpdatedAt: Date.now(),
     status: 'success',
     fetchStatus: 'idle',
     error: null,
@@ -463,10 +503,10 @@ function clearProfileQueryState(query: Query, isInvalidated: boolean): void {
   });
 }
 
-function clearTokenQueryState(query: Query): void {
+function clearPendingQueryState(query: Query): void {
   query.setState({
     data: undefined,
-    dataUpdatedAt: clearedAt(query),
+    dataUpdatedAt: 0,
     status: 'pending',
     fetchStatus: 'idle',
     error: null,

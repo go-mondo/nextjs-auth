@@ -168,14 +168,15 @@ export function notifyAuthStateChange(
   options?: { pending?: boolean; sessionMissing?: boolean },
 ): void {
   settleExpiredLogoutPending();
+  const outgoing = cachedIdentity() ?? lastIdentity;
   authGeneration += 1;
 
   const isPendingLogout = reason === 'logout' && options?.pending !== false;
 
   if (reason === 'logout') {
-    const outgoingSubject = lastIdentity?.subject ?? null;
+    const outgoingSubject = outgoing?.subject ?? null;
     if (!refreshFailureLatched && !missingSessionLatched) {
-      latchedIdentity = lastIdentity;
+      latchedIdentity = outgoing;
       observedSignedOutSinceLatch = false;
     }
     if (isPendingLogout) {
@@ -277,6 +278,11 @@ export function onLogoutFormSubmit(): void {
  * session cookie.
  */
 export function markTokenAcquired(): void {
+  // A rejected refresh does not end the local session. A usable default
+  // token can arrive before the next profile, so keep its comparison point.
+  if (refreshFailureLatched && !observedSignedOutSinceLatch) {
+    lastIdentity ??= latchedIdentity;
+  }
   resetTerminalFailures();
 }
 
@@ -406,17 +412,19 @@ function switchIdentity(
 export function rememberCachedIdentity(
   identity: ProfileIdentity,
   source?: AuthStateChangeSource,
-): void {
+): boolean {
   const generation = getAuthGeneration();
   const previous = cachedIdentity() ?? lastIdentity;
   if (previous && identitiesDiffer(previous, identity)) {
-    if (source && !isLogoutPending()) switchIdentity(identity, source);
-    return;
+    if (!source || isLogoutPending()) return false;
+    switchIdentity(identity, source);
+    return true;
   }
   cachedProfile = {
     identity: identity.tenant ? identity : (previous ?? identity),
     generation,
   };
+  return false;
 }
 
 /** Observe a confirmed profile, including tenant-only changes. */
@@ -470,6 +478,7 @@ export function trackUserIdentity(
  * Resets the in-memory tracked session state. Intended for test isolation.
  */
 export function resetTrackedUserSubject(): void {
+  authGeneration = 0;
   lastIdentity = undefined;
   cachedProfile = undefined;
   resetTerminalFailures();
@@ -519,8 +528,8 @@ function handleRemotePayload(raw: unknown): void {
     (parsed.sessionMissing === true
       ? missingSessionLatched
       : parsed.sessionMissing === false && refreshFailureLatched);
-  authGeneration += 1;
   applyRemoteSubject(parsed.event, parsed.pending, parsed.sessionMissing);
+  authGeneration += 1;
   emitLocal(parsed.event, repeated ? cacheListeners : listeners);
 }
 
@@ -585,9 +594,10 @@ function applyRemoteSubject(
   sessionMissing?: boolean,
 ): void {
   if (event.reason === 'logout') {
-    const outgoingSubject = lastIdentity?.subject ?? null;
+    const outgoing = cachedIdentity() ?? lastIdentity;
+    const outgoingSubject = outgoing?.subject ?? null;
     if (!refreshFailureLatched && !missingSessionLatched) {
-      latchedIdentity = lastIdentity;
+      latchedIdentity = outgoing;
       observedSignedOutSinceLatch = false;
     }
     if (pending !== false) {

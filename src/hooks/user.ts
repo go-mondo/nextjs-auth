@@ -68,9 +68,8 @@ export type UseUserProfileQueryKey = readonly [
 /**
  * Options accepted by {@link useUserProfile}.
  *
- * All normal TanStack Query options are supported except `queryFn` and
- * `queryKey`, which are owned by the hook. Pass `queryKey` here to override the
- * default key.
+ * The hook owns `queryFn` and ignores `placeholderData` so a pending query
+ * cannot display a previous account. Pass `queryKey` to override the default.
  */
 export type UseUserProfileOptions<
   UserClaims extends Claims = Claims,
@@ -262,6 +261,7 @@ export function useUserProfile<
       queryOptions.structuralSharing,
     ),
     initialData: undefined,
+    placeholderData: undefined,
   } as unknown as UseQueryOptions<
     UserProfile<UserClaims> | null,
     Error,
