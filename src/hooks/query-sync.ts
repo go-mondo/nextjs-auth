@@ -3,10 +3,7 @@ import type {
   QueryKey,
   QueryKeyHashFunction,
 } from '@tanstack/react-query';
-import {
-  type AuthStateChangeEvent,
-  subscribeAuthStateChange,
-} from './auth-sync';
+import { type AuthStateChangeEvent, subscribeAuthCache } from './auth-sync';
 
 export type AuthQueryKind = 'profile' | 'access-token';
 
@@ -165,7 +162,7 @@ function ensureSubscribed(
   registry: ClientAuthRegistry,
 ): void {
   if (!registry.unsubscribeAuth) {
-    registry.unsubscribeAuth = subscribeAuthStateChange((event) => {
+    registry.unsubscribeAuth = subscribeAuthCache((event) => {
       handleAuthStateEvent(queryClient, registry, event);
     });
   }

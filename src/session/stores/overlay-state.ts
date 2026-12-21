@@ -31,8 +31,8 @@ type Backup = {
   name: string;
   seal: string;
   revision: number;
-  /** Only revisions in this overlapping batch can prove a double overwrite. */
-  overlap?: { after: number; through: number };
+  /** Each range identifies one batch that can still overwrite both slots. */
+  overlaps?: Array<{ after: number; through: number }>;
   expiresAt: number;
 };
 const backups = new WeakMap<Config, Map<string, Backup>>();
@@ -62,17 +62,21 @@ export function rememberOverlay(
   const previous = entries.get(binding);
   if (previous && previous.revision > entry.revision) return;
   if (fromRevision !== undefined) {
+    // A newer burst can finish before the first burst's responses arrive.
+    // Keep distinct ranges so sequential grants between them are not evidence
+    // of overlap. At most one new range is added per revision.
+    const overlaps =
+      previous?.revision === entry.revision - 1
+        ? (previous.overlaps?.filter(
+            ({ after, through }) =>
+              entry.revision - through < MAX_KEYS_PER_LINEAGE &&
+              after !== fromRevision,
+          ) ?? [])
+        : [];
     if (entry.revision > fromRevision + 1) {
-      entry.overlap = { after: fromRevision, through: entry.revision };
-    } else if (
-      previous?.revision === fromRevision &&
-      previous.overlap &&
-      entry.revision - previous.overlap.through < MAX_KEYS_PER_LINEAGE
-    ) {
-      // The browser can start a new grant from the first response delivered
-      // while two older responses from the same batch are still in flight.
-      entry.overlap = previous.overlap;
+      overlaps.push({ after: fromRevision, through: entry.revision });
     }
+    if (overlaps.length) entry.overlaps = overlaps;
   }
   entries.delete(binding);
   entries.set(binding, entry);

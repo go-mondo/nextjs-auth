@@ -52,6 +52,7 @@ type LogoutPendingState = {
 };
 
 const listeners = new Set<AuthStateChangeListener>();
+const cacheListeners = new Set<AuthStateChangeListener>();
 const seenNonces = new Set<string>();
 let channel: BroadcastChannel | undefined;
 let storageListener: ((event: StorageEvent) => void) | undefined;
@@ -138,6 +139,18 @@ export function subscribeAuthStateChange(
     if (listeners.size === 0) {
       detachCrossTabListeners();
     }
+  };
+}
+
+/** Caches also need to discard work started between duplicate sign-out reports. */
+export function subscribeAuthCache(
+  listener: AuthStateChangeListener,
+): () => void {
+  cacheListeners.add(listener);
+  const unsubscribe = subscribeAuthStateChange(listener);
+  return () => {
+    cacheListeners.delete(listener);
+    unsubscribe();
   };
 }
 
@@ -322,8 +335,14 @@ export function reportMissingSession(source?: AuthStateChangeSource): void {
   } else {
     missingSessionLatched = true;
     refreshFailureLatched = true;
-    // Local subscribers already cleared on submission. Peers still need
-    // confirmation so they can accept a new login before the timeout.
+    // Deduplicate public notifications, not local invalidation. Hydration or a
+    // new request can have populated a cache since the last sign-out report.
+    if (!wasPendingLogout) authGeneration += 1;
+    emitLocal(
+      { reason: 'logout', subject: null, timestamp: Date.now(), source },
+      cacheListeners,
+    );
+    // Peers still need confirmation after a pending logout.
     if (wasPendingLogout) {
       broadcast(
         { reason: 'logout', subject: null, timestamp: Date.now() },
@@ -430,8 +449,8 @@ function recordNonce(nonce: string): boolean {
   return true;
 }
 
-function emitLocal(event: AuthStateChangeEvent): void {
-  for (const listener of [...listeners]) {
+function emitLocal(event: AuthStateChangeEvent, targets = listeners): void {
+  for (const listener of [...targets]) {
     try {
       listener(event);
     } catch {

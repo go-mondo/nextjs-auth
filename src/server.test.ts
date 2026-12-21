@@ -272,31 +272,38 @@ describe('standalone auth handler', () => {
     },
   );
 
-  it('keeps a later rotation when two earlier responses arrive after it', async () => {
-    const { visit, path, post, refresh, send, snapshot } =
-      await startRefreshTest();
-    mockRotations(5);
-    vi.useFakeTimers();
-    try {
-      const one = await send(snapshot());
-      const two = await send(snapshot());
-      visit.deliver(await send(snapshot()));
-      // The fourth request sees r3. Both original slots are then overwritten.
-      visit.deliver(await send(snapshot()));
-      visit.deliver(two);
-      visit.deliver(one);
-      await vi.advanceTimersByTimeAsync(
-        (REFRESH_TOKEN_ROTATION_GRACE_SECONDS + 1) * 1000,
-      );
-      expect(await (await visit(path)).json()).toMatchObject({
-        accessToken: 'access4',
-      });
-      expect((await visit(path, post)).status).toBe(200);
-      expect(refresh.mock.calls.at(-1)?.[1]).toBe('r4');
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+  it.each([4, 5])(
+    'keeps rotation %i when two responses from an earlier batch arrive last',
+    async (count) => {
+      const { visit, path, post, refresh, send, snapshot } =
+        await startRefreshTest();
+      mockRotations(count + 1);
+      vi.useFakeTimers();
+      try {
+        const one = await send(snapshot());
+        const two = await send(snapshot());
+        visit.deliver(await send(snapshot()));
+        // The next batch sees r3. Its responses overwrite both slots before
+        // the original two delayed responses arrive.
+        const fourth = await send(snapshot());
+        const fifth = count === 5 ? await send(snapshot()) : undefined;
+        visit.deliver(fourth);
+        if (fifth) visit.deliver(fifth);
+        visit.deliver(two);
+        visit.deliver(one);
+        await vi.advanceTimersByTimeAsync(
+          (REFRESH_TOKEN_ROTATION_GRACE_SECONDS + 1) * 1000,
+        );
+        expect(await (await visit(path)).json()).toMatchObject({
+          accessToken: `access${count}`,
+        });
+        expect((await visit(path, post)).status).toBe(200);
+        expect(refresh.mock.calls.at(-1)?.[1]).toBe(`r${count}`);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it('does not promote a stale pair from sequential rotations to the latest grant', async () => {
     const { visit, path, post, send } = await startRefreshTest();
@@ -309,63 +316,90 @@ describe('standalone auth handler', () => {
     });
   });
 
-  it('keeps a replacement rotation across a cross-site form_post and a delayed earlier login update', async () => {
-    const worker = () =>
-      createAuthHandler(
-        createTestConfig({
-          authorization: { response_mode: 'form_post' },
-          transaction: { cookie: { sameSite: 'none', secure: true } },
-        }),
-      );
-    let handle = worker();
-    const visit = browser((request) => handle(request));
-    async function login(sub: string) {
-      const open = await visit('/auth/login');
-      const state = new URL(
-        open.headers.get('location') ?? '',
-      ).searchParams.get('state');
-      assert(state);
-      vi.mocked(oidc.authorizationCodeGrant).mockResolvedValueOnce({
-        id_token: createIdToken({ sub }),
-        token_type: 'bearer',
-        access_token: sub,
-        refresh_token: `${sub}-initial`,
-        expires_in: 600,
-      } as Awaited<ReturnType<typeof oidc.authorizationCodeGrant>>);
-      const callback = visit.request('/auth/callback', {
+  it.each([
+    { visible: 0, interleaved: false },
+    { visible: 1, interleaved: false },
+    { visible: 2, interleaved: false },
+    { visible: 0, interleaved: true },
+  ])(
+    'keeps form_post rotations across $visible visible refreshes and a late response (interleaved: $interleaved)',
+    async ({ visible, interleaved }) => {
+      const worker = () =>
+        createAuthHandler(
+          createTestConfig({
+            authorization: { response_mode: 'form_post' },
+            transaction: { cookie: { sameSite: 'none', secure: true } },
+          }),
+        );
+      let handle = worker();
+      const visit = browser((request) => handle(request));
+      async function login(sub: string, beforeCallback?: () => Promise<void>) {
+        const open = await visit('/auth/login');
+        await beforeCallback?.();
+        const state = new URL(
+          open.headers.get('location') ?? '',
+        ).searchParams.get('state');
+        assert(state);
+        vi.mocked(oidc.authorizationCodeGrant).mockResolvedValueOnce({
+          id_token: createIdToken({ sub }),
+          token_type: 'bearer',
+          access_token: sub,
+          refresh_token: `${sub}-initial`,
+          expires_in: 600,
+        } as Awaited<ReturnType<typeof oidc.authorizationCodeGrant>>);
+        const callback = visit.request('/auth/callback', {
+          method: 'POST',
+          body: new URLSearchParams({ code: 'ok', state }),
+        });
+        // Cross-site POST includes SameSite=None verification cookies only.
+        const cookies = callback.headers.get('cookie') ?? '';
+        callback.headers.set(
+          'cookie',
+          cookies
+            .split('; ')
+            .filter((pair) => pair.includes('.Verification.'))
+            .join('; '),
+        );
+        expect(visit.deliver(await handle(callback)).status).toBe(303);
+      }
+      const path = '/auth/access-token';
+      const post = {
         method: 'POST',
-        body: new URLSearchParams({ code: 'ok', state }),
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ refresh: true }),
+      };
+      const latest = visible + (interleaved ? 3 : 2);
+      mockRotations(latest + 1);
+      await login('alice');
+      let delayed!: Response;
+      await login('bob', async () => {
+        for (let i = 0; i < visible; i++) {
+          expect((await visit(path, post)).status).toBe(200);
+        }
+        delayed = await handle(visit.request(path, post));
       });
-      // Cross-site POST includes SameSite=None verification cookies only.
-      const cookies = callback.headers.get('cookie') ?? '';
-      callback.headers.set(
-        'cookie',
-        cookies
-          .split('; ')
-          .filter((pair) => pair.includes('.Verification.'))
-          .join('; '),
+      handle = worker();
+      const first = await handle(visit.request(path, post));
+      expect(first.status).toBe(200);
+      if (interleaved) {
+        // The second request sees Alice's late response but not Bob's first.
+        visit.deliver(delayed);
+        expect((await visit(path, post)).status).toBe(200);
+        visit.deliver(first);
+      } else {
+        visit.deliver(first);
+        visit.deliver(delayed);
+      }
+      handle = worker();
+      expect(await (await visit(path)).json()).toMatchObject({
+        accessToken: `access${latest}`,
+      });
+      expect((await visit(path, post)).status).toBe(200);
+      expect(vi.mocked(oidc.refreshTokenGrant).mock.calls.at(-1)?.[1]).toBe(
+        `r${latest}`,
       );
-      expect(visit.deliver(await handle(callback)).status).toBe(303);
-    }
-    const path = '/auth/access-token';
-    const post = {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ refresh: true }),
-    };
-    mockRotations(3);
-    await login('alice');
-    const delayed = await handle(visit.request(path, post));
-    await login('bob');
-    expect((await visit(path, post)).status).toBe(200);
-    visit.deliver(delayed);
-    handle = worker();
-    expect(await (await visit(path)).json()).toMatchObject({
-      accessToken: 'access2',
-    });
-    expect((await visit(path, post)).status).toBe(200);
-    expect(vi.mocked(oidc.refreshTokenGrant).mock.calls.at(-1)?.[1]).toBe('r2');
-  });
+    },
+  );
 
   it.each([true, false])(
     'keeps the default grant across a stale resource request (resource delivered first: %s)',

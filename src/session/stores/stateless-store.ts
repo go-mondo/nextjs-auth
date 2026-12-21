@@ -59,6 +59,9 @@ type StoredTouchOverlay = [updatedAt: number, expiresAt: number];
 type Rotation = { token: string; reuseBase?: true };
 type StoredRefreshOverlay = SessionAuthorization | Rotation;
 type Overlay<T> = { b: string; d: T; revision?: number };
+// The callback did not see the previous session. Recheck slot placement on
+// the first same-site request, without increasing the size of the slot code.
+const RECHECK_REFRESH_SLOT = 4;
 
 type SealedPartEnvelope<T> = {
   v: 1;
@@ -79,6 +82,11 @@ function decodeSlots(
 ) {
   const code = envelope.s ?? (envelope.slot === 1 ? 3 : 0);
   return { slot: code & 1, refreshSlot: (code >> 1) & 1 };
+}
+
+// Alternating slots use the same parity calculation in both directions.
+function refreshSlotAt(slot: number, revision: number) {
+  return (slot + revision - 1) % 2;
 }
 
 /**
@@ -193,10 +201,12 @@ export class NewStatelessSessionStore<
 
     const [touchOverlay, refreshOverlay] = await Promise.all([
       this.readOverlay<StoredTouchOverlay>(cookies, 'Touch', sid),
-      this.readOverlay<StoredRefreshOverlay>(cookies, 'Refresh', sid),
+      this.readOverlay<StoredRefreshOverlay>(cookies, 'Refresh', sid, {
+        recheck: Boolean((sessionEnv.s ?? 0) & RECHECK_REFRESH_SLOT),
+      }),
     ]);
-    const touch = touchOverlay?.d;
-    const refresh = refreshOverlay?.d;
+    const touch = touchOverlay.value?.d;
+    const refresh = refreshOverlay.value?.d;
     let { updatedAt, expiresAt } = sessionEnv.data;
     if (touch && touch[0] >= updatedAt) {
       [updatedAt, expiresAt] = touch;
@@ -221,7 +231,8 @@ export class NewStatelessSessionStore<
     });
     const state = overlayState(session);
     Object.assign(state, decodeSlots(sessionEnv));
-    state.revision = refreshOverlay?.revision ?? 0;
+    state.refreshSlot = refreshOverlay.firstRefreshSlot ?? state.refreshSlot;
+    state.revision = refreshOverlay.value?.revision ?? 0;
     return session;
   }
 
@@ -234,10 +245,14 @@ export class NewStatelessSessionStore<
       cookies,
       'Refresh',
       previous.sid,
-      false,
+      {
+        recover: false,
+        recheck: Boolean((previous.s ?? 0) & RECHECK_REFRESH_SLOT),
+      },
     ).catch(() => undefined);
     const { slot, refreshSlot } = decodeSlots(previous);
-    const nextRefresh = (refreshSlot + (visible?.revision ?? 0) + 1) % 2;
+    const first = visible?.firstRefreshSlot ?? refreshSlot;
+    const nextRefresh = (first + (visible?.value?.revision ?? 0) + 1) % 2;
     return 1 - slot + 2 * nextRefresh;
   }
 
@@ -248,7 +263,10 @@ export class NewStatelessSessionStore<
     const state = overlayState(payload);
     // Prefer the most recent visible session over the login-time snapshot.
     const slots =
-      (await this.replacementSlots(cookies)) ?? state.loginSlots ?? 0;
+      (await this.replacementSlots(cookies)) ??
+      (state.loginSlots === undefined
+        ? 0
+        : state.loginSlots | RECHECK_REFRESH_SLOT);
     Object.assign(state, decodeSlots({ s: slots }));
     state.revision = 0;
 
@@ -369,30 +387,32 @@ export class NewStatelessSessionStore<
     }
     const state = overlayState(payload);
     const revision = state.grantRevision ?? state.revision + 1;
-    const slot = (state.refreshSlot + revision - 1) % 2;
     let update: StoredRefreshOverlay = payload.authorization;
-    // A resource grant (or a rejected grant that rotated credentials) must
-    // carry forward any default token committed since this request began.
-    if (
-      state.rotationOnly &&
-      update.refreshToken &&
-      revision > state.revision + 1
-    ) {
+    if (revision > state.revision + 1) {
       const binding = this.overlayBinding('Refresh', payload.sid);
       const prior = getBackup(this.config, binding);
+      // Queued requests can see different outgoing cookies after form_post.
+      // Use the placement already committed for this login when available.
       if (
         prior &&
         prior.revision > state.revision &&
         prior.revision < revision
       ) {
-        const saved = await this.sealed.unseal<Overlay<StoredRefreshOverlay>>(
-          prior.seal,
+        state.refreshSlot = refreshSlotAt(
+          prior.name.endsWith('.1') ? 1 : 0,
+          prior.revision,
         );
-        if (saved?.b === binding) {
-          update =
-            'token' in saved.d
-              ? { ...saved.d, token: update.refreshToken }
-              : { ...saved.d, refreshToken: update.refreshToken };
+        // Rotation-only grants must also carry forward a newer default token.
+        if (state.rotationOnly && update.refreshToken) {
+          const saved = await this.sealed.unseal<Overlay<StoredRefreshOverlay>>(
+            prior.seal,
+          );
+          if (saved?.b === binding) {
+            update =
+              'token' in saved.d
+                ? { ...saved.d, token: update.refreshToken }
+                : { ...saved.d, refreshToken: update.refreshToken };
+          }
         }
       }
     }
@@ -400,7 +420,7 @@ export class NewStatelessSessionStore<
       cookies,
       'Refresh',
       payload.sid,
-      slot,
+      refreshSlotAt(state.refreshSlot, revision),
       update,
       revision,
     );
@@ -459,8 +479,8 @@ export class NewStatelessSessionStore<
     cookies: CookieStore,
     type: OverlayCookieType,
     sid: string,
-    recover = true,
-  ): Promise<Overlay<T> | undefined> {
+    { recover = true, recheck = false } = {},
+  ): Promise<{ value?: Overlay<T>; firstRefreshSlot?: number }> {
     const binding = this.overlayBinding(type, sid);
     const prefix = this.name(type);
     const backup = recover ? getBackup(this.config, binding) : undefined;
@@ -477,6 +497,7 @@ export class NewStatelessSessionStore<
       ),
     );
     let latest: Overlay<T> | undefined;
+    let latestName: string | undefined;
     for (const candidate of candidates) {
       const entry = candidate?.value;
       if (entry?.b !== binding) continue;
@@ -485,6 +506,7 @@ export class NewStatelessSessionStore<
         this.overlayRevision(entry) > this.overlayRevision(latest)
       ) {
         latest = entry;
+        latestName = candidate?.name;
       }
     }
     // Only recover a reused slot. A missing cookie or a lone old rotation
@@ -496,31 +518,59 @@ export class NewStatelessSessionStore<
       // A burst can wrap both slots multiple times. Require two distinct
       // sealed revisions of this login newer than the batch's input. A lone
       // stale cookie or a pair from before this batch is insufficient.
-      const overlap = backup.overlap;
-      const batch = new Set(
+      const revisions = new Set(
         candidates.flatMap((candidate) => {
           const entry = candidate?.value;
-          return entry?.b === binding &&
-            overlap !== undefined &&
-            entry.revision !== undefined &&
-            entry.revision > overlap.after &&
-            entry.revision <= overlap.through
+          return entry?.b === binding && entry.revision !== undefined
             ? [entry.revision]
             : [];
         }),
+      );
+      const overwritten = backup.overlaps?.some(
+        ({ after, through }) =>
+          [...revisions].filter(
+            (revision) => revision > after && revision <= through,
+          ).length >= 2,
       );
       if (
         occupied &&
         (occupied.b !== binding ||
           type === 'Touch' ||
-          batch.size >= 2 ||
+          overwritten ||
           (latest && this.overlayRevision(latest) === backup.revision - 1))
       ) {
         const saved = await this.sealed.unseal<Overlay<T>>(backup.seal);
-        if (saved?.b === binding) return saved;
+        if (saved?.b === binding) {
+          latest = saved;
+          latestName = backup.name;
+        }
       }
     }
-    return latest;
+    if (type === 'Refresh') {
+      // Continue alternating from the actual slot chosen on the first write.
+      const slot = candidates.findIndex(
+        (candidate) => candidate?.name === latestName,
+      );
+      if (latest?.revision && (slot === 0 || slot === 1)) {
+        return {
+          value: latest,
+          firstRefreshSlot: refreshSlotAt(slot, latest.revision),
+        };
+      }
+      if (!latest && recheck) {
+        // A previous login may have rotated while the browser was at the
+        // issuer. Reuse its most recently written slot, leaving the other
+        // available for its next delayed response. Never use its credentials.
+        const left = candidates[0]?.value;
+        const right = candidates[1]?.value;
+        if (left?.revision && !right) return { firstRefreshSlot: 0 };
+        if (right?.revision && !left) return { firstRefreshSlot: 1 };
+        if (left?.revision && right?.revision && left.b === right.b) {
+          return { firstRefreshSlot: left.revision > right.revision ? 0 : 1 };
+        }
+      }
+    }
+    return { value: latest };
   }
 
   private overlayRevision<T>(entry: Overlay<T>): number {

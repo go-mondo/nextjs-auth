@@ -18,6 +18,7 @@ import {
   isLogoutPending,
   markTokenAcquired,
   notifySessionTerminated,
+  subscribeAuthCache,
   subscribeAuthStateChange,
 } from './auth-sync';
 import { registerAuthQuery, resolveQueryHash } from './query-sync';
@@ -224,7 +225,7 @@ export function createAccessTokenProvider(
     keyGenerations.clear();
   };
 
-  const unsubscribe = subscribeAuthStateChange((event) => {
+  const unsubscribe = subscribeAuthCache((event) => {
     if (
       event.reason === 'logout' ||
       event.reason === 'identity-change' ||
@@ -364,6 +365,8 @@ export function useAccessToken<
     queryKeyHashFn: queryOptions.queryKeyHashFn,
     queryHash: queryOptions.queryHash,
   });
+  const initialData = queryOptions.initialData;
+  const generation = getAuthGeneration();
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: queryHash tracks canonical TanStack Query identity for resolvedQueryKey
   useEffect(() => {
@@ -395,6 +398,19 @@ export function useAccessToken<
       );
     },
     ...queryOptions,
+    // TanStack reapplies initialData to an empty query on setOptions. Seed
+    // only a new query, never one cleared during logout or account switching.
+    ...(initialData !== undefined && {
+      initialData: () => {
+        if (
+          getAuthGeneration() !== generation ||
+          isLogoutPending() ||
+          queryClient.getQueryCache?.()?.get(queryHash)
+        )
+          return undefined;
+        return typeof initialData === 'function' ? initialData() : initialData;
+      },
+    }),
   } as UseQueryOptions<AccessTokenResult, Error, TData, TQueryKey>);
 }
 

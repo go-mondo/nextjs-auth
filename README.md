@@ -715,8 +715,9 @@ When using `authorization.response_mode: 'form_post'`, browsers send a
 cross-site `POST` from the identity provider to `/auth/callback`, so set
 `transaction.cookie.sameSite: 'none'` (with `secure: true`) for the
 verification cookie. The SDK saves the replacement slot numbers in that
-sealed cookie so the callback can avoid a pending update from the previous
-login even when the browser omits the previous session cookies.
+sealed cookie. If the browser omits the previous session cookies on callback,
+the SDK rechecks slot placement when they are visible again. This accounts
+for rotations that completed while the browser was at the identity provider.
 Verify cookie delivery for both `query` and `form_post`
 modes in your target browsers before shipping.
 

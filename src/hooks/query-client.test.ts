@@ -711,6 +711,54 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     unsub2();
   });
 
+  it('discards hydrated credentials and delayed cache fills on a repeated session 401', async () => {
+    const { fetchUserProfile } = await import('./user');
+    const events: string[] = [];
+    const stop = subscribeAuthStateChange((event) => events.push(event.reason));
+    const provider = createAccessTokenProvider();
+    let release!: (response: Response) => void;
+    let calls = 0;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (url === '/auth/session') return new Response(null, { status: 401 });
+      if (++calls === 1)
+        return new Promise<Response>((resolve) => {
+          release = resolve;
+        });
+      return Response.json({ error: 'ERR_MISSING_SESSION' }, { status: 401 });
+    });
+    await fetchUserProfile();
+    const token = { accessToken: 'alice', expiresAt: Date.now() / 1000 + 600 };
+    const server = new QueryClient();
+    server.setQueryData(['token'], token);
+    hydrate(queryClient, dehydrate(server));
+    server.clear();
+    useAccessToken({ queryKey: ['token'], staleTime: Infinity });
+    const observer = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions,
+    );
+    const unsubscribe = observer.subscribe(() => {});
+    try {
+      expect(observer.getCurrentResult().data).toEqual(token);
+      const pending = provider.getAccessToken();
+      await fetchUserProfile();
+      expect(observer.getCurrentResult().data).toBeUndefined();
+      release(Response.json(token));
+      await expect(pending).rejects.toMatchObject({
+        rawError: 'ERR_AUTH_STATE_CHANGED',
+      });
+      await expect(provider.getAccessToken()).rejects.toMatchObject({
+        rawError: 'ERR_MISSING_SESSION',
+      });
+      expect(calls).toBe(2);
+      expect(events).toEqual(['logout']);
+    } finally {
+      unsubscribe();
+      provider.dispose();
+      stop();
+    }
+  });
+
   it('invalidates token-only clients on terminal 401 ERR_MISSING_SESSION and deduplicates repeated notifications', async () => {
     const now = Math.floor(Date.now() / 1000);
     const fetchMock = vi
@@ -957,6 +1005,44 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     unsubToken();
     unsubProfile();
   });
+
+  it.each(['logout', 'identity-change', 'clear'] as const)(
+    'does not reapply token initialData when React updates observer options after %s',
+    (reason) => {
+      vi.stubGlobal('fetch', async () => new Response(null, { status: 403 }));
+      const initialData = vi.fn(() => ({
+        accessToken: 'alice',
+        expiresAt: Date.now() / 1000 + 600,
+      }));
+      const render = () => {
+        useAccessToken({ initialData, staleTime: Infinity });
+        return harness.lastQueryOptions as QueryObserverOptions;
+      };
+      const first = render();
+      const observer = new QueryObserver(queryClient, first);
+      const unsubscribe = observer.subscribe(() => {});
+      expect(observer.getCurrentResult().data).toMatchObject({
+        accessToken: 'alice',
+      });
+      notifyAuthStateChange(
+        reason,
+        reason === 'identity-change' ? 'bob' : null,
+      );
+      const rerendered = render();
+      try {
+        for (const options of [first, rerendered]) {
+          observer.getOptimisticResult(
+            queryClient.defaultQueryOptions(options),
+          );
+          observer.setOptions(options);
+          expect(observer.getCurrentResult().data).toBeUndefined();
+        }
+        expect(initialData).toHaveBeenCalledTimes(1);
+      } finally {
+        unsubscribe();
+      }
+    },
+  );
 
   it('never restores previous account initialData on identity-change during a slow or failing refetch', async () => {
     const now = Math.floor(Date.now() / 1000);
