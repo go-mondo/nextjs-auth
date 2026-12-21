@@ -78,12 +78,18 @@ export type AuthVerification = Pick<
   /** Application URL to redirect to after the callback succeeds. */
   return_to?: string;
 
+  /** Replacement session slots for callbacks without prior session cookies. */
+  slots?: number;
+
   /** Epoch seconds when this login transaction expires. */
   expires_at?: number;
 };
 
 type StoredTransaction = AuthVerification & {
   expires_at: number;
+  /** Compact timestamp leaves room for slot metadata in the same byte budget. */
+  ms?: number;
+  /** Legacy transaction timestamp. */
   created_at_ms?: number;
   seq?: number;
 };
@@ -200,11 +206,12 @@ export class TransactionStore {
       state: value.state,
       ...(value.max_age !== undefined ? { max_age: value.max_age } : {}),
       ...(value.return_to !== undefined ? { return_to: value.return_to } : {}),
+      ...(value.slots !== undefined ? { slots: value.slots } : {}),
       ...(value.response_mode !== undefined
         ? { response_mode: value.response_mode }
         : {}),
       expires_at: value.expires_at ?? now + this.ttl,
-      created_at_ms: Date.now(),
+      ms: Date.now(),
       seq: ++saveSequence,
     };
 
@@ -591,7 +598,8 @@ function compareTransactionAge(
 ): number {
   return (
     a.item.expires_at - b.item.expires_at ||
-    (a.item.created_at_ms ?? 0) - (b.item.created_at_ms ?? 0) ||
+    (a.item.ms ?? a.item.created_at_ms ?? 0) -
+      (b.item.ms ?? b.item.created_at_ms ?? 0) ||
     (a.item.seq ?? 0) - (b.item.seq ?? 0)
   );
 }
@@ -603,6 +611,7 @@ function toAuthVerification(item: StoredTransaction): AuthVerification {
     state: item.state,
     max_age: item.max_age,
     return_to: item.return_to,
+    ...(item.slots !== undefined ? { slots: item.slots } : {}),
     response_mode: item.response_mode,
     expires_at: item.expires_at,
   };

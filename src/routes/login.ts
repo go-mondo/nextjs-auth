@@ -1,6 +1,7 @@
 import type { Config } from '../config/types';
 import type { MondoInstance } from '../core/instance';
 import { type HandlerErrorCause, LoginHandlerError } from '../errors/handlers';
+import type { CookieStore } from '../http/cookies';
 import {
   getAuthorizationRedirectURL,
   NO_STORE_CACHE_CONTROL,
@@ -14,9 +15,9 @@ import {
   CodeChallengeMethod,
   type OverrideAuthorizationParams,
 } from '../oauth/types';
+import { NewStatelessSessionStore } from '../session/stores/stateless-store';
 import {
   type AuthVerification,
-  type TransactionStore,
   transactionStoreFactory,
 } from '../transactions/store';
 import { redirectToErrorRoute } from './error-route';
@@ -79,7 +80,7 @@ export const loginHandlerFactory =
 
       return await handler(
         instance,
-        transactionStoreFactory(instance.config, await instance.cookies()),
+        await instance.cookies(),
         buildOptions(
           instance.config,
           options,
@@ -104,11 +105,12 @@ export const loginHandlerFactory =
 
 async function handler(
   { config }: MondoInstance,
-  transactionStore: TransactionStore,
+  cookies: CookieStore,
   options?: LoginOptions,
   requestOrigin?: string,
 ): Promise<Response> {
   const oidc = await import('openid-client');
+  const transactionStore = transactionStoreFactory(config, cookies);
 
   const returnTo = options?.returnTo || requestOrigin || config.baseURL;
 
@@ -140,6 +142,15 @@ async function handler(
     authVerification.max_age = parameters.max_age;
   }
 
+  // Cross-site form posts omit SameSite=Lax session cookies. Carry just
+  // the slot choice inside the sealed transaction, never in the redirect.
+  if (
+    authVerification.response_mode === 'form_post' ||
+    config.session.cookie.sameSite === 'strict'
+  ) {
+    const store = new NewStatelessSessionStore(config, () => cookies);
+    authVerification.slots = (await store.replacementSlots(cookies)) ?? 0;
+  }
   await transactionStore.save(authVerification);
 
   const clientConfig = await discoverOIDC(config);

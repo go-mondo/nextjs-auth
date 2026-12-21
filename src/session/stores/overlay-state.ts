@@ -1,15 +1,24 @@
 import type { Config } from '../../config/types';
+import { MAX_KEYS_PER_LINEAGE } from '../../oauth/refresh-grant-queue';
 import type { Session } from '../model';
 import { epoch } from '../utils';
 
 // Keep cookie bookkeeping off the public session and its JSON representation.
-type OverlayState = { slot: number; revision: number; grantRevision?: number };
+type OverlayState = {
+  slot: number;
+  refreshSlot: number;
+  /** Fallback captured before the browser left for a cross-site callback. */
+  loginSlots?: number;
+  revision: number;
+  grantRevision?: number;
+  rotationOnly?: boolean;
+};
 const states = new WeakMap<Session, OverlayState>();
 
 export function overlayState(session: Session): OverlayState {
   let state = states.get(session);
   if (!state) {
-    state = { slot: 0, revision: 0 };
+    state = { slot: 0, refreshSlot: 0, revision: 0 };
     states.set(session, state);
   }
   return state;
@@ -22,6 +31,8 @@ type Backup = {
   name: string;
   seal: string;
   revision: number;
+  /** Only revisions in this overlapping batch can prove a double overwrite. */
+  overlap?: { after: number; through: number };
   expiresAt: number;
 };
 const backups = new WeakMap<Config, Map<string, Backup>>();
@@ -41,6 +52,7 @@ export function rememberOverlay(
   config: Config,
   binding: string,
   entry: Backup,
+  fromRevision?: number,
 ) {
   let entries = backups.get(config);
   if (!entries) {
@@ -49,6 +61,19 @@ export function rememberOverlay(
   }
   const previous = entries.get(binding);
   if (previous && previous.revision > entry.revision) return;
+  if (fromRevision !== undefined) {
+    if (entry.revision > fromRevision + 1) {
+      entry.overlap = { after: fromRevision, through: entry.revision };
+    } else if (
+      previous?.revision === fromRevision &&
+      previous.overlap &&
+      entry.revision - previous.overlap.through < MAX_KEYS_PER_LINEAGE
+    ) {
+      // The browser can start a new grant from the first response delivered
+      // while two older responses from the same batch are still in flight.
+      entry.overlap = previous.overlap;
+    }
+  }
   entries.delete(binding);
   entries.set(binding, entry);
   if (entries.size > MAX_BACKUPS) {

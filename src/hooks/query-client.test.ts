@@ -136,9 +136,19 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     },
   );
 
-  it.each(['initialData', 'hydration'])(
+  it.each([
+    'initialData',
+    'hydration',
+    'signed-out visit then initialData',
+    'signed-out visit then both preloaded',
+  ])(
     'clears the outgoing token on the first profile change after %s',
     async (source) => {
+      if (source.startsWith('signed-out')) {
+        const { fetchUserProfile } = await import('./user');
+        vi.stubGlobal('fetch', async () => new Response(null, { status: 401 }));
+        expect(await fetchUserProfile()).toBeUndefined();
+      }
       const alice = { tnt: 'tenant', sub: 'alice' };
       const key = ['profile', source];
       if (source === 'hydration') {
@@ -151,18 +161,21 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
       const next = new Promise<Response>((resolve) => {
         resolveToken = resolve;
       });
-      const fetch = vi
-        .fn()
-        .mockResolvedValueOnce(
-          Response.json({
-            accessToken: 'alice-token',
-            expiresAt: Date.now() / 1000 + 600,
-          }),
-        )
+      const preloaded = source.endsWith('both preloaded');
+      const aliceToken = {
+        accessToken: 'alice-token',
+        expiresAt: Date.now() / 1000 + 600,
+      };
+      const fetch = vi.fn();
+      if (!preloaded) fetch.mockResolvedValueOnce(Response.json(aliceToken));
+      fetch
         .mockResolvedValueOnce(Response.json({ user: { sub: 'bob' } }))
         .mockReturnValueOnce(next);
       vi.stubGlobal('fetch', fetch);
-      useAccessToken({ staleTime: Infinity });
+      useAccessToken({
+        staleTime: Infinity,
+        initialData: preloaded ? aliceToken : undefined,
+      });
       const token = new QueryObserver(
         queryClient,
         harness.lastQueryOptions as QueryObserverOptions,
@@ -170,7 +183,7 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
       useUserProfile({
         queryKey: key,
         staleTime: Infinity,
-        initialData: source === 'initialData' ? alice : undefined,
+        initialData: source === 'hydration' ? undefined : alice,
         select: (user) => user?.sub,
       });
       const profile = new QueryObserver(
@@ -180,7 +193,7 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
       const stopToken = token.subscribe(() => {});
       const stopProfile = profile.subscribe(() => {});
       try {
-        await token.refetch();
+        if (!preloaded) await token.refetch();
         expect(profile.getCurrentResult().data).toBe('alice');
         expect(token.getCurrentResult().data).toMatchObject({
           accessToken: 'alice-token',
@@ -188,7 +201,7 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
         await profile.refetch();
         expect(profile.getCurrentResult().data).toBe('bob');
         expect(token.getCurrentResult().data).toBeUndefined();
-        expect(fetch).toHaveBeenCalledTimes(3);
+        expect(fetch).toHaveBeenCalledTimes(preloaded ? 2 : 3);
         resolveToken(
           Response.json({
             accessToken: 'bob-token',
@@ -205,6 +218,55 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
       }
     },
   );
+
+  it('clears a preloaded account when an imperative profile fetch observes the switch first', async () => {
+    const { fetchUserProfile } = await import('./user');
+    let subject: string | undefined;
+    vi.stubGlobal('fetch', async (url: string) => {
+      if (!subject) return new Response(null, { status: 401 });
+      return Response.json(
+        url === '/auth/session'
+          ? { user: { sub: subject } }
+          : {
+              accessToken: `${subject}-token`,
+              expiresAt: Date.now() / 1000 + 600,
+            },
+      );
+    });
+    expect(await fetchUserProfile()).toBeUndefined();
+    subject = 'alice';
+    useAccessToken({ enabled: false, staleTime: Infinity });
+    const token = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions,
+    );
+    useUserProfile({
+      staleTime: Infinity,
+      initialData: { tnt: 'tenant', sub: subject },
+    });
+    const profile = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions,
+    );
+    const stopToken = token.subscribe(() => {});
+    const stopProfile = profile.subscribe(() => {});
+    try {
+      await token.refetch();
+      expect(token.getCurrentResult().data).toMatchObject({
+        accessToken: 'alice-token',
+      });
+      expect(profile.getCurrentResult().data).toMatchObject({ sub: 'alice' });
+      subject = 'bob';
+      expect(await fetchUserProfile()).toMatchObject({ sub: 'bob' });
+      expect(token.getCurrentResult().data).toBeUndefined();
+      await profile.refetch();
+      expect(profile.getCurrentResult().data).toMatchObject({ sub: 'bob' });
+      expect(token.getCurrentResult().data).toBeUndefined();
+    } finally {
+      stopToken();
+      stopProfile();
+    }
+  });
 
   it('clears mounted profile and token immediately on logout without refetching the outgoing account while logout POST is pending', async () => {
     const now = Math.floor(Date.now() / 1000);

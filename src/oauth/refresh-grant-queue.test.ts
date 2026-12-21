@@ -4,6 +4,7 @@ import {
   invalidateRefreshToken,
   MAX_KEYS_PER_LINEAGE,
   MAX_LINEAGES,
+  queueAndCommitRefreshGrant,
   queueRefreshGrant,
   REFRESH_TOKEN_ROTATION_GRACE_SECONDS,
   RefreshGrantInvalidatedError,
@@ -46,6 +47,39 @@ describe('queueRefreshGrant', () => {
       2,
     );
     expect(next.revision).toBe(3);
+  });
+
+  it('orders persistence with grants and continues with the rotated token after a failed write', async () => {
+    let started!: () => void;
+    const writing = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const first = queueAndCommitRefreshGrant(
+      config,
+      'r1',
+      async () => ({ refresh_token: 'r2' }),
+      0,
+      async () => {
+        started();
+        await pending;
+        throw new Error('write failed');
+      },
+    );
+    const grant = vi.fn().mockResolvedValue({ refresh_token: 'r3' });
+    const second = queueRefreshGrant(config, 'r1', grant);
+    await writing;
+    expect(grant).not.toHaveBeenCalled();
+    finish();
+    await expect(first).rejects.toThrow('write failed');
+    await expect(second).resolves.toMatchObject({
+      refreshToken: 'r3',
+      revision: 2,
+    });
+    expect(grant).toHaveBeenCalledWith('r2');
   });
 
   it('keeps the refresh token when the server does not rotate it', async () => {

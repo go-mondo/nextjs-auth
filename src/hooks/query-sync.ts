@@ -21,9 +21,23 @@ type ClientAuthRegistry = {
   keys: Map<string, TrackedAuthQuery>;
   unsubscribeAuth?: () => void;
   unsubscribeCache?: () => void;
+  readProfile?: (subject: string) => string | undefined;
 };
 
 const registries = new WeakMap<QueryClient, ClientAuthRegistry>();
+const profileReaders = new Set<
+  NonNullable<ClientAuthRegistry['readProfile']>
+>();
+
+// Imperative fetches have no query key. Check the same raw profiles that
+// mounted observers and future remounts can still read, including hydration.
+export function differentCachedSubject(subject: string): string | undefined {
+  for (const read of profileReaders) {
+    const cached = read(subject);
+    if (cached) return cached;
+  }
+  return undefined;
+}
 
 /**
  * Resolves the canonical TanStack Query hash for a query key, honoring both
@@ -162,6 +176,22 @@ function ensureSubscribed(
   ) {
     const cache = queryClient.getQueryCache();
     if (cache && typeof cache.subscribe === 'function') {
+      registry.readProfile = (subject) => {
+        for (const tracked of registry.keys.values()) {
+          if (tracked.kind !== 'profile') continue;
+          const data = cache.get(tracked.queryHash)?.state.data;
+          if (
+            isPlainObject(data) &&
+            typeof data.sub === 'string' &&
+            data.sub &&
+            data.sub !== subject
+          ) {
+            return data.sub;
+          }
+        }
+        return undefined;
+      };
+      profileReaders.add(registry.readProfile);
       registry.unsubscribeCache = cache.subscribe((cacheEvent) => {
         if (cacheEvent.type !== 'removed') {
           return;
@@ -181,6 +211,8 @@ function ensureSubscribed(
 }
 
 function detachRegistry(registry: ClientAuthRegistry): void {
+  if (registry.readProfile) profileReaders.delete(registry.readProfile);
+  registry.readProfile = undefined;
   registry.unsubscribeAuth?.();
   registry.unsubscribeAuth = undefined;
   registry.unsubscribeCache?.();

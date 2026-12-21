@@ -66,6 +66,28 @@ describe('NewStatelessSessionStore', () => {
     });
   });
 
+  it('uses the same base cookie budget for a fresh login and a replacement after rotation', async () => {
+    const fresh = new Jar();
+    const replaced = new Jar();
+    const first = createSession();
+    await createStore(replaced).set(first);
+    if (!first.authorization) throw new Error('Expected authorization');
+    first.authorization.refreshToken = 'r1';
+    await createStore(replaced).updateAuthorization(first);
+
+    const target = createSession({
+      accessToken: 'a'.repeat(3088),
+      refreshToken: 'B-initial',
+    });
+    target.authentication = { idToken: 'i'.repeat(980) };
+    target.user = { tnt: 'tenant', sub: 'B' };
+    await createStore(fresh).set(target);
+    await createStore(replaced).set(target);
+    const bytes = cookiePairsHeaderBytes(fresh.getAll());
+    expect(bytes).toBeLessThanOrEqual(SESSION_COOKIE_HEADER_LIMIT_BYTES);
+    expect(cookiePairsHeaderBytes(replaced.getAll())).toBe(bytes);
+  });
+
   it('returns undefined without the session cookie', async () => {
     const jar = new Jar();
     await createStore(jar).set(createSession());
@@ -311,45 +333,57 @@ describe('NewStatelessSessionStore', () => {
     }
   });
 
-  it('preserves B’s own rotation and idle deadline when A’s updates land last', async () => {
-    vi.useFakeTimers();
-    try {
-      const config = createTestConfig({ session: { idleDuration: 60 } });
-      const store = (jar: Jar) =>
-        new NewStatelessSessionStore(config, () => jar);
-      const browser = new Jar();
-      await store(browser).set(createSession({ refreshToken: 'A' }));
-      const late = browser.clone();
-      const update = async (jar: Jar, token: string) => {
-        const session = await store(jar).touch();
-        if (!session?.authorization) throw new Error('Missing session');
-        session.authorization = {
-          ...session.authorization,
-          accessToken: token,
-          refreshToken: token,
+  it.each([0, 1, 2])(
+    'preserves B’s rotation and idle deadline after %i visible A rotations and one late A response',
+    async (prior) => {
+      vi.useFakeTimers();
+      try {
+        const config = createTestConfig({ session: { idleDuration: 60 } });
+        const store = (jar: Jar) =>
+          new NewStatelessSessionStore(config, () => jar);
+        const browser = new Jar();
+        await store(browser).set(createSession({ refreshToken: 'A' }));
+        const update = async (jar: Jar, token: string) => {
+          const session = await store(jar).touch();
+          if (!session?.authorization) throw new Error('Missing session');
+          session.authorization = {
+            ...session.authorization,
+            accessToken: token,
+            refreshToken: token,
+          };
+          await store(jar).updateAuthorization(session);
         };
-        await store(jar).updateAuthorization(session);
-      };
-      await update(late, 'rotated-A');
-      vi.advanceTimersByTime(2000);
-      await store(browser).set(createSession({ refreshToken: 'B' }));
-      vi.advanceTimersByTime(40000);
-      await update(browser, 'rotated-B');
-      for (const w of late.writes) browser.set(w.name, w.value, w.options);
-      expect(browser.names()).toHaveLength(7);
-      vi.advanceTimersByTime(22000);
-      await expect(store(browser).get()).resolves.toMatchObject({
-        authorization: { accessToken: 'rotated-B', refreshToken: 'rotated-B' },
-      });
-      await store(browser).touch();
-      // A partial response cannot safely clear a slot reused by another request.
-      expect(browser.names()).toHaveLength(7);
-      await store(browser).delete();
-      expect(browser.names()).toEqual([]);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
+        for (let n = 0; n < prior; n++) await update(browser, `A-${n}`);
+        const late = browser.clone();
+        await update(late, 'rotated-A');
+        vi.advanceTimersByTime(2000);
+        await store(browser).set(createSession({ refreshToken: 'B' }));
+        vi.advanceTimersByTime(40000);
+        await update(browser, 'rotated-B');
+        for (const w of late.writes) browser.set(w.name, w.value, w.options);
+        expect(browser.names()).toHaveLength(7);
+        vi.advanceTimersByTime(22000);
+        // Verify the cookies on their own, without the original worker's backup.
+        const cold = new NewStatelessSessionStore(
+          createTestConfig({ session: { idleDuration: 60 } }),
+          () => browser,
+        );
+        await expect(cold.get()).resolves.toMatchObject({
+          authorization: {
+            accessToken: 'rotated-B',
+            refreshToken: 'rotated-B',
+          },
+        });
+        await store(browser).touch();
+        // A partial response cannot safely clear a slot reused by another request.
+        expect(browser.names()).toHaveLength(7);
+        await store(browser).delete();
+        expect(browser.names()).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it('keeps a large sign-in token when a resource grant only rotates the refresh token', async () => {
     const jar = new Jar();

@@ -73,6 +73,12 @@ type RefreshTokenLineage = {
 
 type RefreshGrantQueue = Map<string, RefreshTokenLineage>;
 
+export type RefreshGrant<Tokens> = {
+  tokens: Tokens;
+  refreshToken: string;
+  revision: number;
+};
+
 const queues = new WeakMap<Config, RefreshGrantQueue>();
 
 /**
@@ -104,7 +110,32 @@ export async function queueRefreshGrant<
   refreshToken: string,
   grant: (refreshToken: string) => Promise<Tokens>,
   storedRevision = 0,
-): Promise<{ tokens: Tokens; refreshToken: string; revision: number }> {
+): Promise<RefreshGrant<Tokens>> {
+  return queueAndCommitRefreshGrant(
+    config,
+    refreshToken,
+    grant,
+    storedRevision,
+    async (result) => result,
+  );
+}
+
+/**
+ * Keep session persistence in grant order. A later resource grant needs the
+ * previous default authorization even if both requests arrived with the same
+ * cookies. Advance the lineage before commit so a failed write cannot cause
+ * the next caller to reuse a spent refresh token.
+ */
+export async function queueAndCommitRefreshGrant<
+  Tokens extends { refresh_token?: string },
+  Result,
+>(
+  config: Config,
+  refreshToken: string,
+  grant: (refreshToken: string) => Promise<Tokens>,
+  storedRevision: number,
+  commit: (result: RefreshGrant<Tokens>) => Promise<Result>,
+): Promise<Result> {
   const queue = getQueue(config);
   let lineage = queue.get(refreshToken);
 
@@ -154,14 +185,20 @@ export async function queueRefreshGrant<
 
       activeLineage.revision =
         Math.max(activeLineage.revision, storedRevision) + 1;
-      return { tokens, refreshToken: next, revision: activeLineage.revision };
+      const committed = await commit({
+        tokens,
+        refreshToken: next,
+        revision: activeLineage.revision,
+      });
+      if (activeLineage.invalidated) throw new RefreshGrantInvalidatedError();
+      return committed;
     } finally {
       activeLineage.inFlight = Math.max(0, activeLineage.inFlight - 1);
     }
   });
 
   const latest = result.then(
-    ({ refreshToken: next }) => next,
+    () => activeLineage.currentToken,
     () => activeLineage.currentToken,
   );
   activeLineage.latest = latest;

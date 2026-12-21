@@ -7,9 +7,14 @@ import type { Claims, SessionAuthorization } from '../session/types';
 import { epoch, isTokenExpired, resolveTokenExpiresAt } from '../session/utils';
 import { discoverOIDC } from './oidc';
 import {
-  queueRefreshGrant,
+  queueAndCommitRefreshGrant,
+  type RefreshGrant,
   RefreshGrantInvalidatedError,
 } from './refresh-grant-queue';
+
+type ProviderGrant = RefreshGrant<
+  Awaited<ReturnType<typeof import('openid-client').refreshTokenGrant>>
+>;
 
 export type AccessTokenResult = {
   /** Bearer token value returned by the identity provider. */
@@ -131,14 +136,40 @@ async function refreshAccessToken<UserClaims extends Claims>(
     );
   }
 
-  const state = overlayState(session);
-  const { tokens, refreshToken, revision } = await runRefreshGrant(
+  return runRefreshGrant(
     instance,
     authorization.refreshToken,
     options,
-    state.revision,
+    overlayState(session).revision,
+    (result) =>
+      commitRefreshGrant(instance, session, authorization, options, result),
   );
+}
+
+async function commitRefreshGrant<UserClaims extends Claims>(
+  instance: MondoInstance,
+  session: Session<UserClaims>,
+  authorization: SessionAuthorization,
+  options: GetAccessTokenOptions,
+  { tokens, refreshToken, revision }: ProviderGrant,
+): Promise<AccessTokenResult> {
+  if (!tokens.access_token) {
+    throw new AccessTokenError(
+      AccessTokenErrorCode.FAILED_REFRESH_GRANT,
+      'The refresh grant did not return an access token.',
+    );
+  }
+  const state = overlayState(session);
   state.grantRevision = revision;
+  const persistRotation = async () => {
+    if (refreshToken !== authorization.refreshToken) {
+      state.rotationOnly = true;
+      await persistAuthorization(instance, session, {
+        ...authorization,
+        refreshToken,
+      });
+    }
+  };
 
   const now = epoch();
   const grantedScope =
@@ -160,12 +191,7 @@ async function refreshAccessToken<UserClaims extends Claims>(
   // before returning or overwriting a valid session token, while preserving
   // any legitimate refresh-token rotation.
   if (isTokenExpired(refreshedAuthorization.expiresAt, 0, now)) {
-    if (refreshToken !== authorization.refreshToken) {
-      await persistAuthorization(instance, session, {
-        ...authorization,
-        refreshToken,
-      });
-    }
+    await persistRotation();
 
     throw new AccessTokenError(
       AccessTokenErrorCode.FAILED_REFRESH_GRANT,
@@ -177,12 +203,7 @@ async function refreshAccessToken<UserClaims extends Claims>(
   // Always persist a legitimate refresh-token rotation first so the session
   // does not lose its active refresh token.
   if (!hasScopes(grantedScope, options.scopes)) {
-    if (refreshToken !== authorization.refreshToken) {
-      await persistAuthorization(instance, session, {
-        ...authorization,
-        refreshToken,
-      });
-    }
+    await persistRotation();
 
     throw new AccessTokenError(
       AccessTokenErrorCode.INSUFFICIENT_SCOPE,
@@ -193,12 +214,7 @@ async function refreshAccessToken<UserClaims extends Claims>(
   if (options.resource !== undefined) {
     // Resource tokens are not stored: the single authorization cookie keeps
     // the sign-in token. Only a rotated refresh token must be persisted.
-    if (refreshToken !== authorization.refreshToken) {
-      await persistAuthorization(instance, session, {
-        ...authorization,
-        refreshToken,
-      });
-    }
+    await persistRotation();
 
     return {
       ...toAccessTokenResult(refreshedAuthorization),
@@ -216,11 +232,12 @@ async function runRefreshGrant(
   storedRefreshToken: string,
   options: GetAccessTokenOptions,
   storedRevision: number,
+  commit: (result: ProviderGrant) => Promise<AccessTokenResult>,
 ) {
   const oidc = await loadOpenIdClient();
 
   try {
-    const result = await queueRefreshGrant(
+    return await queueAndCommitRefreshGrant(
       instance.config,
       storedRefreshToken,
       async (refreshToken) =>
@@ -230,20 +247,8 @@ async function runRefreshGrant(
           getRefreshParameters(options),
         ),
       storedRevision,
+      commit,
     );
-
-    const accessToken = result.tokens.access_token;
-    if (!accessToken) {
-      throw new AccessTokenError(
-        AccessTokenErrorCode.FAILED_REFRESH_GRANT,
-        'The refresh grant did not return an access token.',
-      );
-    }
-
-    return {
-      ...result,
-      tokens: { ...result.tokens, access_token: accessToken },
-    };
   } catch (error) {
     if (error instanceof AccessTokenError) {
       throw error;

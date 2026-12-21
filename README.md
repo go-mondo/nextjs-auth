@@ -714,7 +714,10 @@ or a switch to another worker can require a fresh sign-in.
 When using `authorization.response_mode: 'form_post'`, browsers send a
 cross-site `POST` from the identity provider to `/auth/callback`, so set
 `transaction.cookie.sameSite: 'none'` (with `secure: true`) for the
-verification cookie. Verify cookie delivery for both `query` and `form_post`
+verification cookie. The SDK saves the replacement slot numbers in that
+sealed cookie so the callback can avoid a pending update from the previous
+login even when the browser omits the previous session cookies.
+Verify cookie delivery for both `query` and `form_post`
 modes in your target browsers before shipping.
 
 A browser keeps cookies of at most 4,096 bytes. A base session part whose seal

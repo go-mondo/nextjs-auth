@@ -360,6 +360,12 @@ export function trackUserSubject(
     return;
   }
 
+  // A cached profile can predate the most recent imperative observation.
+  if (previousSubject && previousSubject !== normalized) {
+    notifyAuthStateChange('identity-change', normalized, source);
+    return;
+  }
+
   if (refreshFailureLatched || missingSessionLatched) {
     if (observedSignedOutSinceLatch) {
       refreshFailureLatched = false;
@@ -390,21 +396,11 @@ export function trackUserSubject(
     return;
   }
 
-  if (lastTrackedSubject === undefined && previousSubject) {
-    lastTrackedSubject = previousSubject;
-  }
-  if (lastTrackedSubject === undefined || lastTrackedSubject === null) {
-    lastTrackedSubject = normalized;
-    return;
-  }
-
-  if (lastTrackedSubject !== normalized) {
-    lastTrackedSubject = normalized;
-    notifyAuthStateChange('identity-change', normalized, source);
-    return;
-  }
-
+  const previous = lastTrackedSubject;
   lastTrackedSubject = normalized;
+  if (previous && previous !== normalized) {
+    notifyAuthStateChange('identity-change', normalized, source);
+  }
 }
 
 /**

@@ -16,6 +16,7 @@ import {
 } from '../http/url';
 import { discoverOIDC } from '../oauth/oidc';
 import { decodeJwt, fromTokenEndpointResponse } from '../session/model';
+import { overlayState } from '../session/stores/overlay-state';
 import { sessionStoreFactory } from '../session/stores/stateless-store';
 import type { SessionStoreInterface } from '../session/stores/types';
 import type { Claims, IdTokenClaims } from '../session/types';
@@ -288,6 +289,9 @@ async function handler<UserClaims extends Claims>(
   }
 
   const session = fromTokenEndpointResponse<UserClaims>(tokens);
+  if (authVerification.slots !== undefined) {
+    overlayState(session).loginSlots = authVerification.slots;
+  }
   await sessionStore.set(session);
 
   return redirect(authVerification.return_to || config.baseURL, 303);

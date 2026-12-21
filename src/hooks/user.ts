@@ -17,7 +17,11 @@ import {
   subscribeAuthStateChange,
   trackUserSubject,
 } from './auth-sync';
-import { registerAuthQuery, resolveQueryHash } from './query-sync';
+import {
+  differentCachedSubject,
+  registerAuthQuery,
+  resolveQueryHash,
+} from './query-sync';
 
 /**
  * JSON shapes accepted from the mounted session route.
@@ -157,7 +161,11 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
 
     if (profile) {
       clearLogoutPending();
-      trackUserSubject(subject, source, previousSubject);
+      trackUserSubject(
+        subject,
+        source,
+        (subject && differentCachedSubject(subject)) || previousSubject,
+      );
     } else {
       // Explicit signed-out JSON responses (e.g. `{ user: null }`) confirm no
       // session is active and clear cached tokens even before a profile loads.
