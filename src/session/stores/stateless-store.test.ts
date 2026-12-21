@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { getSecrets } from '../../crypto/secrets';
 import { type CookieStore, HttpCookieStore } from '../../http/cookies';
 import { createTestConfig, testSecret } from '../../test-utils';
+import { transactionStoreFactory } from '../../transactions/store';
 import { fromTokenEndpointResponse, Session, toPublicSession } from '../model';
 import { epoch } from '../utils';
 import {
@@ -206,9 +207,7 @@ describe('NewStatelessSessionStore', () => {
 
     await store.touch();
 
-    expect(jar.writes.map((w) => w.name)).toEqual([
-      expect.stringMatching(/^__Host-Mondo\.Touch\.[A-Za-z0-9_-]{22}$/),
-    ]);
+    expect(jar.writes.map((w) => w.name)).toEqual([`${NAMES.touch}.0`]);
     await expect(store.get()).resolves.toMatchObject({
       authorization: { refreshToken: 'r1' },
     });
@@ -230,9 +229,7 @@ describe('NewStatelessSessionStore', () => {
     };
     await store.updateAuthorization(session);
 
-    expect(jar.writes.map((w) => w.name)).toEqual([
-      expect.stringMatching(/^__Host-Mondo\.Refresh\.[A-Za-z0-9_-]{22}$/),
-    ]);
+    expect(jar.writes.map((w) => w.name)).toEqual([`${NAMES.refresh}.0`]);
     await expect(store.get()).resolves.toMatchObject({
       authorization: { refreshToken: 'r2' },
     });
@@ -345,7 +342,8 @@ describe('NewStatelessSessionStore', () => {
         authorization: { accessToken: 'rotated-B', refreshToken: 'rotated-B' },
       });
       await store(browser).touch();
-      expect(browser.names()).toHaveLength(5);
+      // A partial response cannot safely clear a slot reused by another request.
+      expect(browser.names()).toHaveLength(7);
       await store(browser).delete();
       expect(browser.names()).toEqual([]);
     } finally {
@@ -483,7 +481,7 @@ describe('NewStatelessSessionStore', () => {
     expect(oversizedBaseJar.writes).toEqual([]);
 
     // Replacement base login B near the 7 KiB cap (<= 7,168 B).
-    const callbackJarB = new Jar();
+    const callbackJarB = jarA.clone();
     const sessionB = createSession({ accessToken: 'b'.repeat(4000) });
     sessionB.user = { tnt: 'tenant', sub: 'user_b' };
     await new NewStatelessSessionStore(config, () => callbackJarB).set(
@@ -520,6 +518,79 @@ describe('NewStatelessSessionStore', () => {
       user: { sub: 'user_b' },
       authorization: { refreshToken: 'B'.repeat(100) },
     });
+  });
+
+  it('bounds four generations of reordered updates and recovers the current login after slot reuse', async () => {
+    const config = createTestConfig();
+    const browser = new Jar();
+    const store = (jar: Jar) => new NewStatelessSessionStore(config, () => jar);
+    const delayed: Jar[] = [];
+    for (const sub of ['A', 'B', 'C', 'D']) {
+      const login = createSession({ accessToken: 'a'.repeat(3000) });
+      login.user.sub = sub;
+      login.authentication = { idToken: 'i'.repeat(980) };
+      await store(browser).set(login);
+      const response = browser.clone();
+      const session = await store(response).touch();
+      if (!session?.authorization) throw new Error('Expected a valid login');
+      session.authorization.accessToken = sub.repeat(580);
+      session.authorization.refreshToken = sub.repeat(100);
+      await store(response).updateAuthorization(session);
+      delayed.push(response);
+    }
+    const transactions = transactionStoreFactory(config, browser);
+    for (const state of ['a', 'b', 'c']) {
+      await transactions.save({
+        state: state.repeat(43),
+        nonce: 'n'.repeat(43),
+        code_verifier: 'v'.repeat(43),
+        return_to: `https://app.example.com/search?filter=${'a'.repeat(220)}`,
+      });
+    }
+    for (const response of delayed.reverse()) {
+      for (const w of response.writes) browser.set(w.name, w.value, w.options);
+      expect(cookiePairsHeaderBytes(browser.getAll())).toBeLessThanOrEqual(
+        AUTH_COOKIE_HEADER_LIMIT_BYTES,
+      );
+      await expect(store(browser).get()).resolves.toMatchObject({
+        user: { sub: 'D' },
+        authorization: {
+          accessToken: 'D'.repeat(580),
+          refreshToken: 'D'.repeat(100),
+        },
+      });
+    }
+    expect(
+      browser.names().filter((name) => /\.(Refresh|Touch)\./.test(name)),
+    ).toHaveLength(4);
+    await store(browser).delete();
+    expect(browser.names()).toHaveLength(3);
+  });
+
+  it('never recovers a sealed update from memory for a missing slot or after logout', async () => {
+    const config = createTestConfig();
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+    const session = createSession({ refreshToken: 'initial' });
+    await store.set(session);
+    if (!session.authorization) throw new Error('Expected authorization');
+    session.authorization.refreshToken = 'one';
+    await store.updateAuthorization(session);
+    const old = jar.clone();
+    for (const refreshToken of ['two', 'three']) {
+      session.authorization.refreshToken = refreshToken;
+      await store.updateAuthorization(session);
+    }
+    const replay = new NewStatelessSessionStore(config, () => old);
+    expect((await replay.get())?.authorization?.refreshToken).toBe('one');
+    const second = jar.get(`${NAMES.refresh}.1`);
+    if (!second) throw new Error('Expected second rotation');
+    old.set(second.name, second.value);
+    expect((await replay.get())?.authorization?.refreshToken).toBe('three');
+    jar.remove(`${NAMES.refresh}.0`);
+    expect((await store.get())?.authorization?.refreshToken).toBe('two');
+    await store.delete();
+    expect((await replay.get())?.authorization?.refreshToken).toBe('two');
   });
 
   it('rejects invalid cookie chunk sizes before splitting', async () => {

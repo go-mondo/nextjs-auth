@@ -52,18 +52,20 @@ export const REFRESH_COOKIE_HEADER_LIMIT_BYTES = 1406;
 export const TRANSACTION_COOKIE_HEADER_LIMIT_BYTES =
   AUTH_COOKIE_HEADER_LIMIT_BYTES -
   SESSION_COOKIE_HEADER_LIMIT_BYTES -
-  // Allow the current login and a late response from its predecessor.
+  // Two fixed slots per type plus the separators between cookie groups.
   2 * (TOUCH_COOKIE_HEADER_LIMIT_BYTES + REFRESH_COOKIE_HEADER_LIMIT_BYTES) -
   10;
 
-/** Only enumerate this SDK's per-login overlays, never similarly named app cookies. */
+/** Include the previous per-login format for cleanup during upgrades. */
 export function sessionOverlays(cookies: CookieStore, prefix: string) {
   const root = `${prefix}.`;
   return (cookies.getAll?.() ?? []).filter(
     ({ name, value }) =>
       value &&
       name.startsWith(root) &&
-      /^(Touch|Refresh)\.[A-Za-z0-9_-]{22}$/.test(name.slice(root.length)),
+      /^(Touch|Refresh)\.(?:[01]|[A-Za-z0-9_-]{22})$/.test(
+        name.slice(root.length),
+      ),
   );
 }
 
@@ -124,6 +126,10 @@ export class SealedCookies {
     if (!seal) {
       return undefined;
     }
+    return this.unseal<T>(seal);
+  }
+
+  async unseal<T>(seal: string): Promise<T | undefined> {
     const { data } = await unsealData<{ data?: T }>(seal, {
       password: this.unsealSecrets,
       ttl: this.ttl,

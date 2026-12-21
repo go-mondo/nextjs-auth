@@ -44,8 +44,6 @@ const SESSION_COOKIE_PARTS = [
   'Session',
   'Authorization',
   'Authentication',
-  'Touch',
-  'Refresh',
 ] as const;
 
 /**

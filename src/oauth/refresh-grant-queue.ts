@@ -55,6 +55,9 @@ type RefreshTokenLineage = {
   /** Most recent settled refresh token, updated immediately on rotation. */
   currentToken: string;
 
+  /** Monotonic grant order, seeded by the revision in the request cookies. */
+  revision: number;
+
   /** Bounded FIFO list of refresh tokens in this lineage pointing here. */
   keys: string[];
 
@@ -91,7 +94,8 @@ const queues = new WeakMap<Config, RefreshGrantQueue>();
  * @param config - Auth client instance that owns the queue.
  * @param refreshToken - Refresh token stored in the caller's session.
  * @param grant - Performs the refresh grant with the token to use.
- * @returns The grant's tokens and the refresh token to persist.
+ * @param storedRevision - Latest grant revision in the caller's sealed session.
+ * @returns The grant's tokens, refresh token and revision to persist.
  */
 export async function queueRefreshGrant<
   Tokens extends { refresh_token?: string },
@@ -99,7 +103,8 @@ export async function queueRefreshGrant<
   config: Config,
   refreshToken: string,
   grant: (refreshToken: string) => Promise<Tokens>,
-): Promise<{ tokens: Tokens; refreshToken: string }> {
+  storedRevision = 0,
+): Promise<{ tokens: Tokens; refreshToken: string; revision: number }> {
   const queue = getQueue(config);
   let lineage = queue.get(refreshToken);
 
@@ -108,6 +113,7 @@ export async function queueRefreshGrant<
     lineage = {
       latest: Promise.resolve(refreshToken),
       currentToken: refreshToken,
+      revision: storedRevision,
       keys: [refreshToken],
       inFlight: 0,
       invalidated: false,
@@ -146,7 +152,9 @@ export async function queueRefreshGrant<
       activeLineage.currentToken = next;
       addLineageKey(queue, activeLineage, next);
 
-      return { tokens, refreshToken: next };
+      activeLineage.revision =
+        Math.max(activeLineage.revision, storedRevision) + 1;
+      return { tokens, refreshToken: next, revision: activeLineage.revision };
     } finally {
       activeLineage.inFlight = Math.max(0, activeLineage.inFlight - 1);
     }
@@ -192,6 +200,7 @@ export async function invalidateRefreshToken(
       const tombstone: RefreshTokenLineage = {
         latest: Promise.resolve(refreshToken),
         currentToken: refreshToken,
+        revision: 0,
         keys: [refreshToken],
         inFlight: 0,
         invalidated: true,

@@ -35,6 +35,17 @@ describe('queueRefreshGrant', () => {
 
     expect(grant.mock.calls.map(([token]) => token)).toEqual(['r1', 'r2']);
     expect(results.map((result) => result.refreshToken)).toEqual(['r2', 'r3']);
+    expect(results.map((result) => result.revision)).toEqual([1, 2]);
+    await vi.advanceTimersByTimeAsync(
+      REFRESH_TOKEN_ROTATION_GRACE_SECONDS * 1000,
+    );
+    const next = await queueRefreshGrant(
+      config,
+      'r3',
+      async () => ({ refresh_token: 'r4' }),
+      2,
+    );
+    expect(next.revision).toBe(3);
   });
 
   it('keeps the refresh token when the server does not rotate it', async () => {
@@ -43,6 +54,7 @@ describe('queueRefreshGrant', () => {
     await expect(queueRefreshGrant(config, 'r1', grant)).resolves.toEqual({
       tokens: {},
       refreshToken: 'r1',
+      revision: 1,
     });
   });
 
@@ -160,7 +172,7 @@ describe('queueRefreshGrant', () => {
     );
     await expect(
       queueRefreshGrant(config, 'r2-rotated', async () => ({})),
-    ).resolves.toEqual({ tokens: {}, refreshToken: 'r2-rotated' });
+    ).resolves.toEqual({ tokens: {}, refreshToken: 'r2-rotated', revision: 1 });
   });
 
   it('evicts settled lineages at capacity without evicting an in-flight grant, and applies backpressure when all slots are busy', async () => {

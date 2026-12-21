@@ -3,7 +3,10 @@ import {
   AUTH_SYNC_CHANNEL_NAME,
   AUTH_SYNC_STORAGE_KEY,
   type AuthStateChangeEvent,
+  isLogoutPending,
   notifyAuthStateChange,
+  onLogoutFormSubmit,
+  reportMissingSession,
   resetTrackedUserSubject,
   subscribeAuthStateChange,
   trackUserSubject,
@@ -135,6 +138,41 @@ describe('auth-sync cross-tab invalidation', () => {
 
     unsubscribe();
     expect(storageHandlers).toHaveLength(0);
+  });
+
+  it('confirms pending logout to peers once without repeating the local notification', async () => {
+    vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
+    const peer = new MockBroadcastChannel(AUTH_SYNC_CHANNEL_NAME);
+    const messages: unknown[] = [];
+    peer.onmessage = ({ data }) => messages.push(data);
+    const local = vi.fn();
+    const off = subscribeAuthStateChange(local);
+    try {
+      trackUserSubject('alice');
+      onLogoutFormSubmit();
+      reportMissingSession();
+      reportMissingSession();
+      expect(local).toHaveBeenCalledTimes(1);
+      expect(messages).toHaveLength(2);
+      expect(messages[1]).toMatchObject({
+        pending: false,
+        sessionMissing: true,
+      });
+      resetTrackedUserSubject();
+      trackUserSubject('alice');
+      peer.postMessage(messages[0]);
+      expect(isLogoutPending()).toBe(true);
+      peer.postMessage(messages[1]);
+      expect(isLogoutPending()).toBe(false);
+      const { fetchUserProfile } = await import('./user');
+      vi.stubGlobal('fetch', async () =>
+        Response.json({ user: { sub: 'alice' } }),
+      );
+      expect(await fetchUserProfile()).toMatchObject({ sub: 'alice' });
+    } finally {
+      off();
+      peer.close();
+    }
   });
 
   it('rearms a second sign-out after a remote missing session and same-user login', async () => {

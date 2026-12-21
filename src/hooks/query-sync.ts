@@ -166,7 +166,15 @@ function ensureSubscribed(
         if (cacheEvent.type !== 'removed') {
           return;
         }
-        forgetUnmountedQuery(registry, cacheEvent.query.queryHash);
+        const { query } = cacheEvent;
+        const tracked = registry.keys.get(query.queryHash);
+        // Removal detaches the query from the cache, but mounted observers
+        // continue to read its state until a render or refetch replaces it.
+        if (tracked && query.getObserversCount() > 0) {
+          if (tracked.kind === 'profile') query.setData(null);
+          else clearTokenQueryState(query);
+        }
+        forgetUnmountedQuery(registry, query.queryHash);
       });
     }
   }

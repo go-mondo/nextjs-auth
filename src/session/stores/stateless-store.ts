@@ -12,6 +12,12 @@ import type {
 } from '../types';
 import { AbstractSessionStore } from './abstract-store';
 import {
+  forgetOverlay,
+  getBackup,
+  overlayState,
+  rememberOverlay,
+} from './overlay-state';
+import {
   AUTH_COOKIE_HEADER_LIMIT_BYTES,
   cookieHeaderBytes,
   cookiePairsHeaderBytes,
@@ -52,7 +58,7 @@ type StoredTouchOverlay = [updatedAt: number, expiresAt: number];
 // reuse the original access token if this grant left it unchanged.
 type Rotation = { token: string; reuseBase?: true };
 type StoredRefreshOverlay = SessionAuthorization | Rotation;
-type Overlay<T> = { b: string; d: T };
+type Overlay<T> = { b: string; d: T; revision?: number };
 
 type SealedPartEnvelope<T> = {
   v: 1;
@@ -61,6 +67,7 @@ type SealedPartEnvelope<T> = {
   iss: string;
   cid: string;
   parts?: ExpectedParts;
+  slot?: number;
   data: T;
 };
 
@@ -79,8 +86,8 @@ export function sessionStoreFactory<UserClaims extends Claims>(
 
 /**
  * Stateless session store backed by three base sealed cookies (`Session`,
- * `Authorization`, `Authentication`) plus two `sid`-bound overlay cookies
- * (`Touch` and `Refresh`) for partial updates.
+ * `Authorization`, `Authentication`) plus two fixed slots for each type
+ * of `sid`-bound update (`Touch` and `Refresh`).
  *
  * Isolating `_touch()` and `updateAuthorization()` into `sid`-bound overlays
  * prevents a delayed touch or token refresh from a prior login from overwriting
@@ -174,10 +181,12 @@ export class NewStatelessSessionStore<
       return undefined;
     }
 
-    const [touch, refresh] = await Promise.all([
+    const [touchOverlay, refreshOverlay] = await Promise.all([
       this.readOverlay<StoredTouchOverlay>(cookies, 'Touch', sid),
       this.readOverlay<StoredRefreshOverlay>(cookies, 'Refresh', sid),
     ]);
+    const touch = touchOverlay?.d;
+    const refresh = refreshOverlay?.d;
     let { updatedAt, expiresAt } = sessionEnv.data;
     if (touch && touch[0] >= updatedAt) {
       [updatedAt, expiresAt] = touch;
@@ -192,7 +201,7 @@ export class NewStatelessSessionStore<
       }
     }
 
-    return new Session({
+    const session = new Session({
       ...sessionEnv.data,
       updatedAt,
       expiresAt,
@@ -200,6 +209,10 @@ export class NewStatelessSessionStore<
       authentication,
       sid,
     });
+    const state = overlayState(session);
+    state.slot = sessionEnv.slot ?? 0;
+    state.revision = refreshOverlay?.revision ?? 0;
+    return session;
   }
 
   async _set(payload: Session<UserClaims>): Promise<void> {
@@ -207,6 +220,12 @@ export class NewStatelessSessionStore<
     const cookies = await this.cookieStore();
     const sid = payload.sid || randomUUID();
     payload.sid = sid;
+    // Begin a replacement login in the other slot, even if no update for
+    // the previous login has reached the browser yet.
+    const previous = await this.currentEnvelope(cookies);
+    const state = overlayState(payload);
+    state.slot = previous && (previous.slot ?? 0) === 0 ? 1 : 0;
+    state.revision = 0;
 
     const {
       user,
@@ -237,7 +256,10 @@ export class NewStatelessSessionStore<
       this.sealed.plan(
         cookies,
         this.name('Session'),
-        this.wrap('Session', sid, sessionData, partsMeta),
+        {
+          ...this.wrap('Session', sid, sessionData, partsMeta),
+          slot: state.slot,
+        },
         { clearUnseenPieces: true },
       ),
       authorization
@@ -270,25 +292,45 @@ export class NewStatelessSessionStore<
     this.assertBaseSessionBudget(cookies, baseWrites);
     // Reject an unusable configuration before replacing a working session.
     if (this.config.session.idleDuration !== false) {
-      await this.planOverlay(cookies, 'Touch', sid, [updatedAt, expiresAt]);
+      await this.planOverlay(cookies, 'Touch', sid, state.slot, [
+        updatedAt,
+        expiresAt,
+      ]);
     }
     if (authorization?.refreshToken) {
-      await this.planOverlay(cookies, 'Refresh', sid, {
-        token: authorization.refreshToken,
-        reuseBase: true,
-      });
+      await this.planOverlay(
+        cookies,
+        'Refresh',
+        sid,
+        state.slot,
+        {
+          token: authorization.refreshToken,
+          reuseBase: true,
+        },
+        Number.MAX_SAFE_INTEGER,
+      );
     }
-    this.write(cookies, [...baseWrites, ...this.staleOverlays(cookies)]);
+    this.write(cookies, [...baseWrites, ...this.clearOverlays(cookies)]);
   }
 
   protected override async _touch(payload: Session<UserClaims>): Promise<void> {
     if (!payload.sid) return this._set(payload);
     const cookies = await this.cookieStore();
-    const writes = await this.planOverlay(cookies, 'Touch', payload.sid, [
+    const writes = await this.planOverlay(
+      cookies,
+      'Touch',
+      payload.sid,
+      overlayState(payload).slot,
+      [payload.updatedAt, payload.expiresAt],
+    );
+    this.writeOverlay(
+      cookies,
+      'Touch',
+      payload.sid,
+      writes,
       payload.updatedAt,
-      payload.expiresAt,
-    ]);
-    this.writeOverlay(cookies, 'Touch', payload.sid, writes);
+      payload.issuedAt,
+    );
   }
 
   async updateAuthorization(payload: Session<UserClaims>): Promise<void> {
@@ -300,29 +342,55 @@ export class NewStatelessSessionStore<
     ) {
       return this.set(payload);
     }
+    const state = overlayState(payload);
+    const revision = state.grantRevision ?? state.revision + 1;
+    const slot = (state.slot + revision - 1) % 2;
     const writes = await this.planOverlay(
       cookies,
       'Refresh',
       payload.sid,
+      slot,
       payload.authorization,
+      revision,
     );
-    this.writeOverlay(cookies, 'Refresh', payload.sid, writes);
+    this.writeOverlay(
+      cookies,
+      'Refresh',
+      payload.sid,
+      writes,
+      revision,
+      payload.issuedAt,
+    );
+    state.revision = revision;
+    state.grantRevision = undefined;
   }
 
   async _delete(): Promise<void> {
     const cookies = await this.cookieStore();
+    const current = await this.currentEnvelope(cookies);
+    if (current) {
+      for (const type of OVERLAY_COOKIE_TYPES) {
+        forgetOverlay(this.config, this.overlayBinding(type, current.sid));
+      }
+    }
     this.write(cookies, [
       ...BASE_COOKIE_TYPES.flatMap((type) =>
         this.sealed.clear(cookies, this.name(type)),
       ),
-      ...this.staleOverlays(cookies),
+      ...this.clearOverlays(cookies),
     ]);
   }
 
-  // Bind the cookie name and sealed value to this exact login and purpose.
-  // A late Set-Cookie for a different sid cannot overwrite the current update.
-  private overlayKey(type: OverlayCookieType, sid: string) {
-    const binding = createHash('sha256')
+  private async currentEnvelope(cookies: CookieStore) {
+    // A malformed outgoing session must not prevent login or logout.
+    const current = await this.sealed
+      .read<SealedPartEnvelope<unknown>>(cookies, this.name('Session'))
+      .catch(() => undefined);
+    return this.isValidEnvelope(current, 'Session') ? current : undefined;
+  }
+
+  private overlayBinding(type: OverlayCookieType, sid: string) {
+    return createHash('sha256')
       .update(
         JSON.stringify([
           this.config.issuerBaseURL,
@@ -332,32 +400,78 @@ export class NewStatelessSessionStore<
         ]),
       )
       .digest('base64url');
-    return { name: `${this.name(type)}.${binding.slice(0, 22)}`, binding };
   }
 
   private async readOverlay<T>(
     cookies: CookieStore,
     type: OverlayCookieType,
     sid: string,
-  ): Promise<T | undefined> {
-    const { name, binding } = this.overlayKey(type, sid);
-    const overlay = await this.sealed.read<Overlay<T>>(cookies, name);
-    return overlay?.b === binding ? overlay.d : undefined;
+  ): Promise<Overlay<T> | undefined> {
+    const binding = this.overlayBinding(type, sid);
+    const prefix = this.name(type);
+    const backup = getBackup(this.config, binding);
+    const candidates = await Promise.all(
+      [`${prefix}.0`, `${prefix}.1`, `${prefix}.${binding.slice(0, 22)}`].map(
+        async (name) => {
+          const seal = cookies.get(name)?.value;
+          if (!seal) return undefined;
+          const value = await this.sealed.unseal<Overlay<T>>(seal);
+          if (!value || typeof value.b !== 'string' || !value.d)
+            return undefined;
+          return { name, value };
+        },
+      ),
+    );
+    let latest: Overlay<T> | undefined;
+    for (const candidate of candidates) {
+      const entry = candidate?.value;
+      if (entry?.b !== binding) continue;
+      if (
+        !latest ||
+        this.overlayRevision(entry) > this.overlayRevision(latest)
+      ) {
+        latest = entry;
+      }
+    }
+    // Only recover a reused slot. A missing cookie or a lone old rotation
+    // cannot be exchanged for the worker's newest credential.
+    if (backup && (!latest || this.overlayRevision(latest) < backup.revision)) {
+      const occupied = candidates.find(
+        (entry) => entry?.name === backup.name,
+      )?.value;
+      if (
+        occupied &&
+        (occupied.b !== binding ||
+          type === 'Touch' ||
+          (latest && this.overlayRevision(latest) === backup.revision - 1))
+      ) {
+        const saved = await this.sealed.unseal<Overlay<T>>(backup.seal);
+        if (saved?.b === binding) return saved;
+      }
+    }
+    return latest;
+  }
+
+  private overlayRevision<T>(entry: Overlay<T>): number {
+    return entry.revision ?? (Array.isArray(entry.d) ? entry.d[0] : 0);
   }
 
   private async planOverlay(
     cookies: CookieStore,
     type: OverlayCookieType,
     sid: string,
+    slot: number,
     data: StoredTouchOverlay | StoredRefreshOverlay,
+    revision?: number,
   ): Promise<SealedCookieWrites> {
-    const { name, binding } = this.overlayKey(type, sid);
+    const name = `${this.name(type)}.${slot}`;
+    const binding = this.overlayBinding(type, sid);
     const limit =
       type === 'Touch'
         ? TOUCH_COOKIE_HEADER_LIMIT_BYTES
         : REFRESH_COOKIE_HEADER_LIMIT_BYTES;
     const plan = (value: typeof data) =>
-      this.sealed.plan(cookies, name, { b: binding, d: value });
+      this.sealed.plan(cookies, name, { b: binding, d: value, revision });
     // Skip sealing a full grant that is already larger than the budget.
     // A resource grant may rotate credentials while keeping the sign-in token.
     let writes: SealedCookieWrites;
@@ -392,20 +506,10 @@ export class NewStatelessSessionStore<
     return writes;
   }
 
-  // Prune only names seen in this request. In particular a delayed response
-  // cannot clear a future login's overlays, which it has never seen.
-  private staleOverlays(
-    cookies: CookieStore,
-    sid?: string,
-  ): SealedCookieWrites {
-    const keep = new Set(
-      sid
-        ? OVERLAY_COOKIE_TYPES.map((type) => this.overlayKey(type, sid).name)
-        : [],
+  private clearOverlays(cookies: CookieStore): SealedCookieWrites {
+    return sessionOverlays(cookies, this.cookieName).flatMap(({ name }) =>
+      this.sealed.clear(cookies, name),
     );
-    return sessionOverlays(cookies, this.cookieName)
-      .filter(({ name }) => !keep.has(name))
-      .flatMap(({ name }) => this.sealed.clear(cookies, name));
   }
 
   private writeOverlay(
@@ -413,11 +517,27 @@ export class NewStatelessSessionStore<
     type: OverlayCookieType,
     sid: string,
     writes: SealedCookieWrites,
+    revision: number,
+    issuedAt: number,
   ) {
-    const other = type === 'Touch' ? 'Refresh' : 'Touch';
-    const retained = cookies.get(this.overlayKey(other, sid).name);
-    this.assertOverlayCombinedBudget(cookies, writes, retained);
-    this.write(cookies, [...this.staleOverlays(cookies, sid), ...writes]);
+    const write = writes[0];
+    if (
+      !write?.[1] ||
+      writes.some(([name, value]) => value && name !== write[0])
+    ) {
+      throw new Error('Session updates must fit in one cookie.');
+    }
+    const [name, seal] = write;
+    this.assertOverlayCombinedBudget(cookies, writes, name);
+    // A delayed response cannot safely delete a slot that may have since
+    // been reused. Only a full login or logout clears fixed slots.
+    this.write(cookies, writes);
+    rememberOverlay(this.config, this.overlayBinding(type, sid), {
+      name,
+      seal,
+      revision,
+      expiresAt: issuedAt + this.config.session.absoluteDuration,
+    });
   }
 
   private wrap<T>(
@@ -497,13 +617,17 @@ export class NewStatelessSessionStore<
   private assertOverlayCombinedBudget(
     cookies: CookieStore,
     overlayWrites: SealedCookieWrites,
-    retained?: { name: string; value: string },
+    replacedName: string,
   ): void {
     const allPairs: Array<{ name: string; value: string }> = overlayWrites
       .filter(([, value]) => value !== '')
       .map(([name, value]) => ({ name, value }));
 
-    if (retained) allPairs.push(retained);
+    allPairs.push(
+      ...sessionOverlays(cookies, this.cookieName).filter(
+        ({ name }) => name !== replacedName,
+      ),
+    );
     for (const type of BASE_COOKIE_TYPES) {
       const base = this.name(type);
       const whole = cookies.get(base)?.value;

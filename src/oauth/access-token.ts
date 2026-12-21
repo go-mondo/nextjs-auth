@@ -1,6 +1,7 @@
 import type { MondoInstance } from '../core/instance';
 import { AccessTokenError, AccessTokenErrorCode } from '../errors/access-token';
 import type { Session } from '../session/model';
+import { overlayState } from '../session/stores/overlay-state';
 import { sessionStoreFactory } from '../session/stores/stateless-store';
 import type { Claims, SessionAuthorization } from '../session/types';
 import { epoch, isTokenExpired, resolveTokenExpiresAt } from '../session/utils';
@@ -130,11 +131,14 @@ async function refreshAccessToken<UserClaims extends Claims>(
     );
   }
 
-  const { tokens, refreshToken } = await runRefreshGrant(
+  const state = overlayState(session);
+  const { tokens, refreshToken, revision } = await runRefreshGrant(
     instance,
     authorization.refreshToken,
     options,
+    state.revision,
   );
+  state.grantRevision = revision;
 
   const now = epoch();
   const grantedScope =
@@ -211,6 +215,7 @@ async function runRefreshGrant(
   instance: MondoInstance,
   storedRefreshToken: string,
   options: GetAccessTokenOptions,
+  storedRevision: number,
 ) {
   const oidc = await loadOpenIdClient();
 
@@ -224,6 +229,7 @@ async function runRefreshGrant(
           refreshToken,
           getRefreshParameters(options),
         ),
+      storedRevision,
     );
 
     const accessToken = result.tokens.access_token;

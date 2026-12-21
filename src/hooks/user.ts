@@ -102,6 +102,7 @@ export async function fetchUserProfile<UserClaims extends Claims = Claims>(
 async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
   options: FetchUserProfileOptions,
   source?: AuthStateChangeSource,
+  previousSubject?: string,
 ): Promise<UserProfile<UserClaims> | undefined> {
   const { request, route = getPublicSessionRoute() } = options;
   const unsubscribe = subscribeAuthStateChange(() => {});
@@ -156,7 +157,7 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
 
     if (profile) {
       clearLogoutPending();
-      trackUserSubject(subject, source);
+      trackUserSubject(subject, source, previousSubject);
     } else {
       // Explicit signed-out JSON responses (e.g. `{ user: null }`) confirm no
       // session is active and clear cached tokens even before a profile loads.
@@ -224,12 +225,19 @@ export function useUserProfile<
         context?.signal && !request?.signal
           ? { ...request, signal: context.signal }
           : request;
+      // Hydration and initialData can supply the outgoing profile without a
+      // previous network fetch. Read the raw data before any user select().
+      const previous = queryClient.getQueryCache?.()?.get(queryHash)
+        ?.state.data;
       const profile = await fetchUserProfileInternal<UserClaims>(
         {
           request: mergedRequest,
           route,
         },
         { queryClient, queryHash },
+        isRecord(previous) && typeof previous.sub === 'string'
+          ? previous.sub
+          : undefined,
       );
       return profile ?? null;
     },

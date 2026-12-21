@@ -198,11 +198,17 @@ export function notifyAuthStateChange(
     timestamp: Date.now(),
   };
 
+  emitLocal(source ? { ...wireEvent, source } : wireEvent);
+  broadcast(wireEvent, options);
+}
+
+function broadcast(
+  wireEvent: AuthStateChangeEvent,
+  options?: { pending?: boolean; sessionMissing?: boolean },
+) {
+  const { reason } = wireEvent;
   const nonce = `${wireEvent.timestamp}-${++eventCounter}-${Math.random().toString(36).slice(2)}`;
   recordNonce(nonce);
-
-  emitLocal(source ? { ...wireEvent, source } : wireEvent);
-
   const payload: StoredSyncPayload = {
     ...wireEvent,
     nonce,
@@ -316,6 +322,14 @@ export function reportMissingSession(source?: AuthStateChangeSource): void {
   } else {
     missingSessionLatched = true;
     refreshFailureLatched = true;
+    // Local subscribers already cleared on submission. Peers still need
+    // confirmation so they can accept a new login before the timeout.
+    if (wasPendingLogout) {
+      broadcast(
+        { reason: 'logout', subject: null, timestamp: Date.now() },
+        { pending: false, sessionMissing: true },
+      );
+    }
   }
   observedSignedOutSinceLatch = true;
 }
@@ -328,6 +342,7 @@ export function reportMissingSession(source?: AuthStateChangeSource): void {
 export function trackUserSubject(
   subject: string | null | undefined,
   source?: AuthStateChangeSource,
+  previousSubject?: string,
 ): void {
   const normalized =
     typeof subject === 'string' && subject.length > 0 ? subject : null;
@@ -375,6 +390,9 @@ export function trackUserSubject(
     return;
   }
 
+  if (lastTrackedSubject === undefined && previousSubject) {
+    lastTrackedSubject = previousSubject;
+  }
   if (lastTrackedSubject === undefined || lastTrackedSubject === null) {
     lastTrackedSubject = normalized;
     return;

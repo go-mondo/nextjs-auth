@@ -184,6 +184,70 @@ describe('standalone auth handler', () => {
     expect((await visit('/auth/session')).status).toBe(401);
   });
 
+  it('uses the newest rotation on a cold worker after reversed refresh responses', async () => {
+    let handle = createAuthHandler(createTestConfig());
+    let releaseFirst!: () => void;
+    const delayed = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    const visit = browser(async (request) => {
+      const response = await handle(request);
+      if (
+        new URL(request.url).pathname === '/auth/access-token' &&
+        (await response.clone().json()).accessToken === 'access1'
+      ) {
+        await delayed;
+      }
+      return response;
+    });
+    const login = await visit('/auth/login');
+    const state = new URL(login.headers.get('location') ?? '').searchParams.get(
+      'state',
+    );
+    vi.mocked(oidc.authorizationCodeGrant).mockResolvedValueOnce({
+      id_token: createIdToken(),
+      token_type: 'bearer',
+      access_token: 'access0',
+      refresh_token: 'r0',
+      expires_in: 600,
+    } as Awaited<ReturnType<typeof oidc.authorizationCodeGrant>>);
+    expect((await visit(`/auth/callback?code=ok&state=${state}`)).status).toBe(
+      303,
+    );
+    const refresh = vi.mocked(oidc.refreshTokenGrant);
+    for (let i = 1; i <= 3; i++) {
+      refresh.mockResolvedValueOnce({
+        access_token: `access${i}`,
+        refresh_token: `r${i}`,
+        token_type: 'bearer',
+        expires_in: 600,
+      } as Awaited<ReturnType<typeof oidc.refreshTokenGrant>>);
+    }
+    const post = {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ refresh: true }),
+    };
+    const requests = [
+      visit('/auth/access-token', post),
+      visit('/auth/access-token', post),
+    ];
+    const firstDelivered = await Promise.race(requests);
+    releaseFirst();
+    await Promise.all(requests);
+    expect(await firstDelivered.json()).toMatchObject({
+      accessToken: 'access2',
+    });
+    // Discard both the in-process queue and the backup of sealed updates.
+    handle = createAuthHandler(createTestConfig());
+    expect((await visit('/auth/access-token', post)).status).toBe(200);
+    expect(refresh.mock.calls.slice(-3).map((call) => call[1])).toEqual([
+      'r0',
+      'r1',
+      'r2',
+    ]);
+  });
+
   it('persists rotation across cold workers when the full access token cannot be cached', async () => {
     // Every request uses a fresh config, so no in-memory grant queue can hide a lost rotation.
     const visit = browser((request) =>
