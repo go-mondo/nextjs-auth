@@ -525,16 +525,16 @@ describe('NewStatelessSessionStore', () => {
 
   it('rejects writing a replacement session when combined with remaining pending transaction cookies it exceeds the auth Cookie header budget', async () => {
     const jar = new Jar();
-    // Two remaining pending login transaction cookies from other tabs (~3,600 bytes).
-    jar.set('__Host-Mondo.Verification.0', 't'.repeat(1800));
-    jar.set('__Host-Mondo.Verification.1', 't'.repeat(1800));
+    // Two remaining pending login transaction cookies (~4,800 bytes).
+    jar.set('__Host-Mondo.Verification.0', 't'.repeat(2400));
+    jar.set('__Host-Mondo.Verification.1', 't'.repeat(2400));
     jar.writes.length = 0;
 
     const store = createStore(jar);
     const largeSession = createSession({
-      // Session alone fits under 12 KB (~11.2 KB), but combined with the two
-      // remaining transaction cookies exceeds the 14 KB auth Cookie header budget.
-      refreshToken: 'r'.repeat(7000),
+      // Session alone fits under 10 KiB (~9.7 KiB), but combined with the two
+      // remaining transaction cookies exceeds the 14 KiB auth Cookie header budget.
+      refreshToken: 'r'.repeat(6000),
     });
 
     await expect(store.set(largeSession)).rejects.toThrow(
@@ -548,8 +548,8 @@ describe('NewStatelessSessionStore', () => {
     const request = new Request('https://app.example.com/auth/callback', {
       headers: {
         cookie: [
-          `__Host-Mondo.Verification.0=${'t'.repeat(2000)}`,
-          `__Host-Mondo.Verification.1=${'t'.repeat(1800)}`,
+          `__Host-Mondo.Verification.0=${'t'.repeat(2400)}`,
+          `__Host-Mondo.Verification.1=${'t'.repeat(2400)}`,
         ].join('; '),
       },
     });
@@ -561,7 +561,7 @@ describe('NewStatelessSessionStore', () => {
 
     const store = new NewStatelessSessionStore(config, () => cookies);
     const largeSession = createSession({
-      refreshToken: 'r'.repeat(7000),
+      refreshToken: 'r'.repeat(6000),
     });
 
     await expect(store.set(largeSession)).resolves.toBeUndefined();

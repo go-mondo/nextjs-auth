@@ -55,17 +55,29 @@ const seenNonces = new Set<string>();
 let channel: BroadcastChannel | undefined;
 let storageListener: ((event: StorageEvent) => void) | undefined;
 let lastTrackedSubject: string | null | undefined;
-let terminalTokenFailureLatched = false;
+let refreshFailureLatched = false;
+let missingSessionLatched = false;
 let latchedSubject: string | null | undefined;
 let observedSignedOutSinceLatch = false;
 let logoutPending: LogoutPendingState | undefined;
 let authGeneration = 0;
 let eventCounter = 0;
 
+function settleExpiredLogoutPending(): void {
+  if (logoutPending && Date.now() >= logoutPending.expiresAt) {
+    logoutPending = undefined;
+    authGeneration += 1;
+  }
+}
+
 /**
- * Monotonic generation incremented on every auth state invalidation event.
+ * Monotonic generation incremented on every auth state invalidation event
+ * (and on pending-logout settlement/expiry). Settles any expired pending
+ * logout before returning so new requests started after timeout do not
+ * self-invalidate.
  */
 export function getAuthGeneration(): number {
+  settleExpiredLogoutPending();
   return authGeneration;
 }
 
@@ -74,15 +86,8 @@ export function getAuthGeneration(): number {
  * and has not yet been confirmed by a server `401` or identity transition.
  */
 export function isLogoutPending(): boolean {
-  if (!logoutPending) {
-    return false;
-  }
-  if (Date.now() >= logoutPending.expiresAt) {
-    logoutPending = undefined;
-    authGeneration += 1;
-    return false;
-  }
-  return true;
+  settleExpiredLogoutPending();
+  return logoutPending !== undefined;
 }
 
 /**
@@ -143,15 +148,16 @@ export function notifyAuthStateChange(
   reason: AuthStateChangeReason = 'logout',
   subject: string | null = null,
   source?: AuthStateChangeSource,
-  options?: { pending?: boolean },
+  options?: { pending?: boolean; sessionMissing?: boolean },
 ): void {
+  settleExpiredLogoutPending();
   authGeneration += 1;
 
   const isPendingLogout = reason === 'logout' && options?.pending !== false;
 
   if (reason === 'logout') {
     const outgoingSubject = lastTrackedSubject ?? null;
-    if (!terminalTokenFailureLatched) {
+    if (!refreshFailureLatched && !missingSessionLatched) {
       latchedSubject = lastTrackedSubject;
       observedSignedOutSinceLatch = false;
     }
@@ -160,13 +166,19 @@ export function notifyAuthStateChange(
         subject: outgoingSubject,
         expiresAt: Date.now() + LOGOUT_PENDING_WINDOW_MS,
       };
+      refreshFailureLatched = true;
+      missingSessionLatched = true;
     } else {
       logoutPending = undefined;
+      refreshFailureLatched = true;
+      if (options?.sessionMissing === true) {
+        missingSessionLatched = true;
+      }
     }
     lastTrackedSubject = null;
-    terminalTokenFailureLatched = true;
   } else if (reason === 'identity-change') {
-    terminalTokenFailureLatched = false;
+    refreshFailureLatched = false;
+    missingSessionLatched = false;
     latchedSubject = undefined;
     observedSignedOutSinceLatch = false;
     logoutPending = undefined;
@@ -238,7 +250,8 @@ export function onLogoutFormSubmit(): void {
  * session cookie.
  */
 export function markTokenAcquired(): void {
-  terminalTokenFailureLatched = false;
+  refreshFailureLatched = false;
+  missingSessionLatched = false;
   latchedSubject = undefined;
   observedSignedOutSinceLatch = false;
 }
@@ -249,36 +262,52 @@ export function markTokenAcquired(): void {
  * or `401 ERR_INVALID_REFRESH_TOKEN`), even for token-only clients that never
  * loaded a user profile.
  *
- * Stays latched until either a token is successfully acquired or a genuine
- * session transition occurs, preventing refetch loops when a revoked refresh
- * token coexists with a valid local session cookie.
+ * Distinguishes the first confirmed missing session (`sessionMissing: true`)
+ * from an earlier refresh-token rejection (`ERR_INVALID_REFRESH_TOKEN`) so
+ * caches and in-flight requests started while the local session was still
+ * valid are invalidated on the transition, while still deduplicating repeated
+ * failures of the same kind.
  */
 export function notifySessionTerminated(
   source?: AuthStateChangeSource,
   options?: { sessionMissing?: boolean },
 ): void {
   if (options?.sessionMissing === true) {
-    clearLogoutPending();
-  }
-  if (terminalTokenFailureLatched) {
+    reportMissingSession(source);
     return;
   }
 
-  notifyAuthStateChange('logout', null, source, { pending: false });
+  if (refreshFailureLatched || missingSessionLatched) {
+    return;
+  }
+
+  notifyAuthStateChange('logout', null, source, {
+    pending: false,
+    sessionMissing: false,
+  });
 }
 
 /**
- * Records a server-confirmed missing session (HTTP 401 from `/auth/session`).
+ * Records a server-confirmed missing session (HTTP 401 or explicit signed-out
+ * JSON from `/auth/session`, or `401 ERR_MISSING_SESSION` from
+ * `/auth/access-token`).
  *
- * Unlike `trackUserSubject(null)`, this broadcasts a deduplicated `'logout'`
- * invalidation even when no user profile had previously been loaded so cached
- * tokens from token-only flows are cleared immediately.
+ * Broadcasts a deduplicated `'logout'` invalidation even when no user profile
+ * had previously been loaded or after an earlier `ERR_INVALID_REFRESH_TOKEN`
+ * rejection, advancing `authGeneration` and clearing affected caches.
  */
 export function reportMissingSession(source?: AuthStateChangeSource): void {
+  const wasPendingLogout = isLogoutPending();
   clearLogoutPending();
   lastTrackedSubject = null;
-  if (!terminalTokenFailureLatched) {
-    notifyAuthStateChange('logout', null, source, { pending: false });
+  if (!missingSessionLatched && !wasPendingLogout) {
+    notifyAuthStateChange('logout', null, source, {
+      pending: false,
+      sessionMissing: true,
+    });
+  } else {
+    missingSessionLatched = true;
+    refreshFailureLatched = true;
   }
   observedSignedOutSinceLatch = true;
 }
@@ -298,19 +327,20 @@ export function trackUserSubject(
   if (normalized === null) {
     if (lastTrackedSubject !== undefined && lastTrackedSubject !== null) {
       lastTrackedSubject = null;
-      notifySessionTerminated(source);
+      reportMissingSession(source);
     } else {
       lastTrackedSubject = null;
     }
-    if (terminalTokenFailureLatched) {
+    if (refreshFailureLatched || missingSessionLatched) {
       observedSignedOutSinceLatch = true;
     }
     return;
   }
 
-  if (terminalTokenFailureLatched) {
+  if (refreshFailureLatched || missingSessionLatched) {
     if (observedSignedOutSinceLatch) {
-      terminalTokenFailureLatched = false;
+      refreshFailureLatched = false;
+      missingSessionLatched = false;
       latchedSubject = undefined;
       observedSignedOutSinceLatch = false;
       lastTrackedSubject = normalized;
@@ -328,7 +358,8 @@ export function trackUserSubject(
       return;
     }
 
-    terminalTokenFailureLatched = false;
+    refreshFailureLatched = false;
+    missingSessionLatched = false;
     latchedSubject = undefined;
     observedSignedOutSinceLatch = false;
     lastTrackedSubject = normalized;
@@ -355,7 +386,8 @@ export function trackUserSubject(
  */
 export function resetTrackedUserSubject(): void {
   lastTrackedSubject = undefined;
-  terminalTokenFailureLatched = false;
+  refreshFailureLatched = false;
+  missingSessionLatched = false;
   latchedSubject = undefined;
   observedSignedOutSinceLatch = false;
   logoutPending = undefined;
@@ -462,7 +494,7 @@ function applyRemoteSubject(
 ): void {
   if (event.reason === 'logout') {
     const outgoingSubject = lastTrackedSubject ?? null;
-    if (!terminalTokenFailureLatched) {
+    if (!refreshFailureLatched && !missingSessionLatched) {
       latchedSubject = lastTrackedSubject;
       observedSignedOutSinceLatch = false;
     }
@@ -471,13 +503,17 @@ function applyRemoteSubject(
         subject: outgoingSubject,
         expiresAt: Date.now() + LOGOUT_PENDING_WINDOW_MS,
       };
+      refreshFailureLatched = true;
+      missingSessionLatched = true;
     } else {
       logoutPending = undefined;
+      refreshFailureLatched = true;
+      missingSessionLatched = true;
     }
     lastTrackedSubject = null;
-    terminalTokenFailureLatched = true;
   } else if (event.reason === 'identity-change') {
-    terminalTokenFailureLatched = false;
+    refreshFailureLatched = false;
+    missingSessionLatched = false;
     latchedSubject = undefined;
     observedSignedOutSinceLatch = false;
     logoutPending = undefined;

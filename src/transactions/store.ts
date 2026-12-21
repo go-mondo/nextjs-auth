@@ -1,4 +1,4 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { type SerializeOptions, serialize } from 'cookie';
 import { sealData, unsealData } from 'iron-session';
 import type { Config } from '../config/types';
@@ -14,6 +14,7 @@ import {
   COOKIE_LIMIT_BYTES,
   cookiePairsHeaderBytes,
   MAX_PIECES,
+  TRANSACTION_COOKIE_HEADER_LIMIT_BYTES,
 } from '../session/stores/sealed-cookies';
 import { epoch } from '../session/utils';
 
@@ -21,20 +22,19 @@ import { epoch } from '../session/utils';
 export const MAX_CONCURRENT_TRANSACTIONS = 3;
 
 /**
- * Minimum per-slot Cookie header allowance required to use independent
- * multi-tab transaction cookies for a given session snapshot. When existing
- * session cookies leave less than this per slot, every concurrent login from
- * that snapshot uses slot `0` (`${cookieName}.0`) so mixed-size overlapping
- * responses can never stack past the combined header budget.
+ * Fixed per-slot Cookie header byte budget derived statically from
+ * {@link TRANSACTION_COOKIE_HEADER_LIMIT_BYTES}. Because `SESSION_COOKIE_HEADER_LIMIT_BYTES`
+ * + `2` + `TRANSACTION_COOKIE_HEADER_LIMIT_BYTES` equals
+ * {@link AUTH_COOKIE_HEADER_LIMIT_BYTES}, overlapping callbacks writing a
+ * full-sized session and concurrent login starts writing all physical slots
+ * can never exceed the 14 KiB combined Cookie header limit in any merge order.
  */
-const MIN_MULTI_SLOT_PER_TX_BYTES = 1536;
+export const MAX_TRANSACTION_SLOT_BYTES = Math.floor(
+  (TRANSACTION_COOKIE_HEADER_LIMIT_BYTES -
+    (MAX_CONCURRENT_TRANSACTIONS - 1) * 2) /
+    MAX_CONCURRENT_TRANSACTIONS,
+);
 
-/**
- * Monotonic in-process slot allocation cursor seeded randomly per process boot
- * so simultaneous login starts hitting the same instance pick distinct free
- * physical slots while independent instances still spread across slots.
- */
-let slotAllocationCursor = randomBytes(4).readUInt32BE(0);
 let saveSequence = 0;
 
 const SLOT_INDICES = Array.from(
@@ -225,21 +225,24 @@ export class TransactionStore {
 
     const existingSessionPairs = this.getExistingSessionCookies();
     const existingSessionBytes = cookiePairsHeaderBytes(existingSessionPairs);
-    const remainingHeadroom =
+    const dynamicHeadroom =
       AUTH_COOKIE_HEADER_LIMIT_BYTES -
       (existingSessionBytes > 0 ? existingSessionBytes + 2 : 0);
-    const perSlotBudget = Math.floor(
-      (remainingHeadroom - (MAX_CONCURRENT_TRANSACTIONS - 1) * 2) /
-        MAX_CONCURRENT_TRANSACTIONS,
+    // Cap total transaction cookies by BOTH the static reserved transaction
+    // allowance (protecting against concurrent callbacks writing a new session
+    // that isn't visible in this request yet) AND remaining headroom alongside
+    // any existing session cookies.
+    const effectiveTxBudget = Math.min(
+      TRANSACTION_COOKIE_HEADER_LIMIT_BYTES,
+      dynamicHeadroom,
     );
-
-    // Choose the storage layout strictly from capacity common to every
-    // concurrent request reading this session snapshot (never from this
-    // individual request's `return_to` size). All writes target ONLY the
-    // bounded physical slots `${cookieName}.0`..`.2` (single-slot mode always
-    // writes `.0`), making it impossible for overlapping waves to exceed
-    // MAX_CONCURRENT_TRANSACTIONS cookies or AUTH_COOKIE_HEADER_LIMIT_BYTES.
-    const useSharedSlot = perSlotBudget < MIN_MULTI_SLOT_PER_TX_BYTES;
+    const perSlotBudget = Math.min(
+      MAX_TRANSACTION_SLOT_BYTES,
+      Math.floor(
+        (effectiveTxBudget - (MAX_CONCURRENT_TRANSACTIONS - 1) * 2) /
+          MAX_CONCURRENT_TRANSACTIONS,
+      ),
+    );
 
     // Validate against the physical slot name length before touching any cookie.
     const probeSlotName = this.slotCookieName(0);
@@ -258,10 +261,10 @@ export class TransactionStore {
     }
 
     const newTxCookieBytes = probeSlotName.length + 1 + sealed.length;
-    if (!useSharedSlot && newTxCookieBytes > perSlotBudget) {
+    if (perSlotBudget <= 0 || newTxCookieBytes > perSlotBudget) {
       throw Object.assign(
         new Error(
-          `The login transaction cookie needs ${newTxCookieBytes} bytes, more than the ${perSlotBudget}-byte concurrent login allowance for the current session.`,
+          `The login transaction cookie needs ${newTxCookieBytes} bytes, more than the ${Math.max(0, perSlotBudget)}-byte concurrent login allowance.`,
         ),
         { status: 400, statusCode: 400 },
       );
@@ -282,35 +285,32 @@ export class TransactionStore {
 
     const { active, invalidNames } = await this.scanTransactions(now);
 
-    let targetName: string;
-    if (useSharedSlot) {
-      targetName = this.slotCookieName(0);
-    } else {
-      const occupiedSlots = new Map<
-        number,
-        { name: string; value: string; item: StoredTransaction }
-      >();
-      for (const existing of active) {
-        const idx = this.slotIndexFromName(existing.name);
-        if (idx !== undefined) {
-          occupiedSlots.set(idx, existing);
-        }
+    const occupiedSlots = new Map<
+      number,
+      { name: string; value: string; item: StoredTransaction }
+    >();
+    for (const existing of active) {
+      const idx = this.slotIndexFromName(existing.name);
+      if (idx !== undefined) {
+        occupiedSlots.set(idx, existing);
       }
+    }
 
-      const freeSlots = SLOT_INDICES.filter((idx) => !occupiedSlots.has(idx));
-      if (freeSlots.length === 1) {
-        targetName = this.slotCookieName(freeSlots[0] as number);
-      } else if (freeSlots.length > 1) {
-        const chosen =
-          freeSlots[slotAllocationCursor++ % freeSlots.length] ?? 0;
-        targetName = this.slotCookieName(chosen);
-      } else {
-        // All physical slots are occupied: overwrite the oldest active slot.
-        const oldest = [...occupiedSlots.values()].sort(
-          compareTransactionAge,
-        )[0];
-        targetName = oldest ? oldest.name : this.slotCookieName(0);
-      }
+    const freeSlots = SLOT_INDICES.filter((idx) => !occupiedSlots.has(idx));
+    let targetName: string;
+    if (freeSlots.length === 1) {
+      targetName = this.slotCookieName(freeSlots[0] as number);
+    } else if (freeSlots.length > 1) {
+      // Stateless deterministic slot selection derived solely from this login's
+      // `state` and this browser's free slots — never a process-wide cursor —
+      // so interleaved traffic from unrelated browsers cannot affect slot choice.
+      const slotIndex =
+        freeSlots[stateSlotBucket(entry.state, freeSlots.length)] ?? 0;
+      targetName = this.slotCookieName(slotIndex);
+    } else {
+      // All physical slots are occupied: overwrite the oldest active slot.
+      const oldest = [...occupiedSlots.values()].sort(compareTransactionAge)[0];
+      targetName = oldest ? oldest.name : this.slotCookieName(0);
     }
 
     // Clear invalid/expired owned cookies and any legacy base cookie.
@@ -323,37 +323,29 @@ export class TransactionStore {
       this.clearCookie(this.cookieName);
     }
 
-    if (useSharedSlot) {
-      // Single-slot mode: clear every other numbered slot so only `.0` exists.
-      for (const idx of SLOT_INDICES) {
-        const slotName = this.slotCookieName(idx);
-        if (slotName !== targetName && this.cookieStore.get(slotName)?.value) {
-          this.clearCookie(slotName);
-        }
-      }
-    } else {
-      // Prune oldest active numbered slots if existing larger cookies would
-      // still exceed the combined budget alongside the new slot write.
-      const otherActive = active
-        .filter(
-          (existing) =>
-            existing.name !== targetName && existing.name !== this.cookieName,
-        )
-        .sort(compareTransactionAge);
+    // Prune oldest active numbered slots if existing cookies from a larger
+    // allowance would still exceed the combined budget alongside this write.
+    const otherActive = active
+      .filter(
+        (existing) =>
+          existing.name !== targetName && existing.name !== this.cookieName,
+      )
+      .sort(compareTransactionAge);
 
-      const newTxPair = { name: targetName, value: sealed };
-      while (
-        otherActive.length > 0 &&
+    const newTxPair = { name: targetName, value: sealed };
+    while (
+      otherActive.length > 0 &&
+      (cookiePairsHeaderBytes([...otherActive, newTxPair]) >
+        TRANSACTION_COOKIE_HEADER_LIMIT_BYTES ||
         cookiePairsHeaderBytes([
           ...existingSessionPairs,
           ...otherActive,
           newTxPair,
-        ]) > AUTH_COOKIE_HEADER_LIMIT_BYTES
-      ) {
-        const oldest = otherActive.shift();
-        if (oldest) {
-          this.clearCookie(oldest.name);
-        }
+        ]) > AUTH_COOKIE_HEADER_LIMIT_BYTES)
+    ) {
+      const oldest = otherActive.shift();
+      if (oldest) {
+        this.clearCookie(oldest.name);
       }
     }
 
@@ -581,6 +573,12 @@ export class TransactionStore {
       maxAge: 0,
     });
   }
+}
+
+function stateSlotBucket(state: string, bucketCount: number): number {
+  return (
+    createHash('sha256').update(state).digest().readUInt32BE(0) % bucketCount
+  );
 }
 
 function compareTransactionAge(

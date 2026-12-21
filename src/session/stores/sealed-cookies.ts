@@ -16,20 +16,28 @@ export const COOKIE_LIMIT_BYTES = 4096;
 export const MAX_PIECES = 10;
 
 /**
- * The most bytes a session's cookies may take in a request's `Cookie` header, every part and piece together. It's
- * what three unsplit cookies could already reach, and it leaves room under Node's default 16 KB request header limit
- * for the rest of a request. A session past it would get every request refused with 431 until its cookies were
- * cleared by hand, so it's refused when it's written instead.
- */
-export const SESSION_COOKIE_HEADER_LIMIT_BYTES = 12 * 1024;
-
-/**
  * The most bytes combined auth cookies (session + pending login transactions)
- * may take in a request's `Cookie` header. Leaves 2 KB of headroom under Node's
- * default 16 KB HTTP header limit for the request line and other headers while
- * still allowing a full-sized session to initiate a login transaction.
+ * may take in a request's `Cookie` header. Leaves 2 KiB of headroom under
+ * Node's default 16 KiB HTTP header limit for the request line and other
+ * headers.
  */
 export const AUTH_COOKIE_HEADER_LIMIT_BYTES = 14 * 1024;
+
+/**
+ * The most bytes a session's cookies may take in a request's `Cookie` header,
+ * every part and piece together. Statically reserves room for concurrent
+ * transaction cookies ({@link TRANSACTION_COOKIE_HEADER_LIMIT_BYTES}) inside
+ * {@link AUTH_COOKIE_HEADER_LIMIT_BYTES} so a callback writing a new session
+ * and overlapping login starts can never combine past the header budget.
+ */
+export const SESSION_COOKIE_HEADER_LIMIT_BYTES = 10 * 1024;
+
+/**
+ * Fixed combined byte allowance reserved for pending login transaction cookies
+ * inside {@link AUTH_COOKIE_HEADER_LIMIT_BYTES}.
+ */
+export const TRANSACTION_COOKIE_HEADER_LIMIT_BYTES =
+  AUTH_COOKIE_HEADER_LIMIT_BYTES - SESSION_COOKIE_HEADER_LIMIT_BYTES - 2;
 
 /** The first piece leads with the last piece's index and a `.`: one digit, since there are at most 10 pieces. */
 const LAST_INDEX_PREFIX_LENGTH = 2;

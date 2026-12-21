@@ -150,6 +150,10 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
       return undefined;
     }
 
+    if (getAuthGeneration() !== startGeneration) {
+      return undefined;
+    }
+
     if (profile) {
       clearLogoutPending();
       trackUserSubject(subject, source);

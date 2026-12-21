@@ -6,7 +6,11 @@ import {
   fetchAccessToken,
   useAccessToken,
 } from './access-token';
-import { notifyAuthStateChange, resetTrackedUserSubject } from './auth-sync';
+import {
+  notifyAuthStateChange,
+  onLogoutFormSubmit,
+  resetTrackedUserSubject,
+} from './auth-sync';
 
 const queryClientMock = vi.hoisted(() => ({
   cancelQueries: vi.fn(),
@@ -696,6 +700,43 @@ describe('createAccessTokenProvider', () => {
       accessToken: 'user-c-token',
     });
     expect(fetchMock).toHaveBeenCalledTimes(4);
+    provider.dispose();
+  });
+
+  it('lets the first token request after the logout timeout use and cache its actual 200 or 401 response', async () => {
+    const provider = createAccessTokenProvider();
+
+    // Case 1: 200 token response after pending logout expires.
+    onLogoutFormSubmit();
+    vi.advanceTimersByTime(10_001);
+
+    mockFetch(tokenResponse('post-timeout-token'));
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'post-timeout-token',
+    });
+    // Cached cleanly on the first call with no extra fetch.
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'post-timeout-token',
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    // Case 2: 401 ERR_MISSING_SESSION after pending logout expires.
+    onLogoutFormSubmit();
+    vi.advanceTimersByTime(10_001);
+
+    mockFetch({
+      ok: false,
+      status: 401,
+      json: async () => ({
+        error: 'ERR_MISSING_SESSION',
+        error_description: 'A session is required.',
+      }),
+    });
+    await expect(fetchAccessToken()).rejects.toMatchObject({
+      status: 401,
+      rawError: 'ERR_MISSING_SESSION',
+    });
+
     provider.dispose();
   });
 });

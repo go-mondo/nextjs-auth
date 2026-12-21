@@ -5,7 +5,11 @@ import {
   AUTH_COOKIE_HEADER_LIMIT_BYTES,
   COOKIE_LIMIT_BYTES,
   cookiePairsHeaderBytes,
+  SESSION_COOKIE_HEADER_LIMIT_BYTES,
 } from '../session/stores/sealed-cookies';
+import { NewStatelessSessionStore } from '../session/stores/stateless-store';
+import { Session } from '../session/model';
+import { epoch } from '../session/utils';
 import { createTestConfig } from '../test-utils';
 import {
   MAX_CONCURRENT_TRANSACTIONS,
@@ -143,20 +147,37 @@ describe('TransactionStore', () => {
       ),
     );
 
-    await Promise.all([
-      store1.save({
-        code_verifier: 'verifier-tab-1',
-        nonce: 'nonce-tab-1',
-        state: 'state-tab-1',
-        return_to: '/tab-1',
-      }),
-      store2.save({
-        code_verifier: 'verifier-tab-2',
-        nonce: 'nonce-tab-2',
-        state: 'state-tab-2',
-        return_to: '/tab-2',
-      }),
-    ]);
+    await store1.save({
+      code_verifier: 'verifier-tab-1',
+      nonce: 'nonce-tab-1',
+      state: 'state-tab-1',
+      return_to: '/tab-1',
+    });
+
+    // Interleave unrelated empty-jar login starts from other browsers before
+    // tab 2 starts from the same empty snapshot; unrelated traffic must never
+    // wrap a shared cursor and cause tab 2 to overwrite tab 1's slot.
+    for (let unrelated = 1; unrelated <= 2; unrelated++) {
+      const otherStore = transactionStoreFactory(
+        config,
+        new HttpCookieStore(
+          new Request('https://app.example.com/auth/login'),
+          new Response(),
+        ),
+      );
+      await otherStore.save({
+        code_verifier: `unrelated-v-${unrelated}`,
+        nonce: `unrelated-n-${unrelated}`,
+        state: `unrelated-state-${unrelated}`,
+      });
+    }
+
+    await store2.save({
+      code_verifier: 'verifier-tab-2',
+      nonce: 'nonce-tab-2',
+      state: 'state-tab-2',
+      return_to: '/tab-2',
+    });
 
     // Apply BOTH responses' Set-Cookie headers into one browser cookie header.
     const browserCookies = new Map<string, string>();
@@ -247,17 +268,17 @@ describe('TransactionStore', () => {
     expect(jar.get('__Host-Mondo.Verification')).toBeUndefined();
   });
 
-  it('bounds the sealed transaction cookie by bytes, pruning oldest entries and rejecting an oversized single entry', async () => {
+  it('bounds the sealed transaction cookie by bytes, keeping all slots within budget and rejecting oversized entries', async () => {
     const jar = new MemoryCookieStore();
     const store = transactionStoreFactory(createTestConfig(), jar);
 
-    // Three pending logins with 750-char return_to values and realistic PKCE/state/nonce lengths
+    // Three pending logins with 420-char return_to values and realistic PKCE/state/nonce lengths
     for (let i = 1; i <= 3; i++) {
       await store.save({
         code_verifier: `verifier-${i}-${'v'.repeat(43)}`,
         nonce: `nonce-${i}-${'n'.repeat(43)}`,
         state: `state-${i}-${'s'.repeat(43)}`,
-        return_to: `https://app.example.com/search?filter=${'x'.repeat(750)}&tab=${i}`,
+        return_to: `https://app.example.com/search?filter=${'x'.repeat(400)}&tab=${i}`,
       });
 
       const lastWrite = jar.writes.at(-1);
@@ -280,7 +301,7 @@ describe('TransactionStore', () => {
       transaction: { state: `state-3-${'s'.repeat(43)}` },
     });
 
-    // A single transaction whose return_to makes even 1 entry exceed 4096 bytes fails cleanly.
+    // A single transaction whose return_to exceeds the per-slot allowance fails cleanly with 400.
     const singleJar = new MemoryCookieStore();
     const singleStore = transactionStoreFactory(createTestConfig(), singleJar);
     await expect(
@@ -288,7 +309,7 @@ describe('TransactionStore', () => {
         code_verifier: 'v'.repeat(64),
         nonce: 'n'.repeat(64),
         state: 's'.repeat(64),
-        return_to: `https://app.example.com/search?q=${'z'.repeat(3500)}`,
+        return_to: `https://app.example.com/search?q=${'z'.repeat(1850)}`,
       }),
     ).rejects.toMatchObject({ status: 400 });
     expect(singleJar.writes).toEqual([]);
@@ -334,21 +355,21 @@ describe('TransactionStore', () => {
     const config = createTestConfig();
     const jar = new MemoryCookieStore();
 
-    // Populate a valid ~11,826-byte session across the three default session cookies.
-    jar.set('__Host-Mondo.Session', 's'.repeat(3900), {});
-    jar.set('__Host-Mondo.Authorization', 'a'.repeat(3900), {});
-    jar.set('__Host-Mondo.Authentication', 'i'.repeat(3950), {});
+    // Populate a valid ~10,200-byte session across the three default session cookies.
+    jar.set('__Host-Mondo.Session', 's'.repeat(3370), {});
+    jar.set('__Host-Mondo.Authorization', 'a'.repeat(3370), {});
+    jar.set('__Host-Mondo.Authentication', 'i'.repeat(3385), {});
 
     const store = transactionStoreFactory(config, jar);
 
-    // Three sequential logins with 750-character return_to filters must prune
-    // older transactions so the combined Cookie header stays within budget.
+    // Three sequential logins with 420-character return_to filters stay within
+    // the combined 14 KiB budget alongside a full-sized 10 KiB session.
     for (let i = 1; i <= 3; i++) {
       await store.save({
         code_verifier: `verifier-${i}-${'v'.repeat(43)}`,
         nonce: `nonce-${i}-${'n'.repeat(43)}`,
         state: `state-${i}-${'s'.repeat(43)}`,
-        return_to: `https://app.example.com/search?filter=${'x'.repeat(750)}&tab=${i}`,
+        return_to: `https://app.example.com/search?filter=${'x'.repeat(400)}&tab=${i}`,
       });
 
       const headerBytes = cookiePairsHeaderBytes(jar.getAll());
@@ -362,10 +383,9 @@ describe('TransactionStore', () => {
       status: 'ok',
       transaction: { state: `state-3-${'s'.repeat(43)}` },
     });
-    expect(jar.get('__Host-Mondo.Session')?.value).toHaveLength(3900);
+    expect(jar.get('__Host-Mondo.Session')?.value).toHaveLength(3370);
 
-    // A single login that cannot fit alongside the existing session even after
-    // pruning all other transactions is declined with 400 before redirecting.
+    // A login exceeding the per-slot concurrent allowance is declined with 400 before redirecting.
     const writesBefore = jar.writes.length;
     await expect(
       store.save({
@@ -423,13 +443,13 @@ describe('TransactionStore', () => {
     expect(jar.get('__Host-Mondo.custom')?.value).toBe('custom-value');
   });
 
-  it('bounds overlapping simultaneous login responses on a large existing session under AUTH_COOKIE_HEADER_LIMIT_BYTES', async () => {
+  it('bounds overlapping simultaneous login responses on a large existing session and declines oversized return_to values', async () => {
     const config = createTestConfig();
-    // Simulate a valid 11,826-byte existing session present on BOTH simultaneous requests.
+    // Simulate a valid ~10,200-byte existing session present on BOTH simultaneous requests.
     const initialCookies = new Map<string, string>([
-      ['__Host-Mondo.Session', 's'.repeat(3900)],
-      ['__Host-Mondo.Authorization', 'a'.repeat(3900)],
-      ['__Host-Mondo.Authentication', 'i'.repeat(3950)],
+      ['__Host-Mondo.Session', 's'.repeat(3370)],
+      ['__Host-Mondo.Authorization', 'a'.repeat(3370)],
+      ['__Host-Mondo.Authentication', 'i'.repeat(3385)],
     ]);
     const initialHeader = [...initialCookies]
       .map(([k, v]) => `${k}=${v}`)
@@ -456,25 +476,33 @@ describe('TransactionStore', () => {
       ),
     );
 
-    // Two overlapping login starts with 1,200-char return_to filters from the
-    // exact same cookie snapshot must collapse onto the single bounded cookie
-    // rather than stacking above Node's 16,384-byte header limit.
+    // Oversized 1,200-char return_to is declined with 400 before redirecting.
+    await expect(
+      store1.save({
+        code_verifier: `verifier-big-${'v'.repeat(43)}`,
+        nonce: `nonce-big-${'n'.repeat(43)}`,
+        state: 'concurrent-oversized-state',
+        return_to: `https://app.example.com/search?filter=${'x'.repeat(1200)}`,
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(res1.headers.getSetCookie()).toEqual([]);
+
+    // Two overlapping login starts within the per-slot budget stay <= 14 KiB combined.
     await Promise.all([
       store1.save({
         code_verifier: `verifier-1-${'v'.repeat(43)}`,
         nonce: `nonce-1-${'n'.repeat(43)}`,
-        state: 'concurrent-large-state-1',
-        return_to: `https://app.example.com/search?filter=${'x'.repeat(1200)}&tab=1`,
+        state: 'state-tab-1',
+        return_to: `https://app.example.com/search?filter=${'x'.repeat(420)}&tab=1`,
       }),
       store2.save({
         code_verifier: `verifier-2-${'v'.repeat(43)}`,
         nonce: `nonce-2-${'n'.repeat(43)}`,
-        state: 'concurrent-large-state-2',
-        return_to: `https://app.example.com/search?filter=${'y'.repeat(1200)}&tab=2`,
+        state: 'state-tab-2',
+        return_to: `https://app.example.com/search?filter=${'y'.repeat(420)}&tab=2`,
       }),
     ]);
 
-    // Apply BOTH responses' Set-Cookie headers into one browser cookie jar.
     const browserCookies = new Map<string, string>(initialCookies);
     for (const response of [res1, res2]) {
       for (const field of response.headers.getSetCookie()) {
@@ -493,221 +521,93 @@ describe('TransactionStore', () => {
     expect(cookiePairsHeaderBytes(combinedPairs)).toBeLessThanOrEqual(
       AUTH_COOKIE_HEADER_LIMIT_BYTES,
     );
-
-    const cookieHeader = [...browserCookies]
-      .map(([k, v]) => `${k}=${v}`)
-      .join('; ');
-
-    // Stale first tab callback returns mismatch WITHOUT deleting tab 2's cookie.
-    const staleRes = new Response();
-    const staleStore = transactionStoreFactory(
-      config,
-      new HttpCookieStore(
-        new Request('https://app.example.com/auth/callback', {
-          headers: { cookie: cookieHeader },
-        }),
-        staleRes,
-      ),
-    );
-    await expect(
-      staleStore.consume('concurrent-large-state-1'),
-    ).resolves.toEqual({ status: 'mismatch' });
-    expect(staleRes.headers.getSetCookie()).toEqual([]);
-
-    // Active second tab callback consumes the shared slot cleanly.
-    const activeRes = new Response();
-    const activeStore = transactionStoreFactory(
-      config,
-      new HttpCookieStore(
-        new Request('https://app.example.com/auth/callback', {
-          headers: { cookie: cookieHeader },
-        }),
-        activeRes,
-      ),
-    );
-    await expect(
-      activeStore.consume('concurrent-large-state-2'),
-    ).resolves.toMatchObject({
-      status: 'ok',
-      transaction: { state: 'concurrent-large-state-2' },
-    });
   });
 
-  it('uses a consistent layout for mixed-size overlapping starts so combined Cookie headers stay within budget', async () => {
+  it('uses a consistent per-slot allowance for mixed-size overlapping starts so combined Cookie headers stay within budget', async () => {
     const config = createTestConfig();
-
-    // Case 1: 10,205-byte session snapshot with three mixed-size concurrent starts
-    // (420, 420, and 2,380-character return_to filters). All three must pick the
-    // same shared-slot layout so applying all responses stays <= 14 KB.
-    const largeSessionCookies = new Map<string, string>([
+    const sessionCookies = new Map<string, string>([
       ['__Host-Mondo.Session', 's'.repeat(3370)],
       ['__Host-Mondo.Authorization', 'a'.repeat(3370)],
-      ['__Host-Mondo.Authentication', 'i'.repeat(3390)],
+      ['__Host-Mondo.Authentication', 'i'.repeat(3385)],
     ]);
-    const largeHeader = [...largeSessionCookies]
-      .map(([k, v]) => `${k}=${v}`)
-      .join('; ');
-    expect(largeHeader.length).toBeGreaterThanOrEqual(10200);
+    const header = [...sessionCookies].map(([k, v]) => `${k}=${v}`).join('; ');
 
-    const mixedResponses = [new Response(), new Response(), new Response()];
-    const mixedStores = mixedResponses.map((res) =>
-      transactionStoreFactory(
-        config,
-        new HttpCookieStore(
-          new Request('https://app.example.com/auth/login', {
-            headers: { cookie: largeHeader },
-          }),
-          res,
-        ),
-      ),
-    );
-
-    const filterLengths = [420, 420, 2380];
-    await Promise.all(
-      mixedStores.map((store, index) =>
-        store.save({
-          code_verifier: `verifier-${index}-${'v'.repeat(43)}`,
-          nonce: `nonce-${index}-${'n'.repeat(43)}`,
-          state: `mixed-large-state-${index}`,
-          return_to: `https://app.example.com/search?filter=${'f'.repeat(filterLengths[index] ?? 420)}&tab=${index}`,
-        }),
-      ),
-    );
-
-    const browserCookies = new Map<string, string>(largeSessionCookies);
-    for (const response of mixedResponses) {
-      for (const field of response.headers.getSetCookie()) {
-        const pair = field.split(';')[0] ?? '';
-        const eq = pair.indexOf('=');
-        const name = pair.slice(0, eq);
-        const value = pair.slice(eq + 1);
-        if (value) browserCookies.set(name, value);
-        else browserCookies.delete(name);
-      }
-    }
-
-    const combinedBytes = cookiePairsHeaderBytes(
-      [...browserCookies.entries()].map(([name, value]) => ({ name, value })),
-    );
-    expect(combinedBytes).toBeLessThanOrEqual(AUTH_COOKIE_HEADER_LIMIT_BYTES);
-
-    // Case 2: Medium (8,000-byte) session uses multi-slot mode with a fixed per-slot
-    // allowance: small overlapping logins both succeed as addressed cookies, while
-    // an oversized login is declined with 400 rather than switching to a separate cookie.
-    const mediumSessionCookies = new Map<string, string>([
-      ['__Host-Mondo.Session', 's'.repeat(2600)],
-      ['__Host-Mondo.Authorization', 'a'.repeat(2600)],
-      ['__Host-Mondo.Authentication', 'i'.repeat(2725)],
-    ]);
-    const mediumHeader = [...mediumSessionCookies]
-      .map(([k, v]) => `${k}=${v}`)
-      .join('; ');
-
-    const medRes1 = new Response();
-    const medRes2 = new Response();
-    const medResBig = new Response();
-    const medStore1 = transactionStoreFactory(
+    const res1 = new Response();
+    const res2 = new Response();
+    const resBig = new Response();
+    const store1 = transactionStoreFactory(
       config,
       new HttpCookieStore(
         new Request('https://app.example.com/auth/login', {
-          headers: { cookie: mediumHeader },
+          headers: { cookie: header },
         }),
-        medRes1,
+        res1,
       ),
     );
-    const medStore2 = transactionStoreFactory(
+    const store2 = transactionStoreFactory(
       config,
       new HttpCookieStore(
         new Request('https://app.example.com/auth/login', {
-          headers: { cookie: mediumHeader },
+          headers: { cookie: header },
         }),
-        medRes2,
+        res2,
       ),
     );
-    const medStoreBig = transactionStoreFactory(
+    const storeBig = transactionStoreFactory(
       config,
       new HttpCookieStore(
         new Request('https://app.example.com/auth/login', {
-          headers: { cookie: mediumHeader },
+          headers: { cookie: header },
         }),
-        medResBig,
+        resBig,
       ),
     );
 
     await Promise.all([
-      medStore1.save({
+      store1.save({
         code_verifier: `v1-${'v'.repeat(43)}`,
         nonce: `n1-${'n'.repeat(43)}`,
-        state: 'mixed-med-state-1',
+        state: 'state-tab-1',
         return_to: `https://app.example.com/search?filter=${'a'.repeat(420)}`,
       }),
-      medStore2.save({
+      store2.save({
         code_verifier: `v2-${'v'.repeat(43)}`,
         nonce: `n2-${'n'.repeat(43)}`,
-        state: 'mixed-med-state-2',
+        state: 'state-tab-2',
         return_to: `https://app.example.com/search?filter=${'b'.repeat(420)}`,
       }),
     ]);
 
     await expect(
-      medStoreBig.save({
+      storeBig.save({
         code_verifier: `v3-${'v'.repeat(43)}`,
         nonce: `n3-${'n'.repeat(43)}`,
-        state: 'mixed-med-state-big',
+        state: 'mixed-oversized-state',
         return_to: `https://app.example.com/search?filter=${'c'.repeat(2380)}`,
       }),
     ).rejects.toMatchObject({ status: 400 });
-    expect(medResBig.headers.getSetCookie()).toEqual([]);
+    expect(resBig.headers.getSetCookie()).toEqual([]);
 
-    const medJar = new Map<string, string>(mediumSessionCookies);
-    for (const response of [medRes1, medRes2]) {
+    const jar = new Map<string, string>(sessionCookies);
+    for (const response of [res1, res2]) {
       for (const field of response.headers.getSetCookie()) {
         const pair = field.split(';')[0] ?? '';
         const eq = pair.indexOf('=');
         const name = pair.slice(0, eq);
         const value = pair.slice(eq + 1);
-        if (value) medJar.set(name, value);
-        else medJar.delete(name);
+        if (value) jar.set(name, value);
+        else jar.delete(name);
       }
     }
     expect(
       cookiePairsHeaderBytes(
-        [...medJar.entries()].map(([name, value]) => ({ name, value })),
+        [...jar.entries()].map(([name, value]) => ({ name, value })),
       ),
     ).toBeLessThanOrEqual(AUTH_COOKIE_HEADER_LIMIT_BYTES);
-
-    const medCombinedHeader = [...medJar]
-      .map(([k, v]) => `${k}=${v}`)
-      .join('; ');
-    const verify1 = transactionStoreFactory(
-      config,
-      new HttpCookieStore(
-        new Request('https://app.example.com/auth/callback', {
-          headers: { cookie: medCombinedHeader },
-        }),
-        new Response(),
-      ),
-    );
-    const verify2 = transactionStoreFactory(
-      config,
-      new HttpCookieStore(
-        new Request('https://app.example.com/auth/callback', {
-          headers: { cookie: medCombinedHeader },
-        }),
-        new Response(),
-      ),
-    );
-    await expect(verify1.consume('mixed-med-state-1')).resolves.toMatchObject({
-      status: 'ok',
-    });
-    await expect(verify2.consume('mixed-med-state-2')).resolves.toMatchObject({
-      status: 'ok',
-    });
   });
 
   it('caps transaction count and Cookie header bytes when a second wave of overlapping starts hits a partially full jar', async () => {
     const config = createTestConfig();
-    // 5,993-byte existing session across the three default session cookies.
     const browserCookies = new Map<string, string>([
       ['__Host-Mondo.Session', 's'.repeat(1970)],
       ['__Host-Mondo.Authorization', 'a'.repeat(1970)],
@@ -726,7 +626,7 @@ describe('TransactionStore', () => {
     const toHeader = () =>
       [...browserCookies].map(([k, v]) => `${k}=${v}`).join('; ');
 
-    // Wave 1: Populate two pending logins (~2,660 bytes each with ~1,400-char return_to).
+    // Wave 1: Populate two pending logins (~1,317 bytes each with 420-char return_to).
     for (let i = 1; i <= 2; i++) {
       const res = new Response();
       const store = transactionStoreFactory(
@@ -742,7 +642,7 @@ describe('TransactionStore', () => {
         code_verifier: `w1-v-${i}-${'v'.repeat(43)}`,
         nonce: `w1-n-${i}-${'n'.repeat(43)}`,
         state: `wave1-state-${i}`,
-        return_to: `https://app.example.com/search?filter=${'a'.repeat(1400)}&w=1&t=${i}`,
+        return_to: `https://app.example.com/search?filter=${'a'.repeat(420)}&w=1&t=${i}`,
       });
       applySetCookies(res);
     }
@@ -775,21 +675,19 @@ describe('TransactionStore', () => {
         code_verifier: `w2-v-1-${'v'.repeat(43)}`,
         nonce: `w2-n-1-${'n'.repeat(43)}`,
         state: 'wave2-state-1',
-        return_to: `https://app.example.com/search?filter=${'b'.repeat(1400)}&w=2&t=1`,
+        return_to: `https://app.example.com/search?filter=${'b'.repeat(420)}&w=2&t=1`,
       }),
       wave2Store2.save({
         code_verifier: `w2-v-2-${'v'.repeat(43)}`,
         nonce: `w2-n-2-${'n'.repeat(43)}`,
         state: 'wave2-state-2',
-        return_to: `https://app.example.com/search?filter=${'c'.repeat(1400)}&w=2&t=2`,
+        return_to: `https://app.example.com/search?filter=${'c'.repeat(420)}&w=2&t=2`,
       }),
     ]);
 
     applySetCookies(wave2Res1);
     applySetCookies(wave2Res2);
 
-    // Must NEVER hold more than MAX_CONCURRENT_TRANSACTIONS (3) transaction cookies
-    // and combined Cookie header must stay <= AUTH_COOKIE_HEADER_LIMIT_BYTES (14 KB).
     const txCookies = [...browserCookies.keys()].filter((name) =>
       name.startsWith('__Host-Mondo.Verification'),
     );
@@ -800,7 +698,6 @@ describe('TransactionStore', () => {
       ),
     ).toBeLessThanOrEqual(AUTH_COOKIE_HEADER_LIMIT_BYTES);
 
-    // Both Wave 1 logins and the surviving Wave 2 login still consume cleanly.
     const cbStore = transactionStoreFactory(
       config,
       new HttpCookieStore(
@@ -819,6 +716,148 @@ describe('TransactionStore', () => {
     await expect(cbStore.consume('wave2-state-2')).resolves.toMatchObject({
       status: 'ok',
     });
+  });
+
+  it('keeps the combined Cookie header within AUTH_COOKIE_HEADER_LIMIT_BYTES when a callback writing a session overlaps concurrent login starts in either merge order', async () => {
+    const config = createTestConfig();
+    const initialCookies = new Map<string, string>();
+    const applyResponse = (jar: Map<string, string>, response: Response) => {
+      for (const field of response.headers.getSetCookie()) {
+        const pair = field.split(';')[0] ?? '';
+        const eq = pair.indexOf('=');
+        const name = pair.slice(0, eq);
+        const value = pair.slice(eq + 1);
+        if (value) jar.set(name, value);
+        else jar.delete(name);
+      }
+    };
+
+    // Start with pending login A and NO session yet.
+    const startARes = new Response();
+    await transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/login'),
+        startARes,
+      ),
+    ).save({
+      code_verifier: `a-v-${'v'.repeat(43)}`,
+      nonce: `a-n-${'n'.repeat(43)}`,
+      state: 'login-a-state',
+      return_to: '/dashboard',
+    });
+    applyResponse(initialCookies, startARes);
+    const snapshotHeader = [...initialCookies]
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+
+    // From that snapshot, callback A consumes A and writes a max-valid session (~9.7 KiB),
+    // while overlapping logins B and C write max-valid transaction cookies (~1.3 KiB each).
+    const callbackRes = new Response();
+    const callbackCookieStore = new HttpCookieStore(
+      new Request('https://app.example.com/auth/callback', {
+        headers: { cookie: snapshotHeader },
+      }),
+      callbackRes,
+    );
+    const consumed = await transactionStoreFactory(
+      config,
+      callbackCookieStore,
+    ).consume('login-a-state');
+    expect(consumed.status).toBe('ok');
+
+    const now = epoch();
+    const maxValidSession = new Session({
+      user: { tnt: 'tenant', sub: 'user_123' },
+      issuedAt: now,
+      updatedAt: now,
+      expiresAt: now + 3600,
+      authorization: {
+        accessToken: 'access-token',
+        expiresAt: now + 600,
+        refreshToken: 'r'.repeat(6000),
+      },
+      authentication: { idToken: 'id-token' },
+    });
+    await new NewStatelessSessionStore(config, () => callbackCookieStore).set(
+      maxValidSession,
+    );
+
+    // An oversized 11,640-byte session is rejected before writing.
+    const oversizedSessionRes = new Response();
+    const oversizedSessionStore = new HttpCookieStore(
+      new Request('https://app.example.com/auth/callback', {
+        headers: { cookie: snapshotHeader },
+      }),
+      oversizedSessionRes,
+    );
+    await expect(
+      new NewStatelessSessionStore(config, () => oversizedSessionStore).set(
+        new Session({
+          user: { tnt: 'tenant', sub: 'user_123' },
+          issuedAt: now,
+          updatedAt: now,
+          expiresAt: now + 3600,
+          authorization: {
+            accessToken: 'a'.repeat(3700),
+            expiresAt: now + 600,
+            refreshToken: 'r'.repeat(200),
+          },
+          authentication: { idToken: 'i'.repeat(3700) },
+        }),
+      ),
+    ).rejects.toThrow(
+      new RegExp(`more than ${SESSION_COOKIE_HEADER_LIMIT_BYTES}`),
+    );
+    expect(oversizedSessionRes.headers.getSetCookie()).toEqual([]);
+
+    const loginBRes = new Response();
+    const loginCRes = new Response();
+    await Promise.all([
+      transactionStoreFactory(
+        config,
+        new HttpCookieStore(
+          new Request('https://app.example.com/auth/login', {
+            headers: { cookie: snapshotHeader },
+          }),
+          loginBRes,
+        ),
+      ).save({
+        code_verifier: `b-v-${'v'.repeat(43)}`,
+        nonce: `b-n-${'n'.repeat(43)}`,
+        state: 'state-tab-1',
+        return_to: `https://app.example.com/search?filter=${'b'.repeat(420)}`,
+      }),
+      transactionStoreFactory(
+        config,
+        new HttpCookieStore(
+          new Request('https://app.example.com/auth/login', {
+            headers: { cookie: snapshotHeader },
+          }),
+          loginCRes,
+        ),
+      ).save({
+        code_verifier: `c-v-${'v'.repeat(43)}`,
+        nonce: `c-n-${'n'.repeat(43)}`,
+        state: 'state-tab-2',
+        return_to: `https://app.example.com/search?filter=${'c'.repeat(420)}`,
+      }),
+    ]);
+
+    // Merge the three responses in BOTH orders: [callback, B, C] and [B, C, callback].
+    for (const responses of [
+      [callbackRes, loginBRes, loginCRes],
+      [loginBRes, loginCRes, callbackRes],
+    ]) {
+      const merged = new Map<string, string>(initialCookies);
+      for (const response of responses) {
+        applyResponse(merged, response);
+      }
+      const totalBytes = cookiePairsHeaderBytes(
+        [...merged.entries()].map(([name, value]) => ({ name, value })),
+      );
+      expect(totalBytes).toBeLessThanOrEqual(AUTH_COOKIE_HEADER_LIMIT_BYTES);
+    }
   });
 });
 

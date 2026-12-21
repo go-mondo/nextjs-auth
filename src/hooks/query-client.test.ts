@@ -1988,4 +1988,175 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     unsubProfile();
     provider.dispose();
   });
+
+  it.each(['session-401', 'token-missing-session'] as const)(
+    'invalidates an in-flight provider token request when a rejected refresh is followed by a confirmed missing session (%s)',
+    async (trigger) => {
+      const now = Math.floor(Date.now() / 1000);
+      let resolveDeferredToken!: (value: unknown) => void;
+      let tokenCall = 0;
+      let sessionCall = 0;
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((url: string) => {
+          if (url === '/auth/session') {
+            sessionCall += 1;
+            if (sessionCall === 1) {
+              return Promise.resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({ user: { tnt: 't1', sub: 'user_a' } }),
+              });
+            }
+            return Promise.resolve({
+              ok: false,
+              status: 401,
+              json: async () => ({ error: 'SessionNotFound' }),
+            });
+          }
+
+          tokenCall += 1;
+          if (tokenCall === 1) {
+            // Forced refresh rejected with ERR_INVALID_REFRESH_TOKEN.
+            return Promise.resolve({
+              ok: false,
+              status: 401,
+              json: async () => ({
+                error: 'ERR_INVALID_REFRESH_TOKEN',
+                error_description: 'Refresh token revoked.',
+              }),
+            });
+          }
+          if (tokenCall === 2) {
+            // Normal provider.getAccessToken() delayed while session disappears.
+            return new Promise((resolve) => {
+              resolveDeferredToken = resolve;
+            });
+          }
+          return Promise.resolve({
+            ok: false,
+            status: 401,
+            json: async () => ({
+              error: 'ERR_MISSING_SESSION',
+              error_description: 'A session is required.',
+            }),
+          });
+        }),
+      );
+
+      const { fetchAccessToken } = await import('./access-token');
+      const { fetchUserProfile } = await import('./user');
+      const provider = createAccessTokenProvider();
+
+      // 1. Forced refresh returns 401 ERR_INVALID_REFRESH_TOKEN (sets refresh latch).
+      await expect(fetchAccessToken({ refresh: true })).rejects.toMatchObject({
+        status: 401,
+        rawError: 'ERR_INVALID_REFRESH_TOKEN',
+      });
+
+      // 2. Same profile still succeeds (local session cookie still valid).
+      await expect(fetchUserProfile()).resolves.toMatchObject({
+        sub: 'user_a',
+      });
+
+      // 3. Start a normal provider.getAccessToken() and hold its 200 response.
+      const pendingToken = provider.getAccessToken();
+      await vi.waitFor(() => {
+        expect(resolveDeferredToken).toBeTypeOf('function');
+      });
+
+      // 4. First confirmed missing session arrives BEFORE the delayed 200 resolves.
+      const events: string[] = [];
+      const unsub = subscribeAuthStateChange((e) => events.push(e.reason));
+      if (trigger === 'session-401') {
+        await expect(fetchUserProfile()).resolves.toBeUndefined();
+      } else {
+        await expect(
+          fetchAccessToken({ scopes: ['other'] }),
+        ).rejects.toMatchObject({
+          status: 401,
+          rawError: 'ERR_MISSING_SESSION',
+        });
+      }
+      expect(events).toEqual(['logout']);
+
+      // 5. Release the delayed 200 -> MUST reject, NOT return or cache stale token!
+      resolveDeferredToken({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          accessToken: 'stale-token-after-401',
+          expiresAt: now + 300,
+        }),
+      });
+      await expect(pendingToken).rejects.toMatchObject({
+        rawError: 'ERR_AUTH_STATE_CHANGED',
+      });
+
+      // 6. Next provider call must hit server (401) rather than returning cached token,
+      // and repeated missing-session 401 is deduplicated (still only one event).
+      await expect(provider.getAccessToken()).rejects.toMatchObject({
+        status: 401,
+        rawError: 'ERR_MISSING_SESSION',
+      });
+      expect(events).toEqual(['logout']);
+
+      unsub();
+      provider.dispose();
+    },
+  );
+
+  it('discards an outgoing profile response started during pending logout even if it resolves after the logout timeout', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      let resolveDelayedAlice!: (value: unknown) => void;
+      let sessionCall = 0;
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(() => {
+          sessionCall += 1;
+          if (sessionCall === 1) {
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({
+                user: { tnt: 't1', sub: 'alice', email: 'alice@example.com' },
+              }),
+            });
+          }
+          return new Promise((resolve) => {
+            resolveDelayedAlice = resolve;
+          });
+        }),
+      );
+
+      const { fetchUserProfile } = await import('./user');
+      await expect(fetchUserProfile()).resolves.toMatchObject({
+        sub: 'alice',
+      });
+
+      onLogoutFormSubmit();
+
+      // Start profile fetch while logout is pending.
+      const pendingProfile = fetchUserProfile();
+      expect(resolveDelayedAlice).toBeTypeOf('function');
+
+      // Advance clock past the 10,000 ms pending-logout window, then resolve Alice's delayed 200.
+      vi.advanceTimersByTime(10_001);
+      resolveDelayedAlice({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          user: { tnt: 't1', sub: 'alice', email: 'alice@example.com' },
+        }),
+      });
+
+      await expect(pendingProfile).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
