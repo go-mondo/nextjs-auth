@@ -1,4 +1,5 @@
 import type {
+  Query,
   QueryClient,
   QueryKey,
   QueryKeyHashFunction,
@@ -7,6 +8,7 @@ import {
   type AuthStateChangeEvent,
   getAuthGeneration,
   isLogoutPending,
+  rememberCachedSubject,
   subscribeAuthCache,
 } from './auth-sync';
 
@@ -30,6 +32,10 @@ const registries = new WeakMap<QueryClient, ClientAuthRegistry>();
 // Query defaults and hook props can outlive every cache entry and observer.
 // Treat them as bootstrap data for the client's original auth generation.
 const seedGenerations = new WeakMap<QueryClient, number>();
+// Arbitrary custom keys cannot be identified as auth queries until a hook
+// uses them. Remember which cache versions predate the last invalidation
+// without retaining their credentials or clearing unrelated app queries.
+const invalidatedPreloads = new WeakMap<object, number>();
 const profileReaders = new Set<
   NonNullable<ClientAuthRegistry['readProfile']>
 >();
@@ -56,6 +62,16 @@ export function seedAuthQuery(
 
   const existing = cache.get(queryHash);
   if (existing) {
+    if (invalidatedPreloads.get(existing) === existing.state.dataUpdateCount) {
+      invalidatedPreloads.delete(existing);
+      void existing.cancel({ silent: true, revert: false });
+      if (existing.getObserversCount() === 0) {
+        cache.remove(existing);
+        return;
+      }
+      clearResetSnapshot(existing);
+      clearTokenQueryState(existing);
+    }
     // Hydration and setQueryData can create a query with its own initialData
     // before the first hook runs. Keep the current state, but rebuild an idle
     // preload without its reset snapshot. Never detach a live observer or
@@ -206,6 +222,9 @@ export function registerAuthQuery(
   };
   tracked.mounts += 1;
   registry.keys.set(queryHash, tracked);
+  if (kind === 'profile') {
+    rememberProfile(queryClient.getQueryCache?.()?.get(queryHash)?.state.data);
+  }
   ensureSubscribed(queryClient, registry);
 
   const activeRegistry = registry;
@@ -215,6 +234,23 @@ export function registerAuthQuery(
       forgetUnmountedQuery(activeRegistry, queryHash);
     }
   };
+}
+
+function rememberProfile(data: unknown): void {
+  if (isPlainObject(data) && typeof data.sub === 'string' && data.sub) {
+    rememberCachedSubject(data.sub);
+  }
+}
+
+// Hydration can populate SDK keys before their components ever mount.
+function trackPreload(registry: ClientAuthRegistry, query: Query) {
+  const { queryHash, queryKey } = query;
+  if (registry.keys.has(queryHash) || queryKey[0] !== 'mondo-auth') return;
+  const name = queryKey[1];
+  if (name !== 'access-token' && name !== 'user-profile') return;
+  const kind = name === 'user-profile' ? 'profile' : 'access-token';
+  if (kind === 'profile') rememberProfile(query.state.data);
+  registry.keys.set(queryHash, { queryKey, queryHash, kind, mounts: 0 });
 }
 
 // A mounted observer can recreate its query after clear()/removeQueries()
@@ -244,6 +280,7 @@ function ensureSubscribed(
   ) {
     const cache = queryClient.getQueryCache();
     if (cache && typeof cache.subscribe === 'function') {
+      for (const query of cache.getAll()) trackPreload(registry, query);
       registry.readProfile = (subject) => {
         for (const tracked of registry.keys.values()) {
           if (tracked.kind !== 'profile') continue;
@@ -261,6 +298,10 @@ function ensureSubscribed(
       };
       profileReaders.add(registry.readProfile);
       registry.unsubscribeCache = cache.subscribe((cacheEvent) => {
+        if (cacheEvent.type === 'added') {
+          trackPreload(registry, cacheEvent.query);
+          return;
+        }
         if (cacheEvent.type !== 'removed') {
           return;
         }
@@ -303,6 +344,12 @@ function handleAuthStateEvent(
   const hasRealCache = typeof queryClient.getQueryCache === 'function';
   const cache = hasRealCache ? queryClient.getQueryCache() : undefined;
 
+  for (const query of cache?.getAll() ?? []) {
+    if (!registry.keys.has(query.queryHash)) {
+      invalidatedPreloads.set(query, query.state.dataUpdateCount);
+    }
+  }
+
   for (const { queryKey, queryHash, kind } of [...registry.keys.values()]) {
     if (cache) {
       const query = cache.get(queryHash);
@@ -320,16 +367,7 @@ function handleAuthStateEvent(
         continue;
       }
 
-      // A preload that was already observed or fetching couldn't be rebuilt
-      // at mount. TanStack v5 exposes its reset snapshot separately from the
-      // live state. Detach the live state first if they still share an object.
-      const snapshot = query.resetState;
-      if (snapshot?.data !== undefined) {
-        if (snapshot === query.state) query.setState({});
-        snapshot.data = undefined;
-        snapshot.dataUpdatedAt = 0;
-        snapshot.status = 'pending';
-      }
+      clearResetSnapshot(query);
 
       const isInitiatingQuery =
         event.source?.queryClient === queryClient &&
@@ -351,14 +389,11 @@ function handleAuthStateEvent(
       if (event.reason === 'logout') {
         if (isInitiatingQuery) {
           if (kind === 'access-token') {
-            // Preserve the initiating fetch so TanStack Query settles with the
-            // thrown FetchAccessTokenError, while immediately clearing any
-            // prior cached token value.
-            query.setState({
-              data: undefined,
-              dataUpdatedAt: 0,
-              isInvalidated: true,
-            });
+            // A manual update also replaces TanStack's cancellation snapshot.
+            // Otherwise unmount during retry backoff restores the old token.
+            // Leave the initiating fetch alive to deliver its terminal error.
+            query.setData(undefined, { manual: true, updatedAt: 0 });
+            query.invalidate();
           } else {
             // Preserve the initiating profile fetch so its 401/null result
             // settles cleanly at status: 'success', data: undefined instead of
@@ -429,6 +464,17 @@ function handleAuthStateEvent(
       void queryClient.invalidateQueries?.({ queryKey, exact: true });
     }
   }
+}
+
+// A preload that was already observed or fetching couldn't be rebuilt
+// at mount. Detach the live state before clearing a shared reset snapshot.
+function clearResetSnapshot(query: Query) {
+  const snapshot = query.resetState;
+  if (snapshot?.data === undefined) return;
+  if (snapshot === query.state) query.setState({});
+  snapshot.data = undefined;
+  snapshot.dataUpdatedAt = 0;
+  snapshot.status = 'pending';
 }
 
 function clearTokenQueryState(query: {

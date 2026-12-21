@@ -429,6 +429,8 @@ queries during a `QueryClient`'s first session. After logout, an account
 switch, or an explicit auth cache clear, remounting a hook on that client
 ignores `initialData`. Enabled queries can fetch fresh data. Calling
 `resetQueries()` after logout also keeps the previous credentials cleared.
+`useAccessToken` ignores `placeholderData`, including `keepPreviousData`,
+so a pending query cannot display a token from another account or resource.
 Each tab clears its caches on every terminal failure and deduplicates public
 logout notifications locally.
 

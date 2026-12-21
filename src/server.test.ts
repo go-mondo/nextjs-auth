@@ -439,6 +439,36 @@ describe('standalone auth handler', () => {
     },
   );
 
+  it('alternates successful writes even when an intervening rotation cannot fit in a cookie', async () => {
+    const { visit, path, post, refresh, send, snapshot, newWorker } =
+      await startRefreshTest();
+    const large = 'r'.repeat(2000);
+    for (const refresh_token of ['r1', large, 'r3', 'r4']) {
+      refresh.mockResolvedValueOnce({
+        access_token: `access-${refresh_token.slice(0, 2)}`,
+        refresh_token,
+        token_type: 'bearer',
+        expires_in: 600,
+      } as Awaited<ReturnType<typeof oidc.refreshTokenGrant>>);
+    }
+    const first = await send(snapshot());
+    const failed = await send(snapshot());
+    const latest = await send(snapshot());
+    expect(await failed.json()).toMatchObject({
+      error: 'ERR_FAILED_SESSION_UPDATE',
+    });
+    expect(failed.headers.getSetCookie()).toHaveLength(0);
+    expect(refresh.mock.calls.at(-1)?.[1]).toBe(large);
+    visit.deliver(latest);
+    visit.deliver(first);
+    newWorker();
+    expect(await (await visit(path)).json()).toMatchObject({
+      accessToken: 'access-r3',
+    });
+    expect((await visit(path, post)).status).toBe(200);
+    expect(refresh.mock.calls.at(-1)?.[1]).toBe('r3');
+  });
+
   it('alternates refresh cookies across a resource grant that writes nothing', async () => {
     const { visit, path, post, refresh, send, snapshot, newWorker } =
       await startRefreshTest();

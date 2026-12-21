@@ -1,6 +1,7 @@
 import {
   dehydrate,
   hydrate,
+  keepPreviousData,
   QueryClient,
   QueryObserver,
   type QueryObserverOptions,
@@ -53,7 +54,7 @@ const {
   resetTrackedUserSubject,
   subscribeAuthStateChange,
 } = await import('./auth-sync');
-const { useUserProfile } = await import('./user');
+const { fetchUserProfile, useUserProfile } = await import('./user');
 
 describe('real TanStack Query v5 integration for auth hooks', () => {
   let queryClient: QueryClient;
@@ -84,6 +85,187 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     harness.queryClient = null;
     vi.unstubAllGlobals();
   });
+
+  function observerForLastHook() {
+    return new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions,
+    );
+  }
+
+  it.each(['ERR_MISSING_SESSION', 'ERR_INVALID_REFRESH_TOKEN'])(
+    'does not restore a token on unmount during a retry after %s',
+    async (error) => {
+      const queryKey = ['token'];
+      const token = {
+        accessToken: 'alice',
+        expiresAt: Date.now() / 1000 + 600,
+      };
+      vi.stubGlobal(
+        'fetch',
+        vi
+          .fn()
+          .mockResolvedValueOnce(Response.json(token))
+          .mockResolvedValueOnce(Response.json({ error }, { status: 401 })),
+      );
+      useAccessToken({
+        queryKey,
+        retry: 3,
+        retryDelay: 1000,
+        staleTime: Infinity,
+      });
+      const observer = observerForLastHook();
+      const stop = observer.subscribe(() => {});
+      await observer.refetch({ cancelRefetch: false });
+      expect(observer.getCurrentResult().data).toEqual(token);
+      const pending = observer.refetch();
+      try {
+        await vi.waitFor(() =>
+          expect(observer.getCurrentResult().failureCount).toBe(1),
+        );
+        expect(observer.getCurrentResult().data).toBeUndefined();
+      } finally {
+        stop();
+        unmountHooks();
+      }
+      await pending;
+      expect(queryClient.getQueryData(queryKey)).toBeUndefined();
+      useAccessToken({ queryKey, staleTime: Infinity, enabled: false });
+      expect(observerForLastHook().getCurrentResult().data).toBeUndefined();
+    },
+  );
+
+  it.each(['default', 'custom'])(
+    'discards a hydrated %s token that had never mounted before the account changed',
+    async (key) => {
+      const server = new QueryClient();
+      const tokenKey =
+        key === 'default'
+          ? [
+              'mondo-auth',
+              'access-token',
+              '/auth/access-token',
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+            ]
+          : ['workspace', 'token'];
+      server.setQueryData(tokenKey, {
+        accessToken: 'alice',
+        expiresAt: Date.now() / 1000 + 600,
+      });
+      server.setQueryData(['mondo-auth', 'user-profile', '/auth/session'], {
+        sub: 'alice',
+      });
+      server.setQueryData(['unrelated'], 'keep');
+      hydrate(queryClient, dehydrate(server));
+      server.clear();
+      vi.stubGlobal('fetch', async () =>
+        Response.json({ user: { sub: 'bob' } }),
+      );
+      useUserProfile({ staleTime: Infinity });
+      const profile = observerForLastHook();
+      const stop = profile.subscribe(() => {});
+      try {
+        expect(profile.getCurrentResult().data).toEqual({ sub: 'alice' });
+        await profile.refetch();
+        expect(profile.getCurrentResult().data).toEqual({ sub: 'bob' });
+        if (key === 'default')
+          expect(queryClient.getQueryData(tokenKey)).toBeUndefined();
+      } finally {
+        stop();
+      }
+      useAccessToken({
+        ...(key === 'custom' && { queryKey: tokenKey }),
+        staleTime: Infinity,
+        enabled: false,
+      });
+      expect(observerForLastHook().getCurrentResult().data).toBeUndefined();
+      expect(queryClient.getQueryData(['unrelated'])).toBe('keep');
+    },
+  );
+
+  it('remembers a preloaded subject after the profile query is garbage collected', async () => {
+    const queryKey = ['profile'];
+    useUserProfile({
+      queryKey,
+      gcTime: 0,
+      staleTime: Infinity,
+      initialData: { sub: 'alice', tnt: 'tenant' },
+    });
+    const profile = observerForLastHook();
+    const stopProfile = profile.subscribe(() => {});
+    const cleanupProfile = harness.cleanups.pop();
+    useAccessToken({
+      enabled: false,
+      initialData: { accessToken: 'alice', expiresAt: Date.now() / 1000 + 600 },
+    });
+    const token = observerForLastHook();
+    const stopToken = token.subscribe(() => {});
+    try {
+      stopProfile();
+      cleanupProfile?.();
+      await vi.waitFor(() =>
+        expect(queryClient.getQueryState(queryKey)).toBeUndefined(),
+      );
+      expect(token.getCurrentResult().data).toMatchObject({
+        accessToken: 'alice',
+      });
+      vi.stubGlobal('fetch', async () =>
+        Response.json({ user: { sub: 'bob' } }),
+      );
+      expect(await fetchUserProfile()).toEqual({ sub: 'bob' });
+      expect(token.getCurrentResult().data).toBeUndefined();
+    } finally {
+      stopToken();
+    }
+  });
+
+  it.each(['hook', 'defaults'])(
+    'does not expose a %s placeholder token after a key change and logout',
+    async (source) => {
+      const token = {
+        accessToken: 'alice',
+        expiresAt: Date.now() / 1000 + 600,
+      };
+      if (source === 'defaults')
+        queryClient.setQueryDefaults(['token'], {
+          placeholderData: keepPreviousData,
+        });
+      const render = (id: number) =>
+        useAccessToken({
+          queryKey: ['token', id],
+          ...(id === 1 && { initialData: token }),
+          ...(source === 'hook' && { placeholderData: keepPreviousData }),
+          staleTime: Infinity,
+        });
+      vi.stubGlobal('fetch', async (url: string, init: RequestInit) =>
+        url === '/auth/session'
+          ? new Response(null, { status: 401 })
+          : new Promise<Response>((_, reject) => {
+              init.signal?.addEventListener('abort', () =>
+                reject(init.signal?.reason),
+              );
+            }),
+      );
+      render(1);
+      const observer = observerForLastHook();
+      const stop = observer.subscribe(() => {});
+      expect(observer.getCurrentResult().data).toEqual(token);
+      harness.cleanups.pop()?.();
+      render(2);
+      try {
+        observer.setOptions(harness.lastQueryOptions as QueryObserverOptions);
+        expect(observer.getCurrentResult().isFetching).toBe(true);
+        await fetchUserProfile();
+        expect(observer.getCurrentResult().data).toBeUndefined();
+        expect(observer.getCurrentResult().isPlaceholderData).toBe(false);
+      } finally {
+        stop();
+      }
+    },
+  );
 
   it.each(['clear', 'removeQueries'] as const)(
     'keeps mounted auth queries tracked across %s and refetch',

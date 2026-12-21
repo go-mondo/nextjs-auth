@@ -63,8 +63,8 @@ describe('queueRefreshGrant', () => {
       'r1',
       async () => ({ refresh_token: 'r2' }),
       0,
-      async ({ reserveRevision }) => {
-        expect(reserveRevision()).toBe(1);
+      async ({ revision }) => {
+        expect(revision).toBe(1);
         started();
         await pending;
         throw new Error('write failed');
@@ -78,9 +78,26 @@ describe('queueRefreshGrant', () => {
     await expect(first).rejects.toThrow('write failed');
     await expect(second).resolves.toMatchObject({
       refreshToken: 'r3',
-      revision: 2,
+      revision: 1,
     });
     expect(grant).toHaveBeenCalledWith('r2');
+  });
+
+  it('retains a written rotation when the access token is subsequently rejected', async () => {
+    await expect(
+      queueAndCommitRefreshGrant(
+        config,
+        'r1',
+        async () => ({ refresh_token: 'r2' }),
+        0,
+        async ({ markPersisted }) => {
+          markPersisted();
+          throw new Error('insufficient scope');
+        },
+      ),
+    ).rejects.toThrow('insufficient scope');
+    const next = await queueRefreshGrant(config, 'r1', async () => ({}));
+    expect(next).toMatchObject({ refreshToken: 'r2', revision: 2 });
   });
 
   it('keeps the refresh token when the server does not rotate it', async () => {

@@ -151,7 +151,7 @@ async function commitRefreshGrant<UserClaims extends Claims>(
   session: Session<UserClaims>,
   authorization: SessionAuthorization,
   options: GetAccessTokenOptions,
-  { tokens, refreshToken, reserveRevision }: ProviderGrant,
+  { tokens, refreshToken, revision, markPersisted }: ProviderGrant,
 ): Promise<AccessTokenResult> {
   if (!tokens.access_token) {
     throw new AccessTokenError(
@@ -159,11 +159,16 @@ async function commitRefreshGrant<UserClaims extends Claims>(
       'The refresh grant did not return an access token.',
     );
   }
-  const persist = (update: SessionAuthorization, rotationOnly = false) => {
+  const persist = async (
+    update: SessionAuthorization,
+    rotationOnly = false,
+  ) => {
     const state = overlayState(session);
-    state.grantRevision = reserveRevision();
+    state.grantRevision = revision;
     state.rotationOnly = rotationOnly;
-    return persistAuthorization(instance, session, update);
+    await persistAuthorization(instance, session, update);
+    // A rotation can be written even when scope or expiry validation fails.
+    markPersisted();
   };
   const persistRotation = async () => {
     if (refreshToken !== authorization.refreshToken) {

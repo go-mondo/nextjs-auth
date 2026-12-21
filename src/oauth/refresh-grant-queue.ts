@@ -76,8 +76,9 @@ type RefreshGrantQueue = Map<string, RefreshTokenLineage>;
 export type PendingRefreshGrant<Tokens> = {
   tokens: Tokens;
   refreshToken: string;
-  /** Reserve the next cookie revision only when an update will be written. */
-  reserveRevision: () => number;
+  /** Proposed revision. Only a successful write advances the cookie slot. */
+  revision: number;
+  markPersisted: () => void;
 };
 
 const queues = new WeakMap<Config, RefreshGrantQueue>();
@@ -117,11 +118,10 @@ export async function queueRefreshGrant<
     refreshToken,
     grant,
     storedRevision,
-    async ({ tokens, refreshToken, reserveRevision }) => ({
-      tokens,
-      refreshToken,
-      revision: reserveRevision(),
-    }),
+    async ({ tokens, refreshToken, revision, markPersisted }) => {
+      markPersisted();
+      return { tokens, refreshToken, revision };
+    },
   );
 }
 
@@ -191,11 +191,14 @@ export async function queueAndCommitRefreshGrant<
       // Cookie slots alternate by revision. A grant with no write must not
       // move the next update back onto the preceding response's slot.
       activeLineage.revision = Math.max(activeLineage.revision, storedRevision);
-      let reserved: number | undefined;
+      const revision = activeLineage.revision + 1;
       const committed = await commit({
         tokens,
         refreshToken: next,
-        reserveRevision: () => (reserved ??= ++activeLineage.revision),
+        revision,
+        markPersisted: () => {
+          activeLineage.revision = revision;
+        },
       });
       if (activeLineage.invalidated) throw new RefreshGrantInvalidatedError();
       return committed;

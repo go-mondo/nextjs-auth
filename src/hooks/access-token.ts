@@ -92,9 +92,9 @@ export type UseAccessTokenQueryKey = readonly [
 /**
  * Options accepted by {@link useAccessToken}.
  *
- * All normal TanStack Query options are supported except `queryFn` and
- * `queryKey`, which are owned by the hook. Pass `queryKey` here to override the
- * default key.
+ * The hook owns `queryFn` and ignores `placeholderData` so credentials from
+ * another key cannot appear during a fetch or after logout. Pass `queryKey`
+ * here to override the default key.
  */
 export type UseAccessTokenOptions<
   TData = AccessTokenResult,
@@ -402,6 +402,7 @@ export function useAccessToken<
     },
     ...queryOptions,
     initialData: undefined,
+    placeholderData: undefined,
   } as UseQueryOptions<AccessTokenResult, Error, TData, TQueryKey>);
 }
 

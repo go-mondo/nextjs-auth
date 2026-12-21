@@ -57,7 +57,7 @@ const seenNonces = new Set<string>();
 let channel: BroadcastChannel | undefined;
 let storageListener: ((event: StorageEvent) => void) | undefined;
 let lastTrackedSubject: string | null | undefined;
-let refusedProfile: { subject: string; generation: number } | undefined;
+let cachedProfile: { subject: string; generation: number } | undefined;
 let refreshFailureLatched = false;
 let missingSessionLatched = false;
 let latchedSubject: string | null | undefined;
@@ -358,11 +358,11 @@ export function reportMissingSession(source?: AuthStateChangeSource): void {
   observedSignedOutSinceLatch = true;
 }
 
-// A projection refusal hides the cached profile without ending the session.
-// Retain its subject for the next comparison, without treating it as a
-// successful sign-in or rearming a terminal failure.
-export function rememberRefusedProfile(subject: string): void {
-  refusedProfile = { subject, generation: getAuthGeneration() };
+// The profile query can be garbage collected or hidden by a projection
+// refusal while a token is still cached. Remember only the subject, without
+// treating a preload as a successful sign-in or rearming a terminal failure.
+export function rememberCachedSubject(subject: string): void {
+  cachedProfile = { subject, generation: getAuthGeneration() };
 }
 
 /**
@@ -377,11 +377,11 @@ export function trackUserSubject(
 ): void {
   const normalized =
     typeof subject === 'string' && subject.length > 0 ? subject : null;
-  const refusedSubject =
-    refusedProfile?.generation === authGeneration
-      ? refusedProfile.subject
+  const cachedSubject =
+    cachedProfile?.generation === authGeneration
+      ? cachedProfile.subject
       : undefined;
-  refusedProfile = undefined;
+  cachedProfile = undefined;
 
   if (normalized === null) {
     if (lastTrackedSubject !== undefined && lastTrackedSubject !== null) {
@@ -399,7 +399,7 @@ export function trackUserSubject(
   // A cached profile can predate the most recent imperative observation.
   if (
     (previousSubject && previousSubject !== normalized) ||
-    (refusedSubject && refusedSubject !== normalized)
+    (cachedSubject && cachedSubject !== normalized)
   ) {
     notifyAuthStateChange('identity-change', normalized, source);
     return;
@@ -447,7 +447,7 @@ export function trackUserSubject(
  */
 export function resetTrackedUserSubject(): void {
   lastTrackedSubject = undefined;
-  refusedProfile = undefined;
+  cachedProfile = undefined;
   refreshFailureLatched = false;
   missingSessionLatched = false;
   latchedSubject = undefined;
