@@ -22,6 +22,7 @@ import {
   subscribeAuthStateChange,
 } from './auth-sync';
 import {
+  authStructuralSharing,
   registerAuthQuery,
   resolveQueryHash,
   seedAuthQuery,
@@ -401,6 +402,11 @@ export function useAccessToken<
       );
     },
     ...queryOptions,
+    structuralSharing: authStructuralSharing(
+      queryClient,
+      resolvedQueryKey,
+      queryOptions.structuralSharing,
+    ),
     initialData: undefined,
     placeholderData: undefined,
   } as UseQueryOptions<AccessTokenResult, Error, TData, TQueryKey>);

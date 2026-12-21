@@ -93,6 +93,260 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     );
   }
 
+  const alice = { sub: 'alice', tnt: 'a' };
+  const aliceToken = {
+    accessToken: 'alice-a',
+    expiresAt: Math.floor(Date.now() / 1000) + 600,
+  };
+
+  it.each(['logout', 'identity-change', 'clear'] as const)(
+    'rejects replay of a hydration snapshot after %s, including after a reset',
+    async (reason) => {
+      const queryKey = ['workspace', 'token'];
+      const server = new QueryClient();
+      server.setQueryData(queryKey, aliceToken, {
+        updatedAt: Date.now() - 1000,
+      });
+      const snapshot = dehydrate(server);
+      server.clear();
+      hydrate(queryClient, snapshot);
+      useAccessToken({ queryKey, enabled: false, staleTime: Infinity });
+      const observer = observerForLastHook();
+      const seen: unknown[] = [];
+      const stop = observer.subscribe(({ data }) => seen.push(data));
+      try {
+        expect(observer.getCurrentResult().data).toEqual(aliceToken);
+        if (reason === 'logout') {
+          vi.stubGlobal(
+            'fetch',
+            async () => new Response(null, { status: 401 }),
+          );
+          await fetchUserProfile();
+        } else {
+          notifyAuthStateChange(
+            reason,
+            reason === 'identity-change' ? 'bob' : null,
+          );
+        }
+        hydrate(queryClient, snapshot);
+        expect(observer.getCurrentResult().data).toBeUndefined();
+        await queryClient.resetQueries();
+        hydrate(queryClient, snapshot);
+        expect(observer.getCurrentResult().data).toBeUndefined();
+        expect(seen).not.toContainEqual(aliceToken);
+        const fresh = { ...aliceToken, accessToken: 'bob-b' };
+        vi.stubGlobal('fetch', async () => Response.json(fresh));
+        await observer.refetch();
+        hydrate(queryClient, snapshot);
+        expect(observer.getCurrentResult().data).toEqual(fresh);
+      } finally {
+        stop();
+      }
+    },
+  );
+
+  it.each(['before', 'after'])(
+    'discards a streamed token when its custom key first mounts %s the old promise resolves',
+    async (timing) => {
+      const server = new QueryClient();
+      const queryKey = ['workspace', 'streamed'];
+      let release!: (token: AccessTokenResult) => void;
+      const pending = new Promise<AccessTokenResult>((resolve) => {
+        release = resolve;
+      });
+      const prefetch = server.prefetchQuery({
+        queryKey,
+        queryFn: () => pending,
+      });
+      hydrate(
+        queryClient,
+        dehydrate(server, { shouldDehydrateQuery: () => true }),
+      );
+      const streamed = queryClient.getQueryCache().find({ queryKey })?.promise;
+      useUserProfile({ initialData: alice, staleTime: Infinity });
+      const profile = observerForLastHook();
+      const stop = profile.subscribe(() => {});
+      vi.stubGlobal('fetch', async () =>
+        Response.json({ user: { sub: 'bob', tnt: 'b' } }),
+      );
+      await profile.refetch();
+      if (timing === 'after') {
+        release(aliceToken);
+        await streamed;
+      }
+      useAccessToken({ queryKey, enabled: false, staleTime: Infinity });
+      const observer = observerForLastHook();
+      const unsubscribe = observer.subscribe(() => {});
+      try {
+        release(aliceToken);
+        await prefetch;
+        await streamed?.catch(() => {});
+        expect(profile.getCurrentResult().data).toMatchObject({ sub: 'bob' });
+        expect(observer.getCurrentResult().data).toBeUndefined();
+      } finally {
+        unsubscribe();
+        stop();
+        server.clear();
+      }
+    },
+  );
+
+  it.each([
+    { sub: 'bob', tnt: 'a' },
+    { sub: 'alice', tnt: 'b' },
+  ])(
+    'invalidates tokens when a replacement preload changes identity to $sub in $tnt',
+    async (replacement) => {
+      useUserProfile({
+        queryKey: ['profile'],
+        initialData: alice,
+        gcTime: 0,
+        staleTime: Infinity,
+      });
+      const stopProfile = observerForLastHook().subscribe(() => {});
+      const cleanup = harness.cleanups.pop();
+      useAccessToken({ initialData: aliceToken, enabled: false });
+      const token = observerForLastHook();
+      const stopToken = token.subscribe(() => {});
+      stopProfile();
+      cleanup?.();
+      await vi.waitFor(() =>
+        expect(queryClient.getQueryState(['profile'])).toBeUndefined(),
+      );
+      expect(token.getCurrentResult().data).toEqual(aliceToken);
+      vi.stubGlobal('fetch', async () => Response.json({ user: replacement }));
+      useUserProfile({
+        queryKey: ['profile'],
+        initialData: replacement,
+        staleTime: Infinity,
+      });
+      const incoming = observerForLastHook();
+      const stop = incoming.subscribe(() => {});
+      try {
+        expect(incoming.getCurrentResult().data).toEqual(replacement);
+        expect(token.getCurrentResult().data).toBeUndefined();
+        await incoming.refetch();
+        expect(token.getCurrentResult().data).toBeUndefined();
+      } finally {
+        stop();
+        stopToken();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'clears imperative and hook tokens on a tenant switch (intermediate profile omits tnt: %s)',
+    async (omitTenant) => {
+      let tnt: string | undefined = 'a';
+      vi.stubGlobal('fetch', async (url: string) =>
+        Response.json(
+          url === '/auth/session'
+            ? { user: { sub: 'alice', tnt } }
+            : { ...aliceToken, accessToken: `alice-${tnt}` },
+        ),
+      );
+      const provider = createAccessTokenProvider();
+      const changes = vi.fn();
+      const off = subscribeAuthStateChange(changes);
+      useAccessToken({ enabled: false });
+      const token = observerForLastHook();
+      const stop = token.subscribe(() => {});
+      try {
+        await fetchUserProfile();
+        await token.refetch();
+        expect(await provider.getAccessToken()).toEqual(aliceToken);
+        if (omitTenant) {
+          tnt = undefined;
+          await fetchUserProfile();
+          expect(changes).not.toHaveBeenCalled();
+          expect(token.getCurrentResult().data).toEqual(aliceToken);
+        }
+        tnt = 'b';
+        await fetchUserProfile();
+        expect(token.getCurrentResult().data).toBeUndefined();
+        expect(await provider.getAccessToken()).toMatchObject({
+          accessToken: 'alice-b',
+        });
+        await fetchUserProfile();
+        expect(changes).toHaveBeenCalledTimes(1);
+        expect(changes).toHaveBeenCalledWith(
+          expect.objectContaining({
+            reason: 'identity-change',
+            subject: 'alice',
+          }),
+        );
+      } finally {
+        stop();
+        off();
+        provider.dispose();
+      }
+    },
+  );
+
+  it.each(['hook', 'defaults'])(
+    'clears every query despite a %s structural sharing function',
+    async (source) => {
+      const merge = vi.fn((_old: unknown, data: unknown) => {
+        if (data == null) throw new Error('expected an object');
+        return data;
+      });
+      const options = source === 'hook' ? { structuralSharing: merge } : {};
+      if (source === 'defaults')
+        queryClient.setQueryDefaults([], { structuralSharing: merge });
+      useAccessToken({ ...options, initialData: aliceToken, enabled: false });
+      const token = observerForLastHook();
+      useUserProfile({ ...options, initialData: alice, enabled: false });
+      const profile = observerForLastHook();
+      useAccessToken({
+        queryKey: ['second'],
+        initialData: aliceToken,
+        enabled: false,
+      });
+      const second = observerForLastHook();
+      const observers = [token, profile, second];
+      const stops = observers.map((o) => o.subscribe(() => {}));
+      // The initial profile can be shared normally. Clearing is unconditional.
+      merge.mockClear();
+      vi.stubGlobal('fetch', async () =>
+        Response.json({ error: 'ERR_MISSING_SESSION' }, { status: 401 }),
+      );
+      try {
+        await token.refetch();
+        expect(token.getCurrentResult().error).toMatchObject({
+          rawError: 'ERR_MISSING_SESSION',
+        });
+        expect(observers.map((o) => o.getCurrentResult().data)).toEqual([
+          undefined,
+          undefined,
+          undefined,
+        ]);
+        expect(merge).not.toHaveBeenCalled();
+      } finally {
+        for (const stop of stops) stop();
+      }
+    },
+  );
+
+  it('refetches an invalidated disabled profile once when enabled', async () => {
+    const fetch = vi.fn(async () => Response.json({ user: { sub: 'bob' } }));
+    vi.stubGlobal('fetch', fetch);
+    useUserProfile({ enabled: false, staleTime: Infinity, initialData: alice });
+    const profile = observerForLastHook();
+    const stop = profile.subscribe(() => {});
+    try {
+      notifyAuthStateChange('identity-change', 'bob');
+      expect(profile.getCurrentResult().data).toBeUndefined();
+      expect(fetch).not.toHaveBeenCalled();
+      profile.setOptions({ ...profile.options, enabled: true });
+      expect(profile.getCurrentResult().isFetching).toBe(true);
+      await profile.refetch({ cancelRefetch: false });
+      expect(profile.getCurrentResult().data).toEqual({ sub: 'bob' });
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      stop();
+    }
+  });
+
   it.each(['ERR_MISSING_SESSION', 'ERR_INVALID_REFRESH_TOKEN'])(
     'does not restore a token on unmount during a retry after %s',
     async (error) => {
@@ -113,6 +367,7 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
         retry: 3,
         retryDelay: 1000,
         staleTime: Infinity,
+        structuralSharing: (previous, incoming) => incoming ?? previous,
       });
       const observer = observerForLastHook();
       const stop = observer.subscribe(() => {});

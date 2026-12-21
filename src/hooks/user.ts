@@ -13,13 +13,16 @@ import {
   clearLogoutPending,
   getAuthGeneration,
   isLogoutPendingForSubject,
-  rememberCachedSubject,
+  type ProfileIdentity,
+  profileIdentity,
+  rememberCachedIdentity,
   reportMissingSession,
   subscribeAuthStateChange,
-  trackUserSubject,
+  trackUserIdentity,
 } from './auth-sync';
 import {
-  differentCachedSubject,
+  authStructuralSharing,
+  differentCachedIdentity,
   registerAuthQuery,
   resolveQueryHash,
   seedAuthQuery,
@@ -108,7 +111,7 @@ export async function fetchUserProfile<UserClaims extends Claims = Claims>(
 async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
   options: FetchUserProfileOptions,
   source?: AuthStateChangeSource,
-  previousSubject?: string,
+  previous?: ProfileIdentity,
 ): Promise<UserProfile<UserClaims> | undefined> {
   const { request, route = getPublicSessionRoute() } = options;
   const unsubscribe = subscribeAuthStateChange(() => {});
@@ -131,7 +134,7 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
     if (response.status === 403) {
       // A 403 may come from a custom session projection refusal rather than a
       // missing session; return undefined without terminating cached tokens.
-      if (previousSubject) rememberCachedSubject(previousSubject);
+      if (previous) rememberCachedIdentity(previous);
       return undefined;
     }
 
@@ -147,12 +150,9 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
       return undefined;
     }
 
-    const subject =
-      profile && typeof (profile as Record<string, unknown>).sub === 'string'
-        ? ((profile as Record<string, unknown>).sub as string)
-        : null;
+    const identity = profileIdentity(profile);
 
-    if (profile && isLogoutPendingForSubject(subject)) {
+    if (profile && isLogoutPendingForSubject(identity?.subject ?? null)) {
       // Suppress outgoing-account profile results while a logout POST is still
       // pending so focus or background refetches cannot restore the old user.
       return undefined;
@@ -164,10 +164,10 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
 
     if (profile) {
       clearLogoutPending();
-      trackUserSubject(
-        subject,
+      trackUserIdentity(
+        identity,
         source,
-        (subject && differentCachedSubject(subject)) || previousSubject,
+        (identity && differentCachedIdentity(identity)) ?? previous,
       );
     } else {
       // Explicit signed-out JSON responses (e.g. `{ user: null }`) confirm no
@@ -247,9 +247,7 @@ export function useUserProfile<
           route,
         },
         { queryClient, queryHash },
-        isRecord(previous) && typeof previous.sub === 'string'
-          ? previous.sub
-          : undefined,
+        profileIdentity(previous),
       );
       return profile ?? null;
     },
@@ -258,6 +256,11 @@ export function useUserProfile<
       return userSelect ? userSelect(normalized) : (normalized as TData);
     },
     ...queryOptions,
+    structuralSharing: authStructuralSharing(
+      queryClient,
+      resolvedQueryKey,
+      queryOptions.structuralSharing,
+    ),
     initialData: undefined,
   } as unknown as UseQueryOptions<
     UserProfile<UserClaims> | null,

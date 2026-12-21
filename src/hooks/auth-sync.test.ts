@@ -9,7 +9,7 @@ import {
   reportMissingSession,
   resetTrackedUserSubject,
   subscribeAuthStateChange,
-  trackUserSubject,
+  trackUserIdentity,
 } from './auth-sync';
 
 class MockBroadcastChannel {
@@ -148,7 +148,7 @@ describe('auth-sync cross-tab invalidation', () => {
     const local = vi.fn();
     const off = subscribeAuthStateChange(local);
     try {
-      trackUserSubject('alice');
+      trackUserIdentity({ subject: 'alice' });
       onLogoutFormSubmit();
       reportMissingSession();
       reportMissingSession();
@@ -159,7 +159,7 @@ describe('auth-sync cross-tab invalidation', () => {
         sessionMissing: true,
       });
       resetTrackedUserSubject();
-      trackUserSubject('alice');
+      trackUserIdentity({ subject: 'alice' });
       peer.postMessage(messages[0]);
       expect(isLogoutPending()).toBe(true);
       peer.postMessage(messages[1]);
@@ -276,17 +276,17 @@ describe('auth-sync cross-tab invalidation', () => {
       events.push(event);
     });
 
-    trackUserSubject('user_a');
+    trackUserIdentity({ subject: 'user_a' });
     expect(events).toEqual([]);
 
-    trackUserSubject('user_b');
+    trackUserIdentity({ subject: 'user_b' });
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({
       reason: 'identity-change',
       subject: 'user_b',
     });
 
-    trackUserSubject(null);
+    trackUserIdentity(undefined);
     expect(events).toHaveLength(2);
     expect(events[1]).toMatchObject({
       reason: 'logout',

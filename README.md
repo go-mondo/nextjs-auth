@@ -421,14 +421,18 @@ own, apps that cache tokens or user profiles in the browser (`useUserProfile`,
 `onSubmit={onLogoutFormSubmit}` on their logout form (or call
 `notifyAuthStateChange('logout')` when starting a programmatic logout or
 landing on a dedicated signed-out page). Terminal `401` responses
-(`ERR_MISSING_SESSION`, `ERR_INVALID_REFRESH_TOKEN`) and profile subject
-changes also broadcast invalidation across tabs automatically.
+(`ERR_MISSING_SESSION`, `ERR_INVALID_REFRESH_TOKEN`) also trigger automatic
+invalidation across tabs. A change to the profile subject (`sub`) or a switch
+between known tenants (`tnt`) does the same. If a profile omits `tnt`, the
+SDK keeps the last known tenant for that subject.
 
-The auth hooks use `initialData` from hook options or query defaults to seed
-queries during a `QueryClient`'s first session. After logout, an account
-switch, or an explicit auth cache clear, remounting a hook on that client
-ignores `initialData`. Enabled queries can fetch fresh data. Calling
-`resetQueries()` after logout also keeps the previous credentials cleared.
+Auth hooks accept hydrated preloads and `initialData` from hook options or
+query defaults during a `QueryClient`'s first session. After logout, an
+identity change, or an explicit auth cache clear, hooks on that client
+ignore new preloads and `initialData` that could belong to the old session.
+Enabled queries can fetch fresh data. Clearing credentials bypasses custom
+`structuralSharing` functions, and `resetQueries()` after logout keeps
+the previous credentials cleared.
 `useAccessToken` ignores `placeholderData`, including `keepPreviousData`,
 so a pending query cannot display a token from another account or resource.
 Each tab clears its caches on every terminal failure and deduplicates public

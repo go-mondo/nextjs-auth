@@ -8,7 +8,10 @@ import {
   type AuthStateChangeEvent,
   getAuthGeneration,
   isLogoutPending,
-  rememberCachedSubject,
+  identitiesDiffer,
+  type ProfileIdentity,
+  profileIdentity,
+  rememberCachedIdentity,
   subscribeAuthCache,
 } from './auth-sync';
 
@@ -25,17 +28,17 @@ type ClientAuthRegistry = {
   keys: Map<string, TrackedAuthQuery>;
   unsubscribeAuth?: () => void;
   unsubscribeCache?: () => void;
-  readProfile?: (subject: string) => string | undefined;
+  readProfile?: (identity: ProfileIdentity) => ProfileIdentity | undefined;
 };
 
 const registries = new WeakMap<QueryClient, ClientAuthRegistry>();
 // Query defaults and hook props can outlive every cache entry and observer.
 // Treat them as bootstrap data for the client's original auth generation.
 const seedGenerations = new WeakMap<QueryClient, number>();
-// Arbitrary custom keys cannot be identified as auth queries until a hook
-// uses them. Remember which cache versions predate the last invalidation
-// without retaining their credentials or clearing unrelated app queries.
-const invalidatedPreloads = new WeakMap<object, number>();
+// Only queries already coordinated by the SDK can carry across an auth
+// boundary. A streamed preload may finish later and increment dataUpdateCount
+// even though it belongs to the old session.
+const managedQueries = new WeakSet<Query>();
 const profileReaders = new Set<
   NonNullable<ClientAuthRegistry['readProfile']>
 >();
@@ -60,18 +63,28 @@ export function seedAuthQuery(
   const generation = getAuthGeneration();
   if (!seedGenerations.has(client)) seedGenerations.set(client, generation);
 
+  const bootstrap =
+    seedGenerations.get(client) === generation && !isLogoutPending();
   const existing = cache.get(queryHash);
+  if (!bootstrap && (!existing || !managedQueries.has(existing))) {
+    // An unregistered key may have hydrated before or after invalidation.
+    // Adopt it only as an empty query. Never cancel unrelated application
+    // queries until an auth hook actually claims the key.
+    const query =
+      existing ??
+      cache.build<unknown>(client, {
+        ...options,
+        queryKey,
+        queryHash,
+        initialData: undefined,
+      });
+    managedQueries.add(query);
+    void query.cancel({ silent: true, revert: false });
+    clearResetSnapshot(query);
+    clearTokenQueryState(query);
+    return;
+  }
   if (existing) {
-    if (invalidatedPreloads.get(existing) === existing.state.dataUpdateCount) {
-      invalidatedPreloads.delete(existing);
-      void existing.cancel({ silent: true, revert: false });
-      if (existing.getObserversCount() === 0) {
-        cache.remove(existing);
-        return;
-      }
-      clearResetSnapshot(existing);
-      clearTokenQueryState(existing);
-    }
     // Hydration and setQueryData can create a query with its own initialData
     // before the first hook runs. Keep the current state, but rebuild an idle
     // preload without its reset snapshot. Never detach a live observer or
@@ -91,7 +104,6 @@ export function seedAuthQuery(
     }
     return;
   }
-  if (seedGenerations.get(client) !== generation || isLogoutPending()) return;
   const defaults = client.defaultQueryOptions({
     ...options,
     queryKey,
@@ -115,9 +127,11 @@ export function seedAuthQuery(
 
 // Imperative fetches have no query key. Check the same raw profiles that
 // mounted observers and future remounts can still read, including hydration.
-export function differentCachedSubject(subject: string): string | undefined {
+export function differentCachedIdentity(
+  identity: ProfileIdentity,
+): ProfileIdentity | undefined {
   for (const read of profileReaders) {
-    const cached = read(subject);
+    const cached = read(identity);
     if (cached) return cached;
   }
   return undefined;
@@ -222,10 +236,13 @@ export function registerAuthQuery(
   };
   tracked.mounts += 1;
   registry.keys.set(queryHash, tracked);
-  if (kind === 'profile') {
-    rememberProfile(queryClient.getQueryCache?.()?.get(queryHash)?.state.data);
-  }
+  const query = queryClient.getQueryCache?.()?.get(queryHash);
+  if (query) managedQueries.add(query);
   ensureSubscribed(queryClient, registry);
+  if (kind === 'profile') {
+    const identity = profileIdentity(query?.state.data);
+    if (identity) rememberCachedIdentity(identity, { queryClient, queryHash });
+  }
 
   const activeRegistry = registry;
   return () => {
@@ -236,12 +253,6 @@ export function registerAuthQuery(
   };
 }
 
-function rememberProfile(data: unknown): void {
-  if (isPlainObject(data) && typeof data.sub === 'string' && data.sub) {
-    rememberCachedSubject(data.sub);
-  }
-}
-
 // Hydration can populate SDK keys before their components ever mount.
 function trackPreload(registry: ClientAuthRegistry, query: Query) {
   const { queryHash, queryKey } = query;
@@ -249,7 +260,8 @@ function trackPreload(registry: ClientAuthRegistry, query: Query) {
   const name = queryKey[1];
   if (name !== 'access-token' && name !== 'user-profile') return;
   const kind = name === 'user-profile' ? 'profile' : 'access-token';
-  if (kind === 'profile') rememberProfile(query.state.data);
+  const identity = kind === 'profile' && profileIdentity(query.state.data);
+  if (identity) rememberCachedIdentity(identity);
   registry.keys.set(queryHash, { queryKey, queryHash, kind, mounts: 0 });
 }
 
@@ -280,26 +292,34 @@ function ensureSubscribed(
   ) {
     const cache = queryClient.getQueryCache();
     if (cache && typeof cache.subscribe === 'function') {
-      for (const query of cache.getAll()) trackPreload(registry, query);
-      registry.readProfile = (subject) => {
+      const observeAdded = (query: Query) => {
+        if (
+          registry.keys.get(query.queryHash)?.mounts &&
+          query.options.queryFn
+        ) {
+          managedQueries.add(query);
+        } else if (
+          seedGenerations.get(queryClient) === getAuthGeneration() &&
+          !isLogoutPending()
+        ) {
+          trackPreload(registry, query);
+        }
+      };
+      for (const query of cache.getAll()) observeAdded(query);
+      registry.readProfile = (identity) => {
         for (const tracked of registry.keys.values()) {
           if (tracked.kind !== 'profile') continue;
-          const data = cache.get(tracked.queryHash)?.state.data;
-          if (
-            isPlainObject(data) &&
-            typeof data.sub === 'string' &&
-            data.sub &&
-            data.sub !== subject
-          ) {
-            return data.sub;
-          }
+          const cached = profileIdentity(
+            cache.get(tracked.queryHash)?.state.data,
+          );
+          if (cached && identitiesDiffer(cached, identity)) return cached;
         }
         return undefined;
       };
       profileReaders.add(registry.readProfile);
       registry.unsubscribeCache = cache.subscribe((cacheEvent) => {
         if (cacheEvent.type === 'added') {
-          trackPreload(registry, cacheEvent.query);
+          observeAdded(cacheEvent.query);
           return;
         }
         if (cacheEvent.type !== 'removed') {
@@ -310,7 +330,7 @@ function ensureSubscribed(
         // Removal detaches the query from the cache, but mounted observers
         // continue to read its state until a render or refetch replaces it.
         if (tracked && query.getObserversCount() > 0) {
-          if (tracked.kind === 'profile') query.setData(null);
+          if (tracked.kind === 'profile') clearProfileQueryState(query, true);
           else clearTokenQueryState(query);
         }
         forgetUnmountedQuery(registry, query.queryHash);
@@ -344,12 +364,6 @@ function handleAuthStateEvent(
   const hasRealCache = typeof queryClient.getQueryCache === 'function';
   const cache = hasRealCache ? queryClient.getQueryCache() : undefined;
 
-  for (const query of cache?.getAll() ?? []) {
-    if (!registry.keys.has(query.queryHash)) {
-      invalidatedPreloads.set(query, query.state.dataUpdateCount);
-    }
-  }
-
   for (const { queryKey, queryHash, kind } of [...registry.keys.values()]) {
     if (cache) {
       const query = cache.get(queryHash);
@@ -357,90 +371,46 @@ function handleAuthStateEvent(
         continue;
       }
 
-      const observersCount = query.getObserversCount();
-
-      // Truly unmounted cached query (zero observers): remove completely so a
-      // later remount (even with `staleTime: Infinity`) cannot read stale data.
-      if (observersCount === 0) {
+      const isInitiatingQuery =
+        event.source?.queryClient === queryClient &&
+        event.source.queryHash === queryHash;
+      clearResetSnapshot(query);
+      // Keep the incoming profile even if it was just seeded and is waiting
+      // for its first observer to subscribe.
+      if (
+        event.reason === 'identity-change' &&
+        isInitiatingQuery &&
+        kind === 'profile'
+      ) {
+        continue;
+      }
+      if (query.getObserversCount() === 0) {
         void query.cancel({ silent: true, revert: false });
         cache.remove(query);
         continue;
       }
 
-      clearResetSnapshot(query);
-
-      const isInitiatingQuery =
-        event.source?.queryClient === queryClient &&
-        event.source.queryHash === queryHash;
-
-      if (event.reason === 'clear') {
-        // Explicit cache clear: cancel pending work and drop cached data
-        // consistently with AccessTokenProvider without initiating logout.
-        void query.cancel({ silent: true, revert: false });
-        if (kind === 'profile') {
-          query.setData(null);
-          query.setState({ isInvalidated: true });
-        } else {
-          clearTokenQueryState(query);
-        }
-        continue;
-      }
-
-      if (event.reason === 'logout') {
-        if (isInitiatingQuery) {
-          if (kind === 'access-token') {
-            // A manual update also replaces TanStack's cancellation snapshot.
-            // Otherwise unmount during retry backoff restores the old token.
-            // Leave the initiating fetch alive to deliver its terminal error.
-            query.setData(undefined, { manual: true, updatedAt: 0 });
-            query.invalidate();
-          } else {
-            // Preserve the initiating profile fetch so its 401/null result
-            // settles cleanly at status: 'success', data: undefined instead of
-            // surfacing a CancelledError.
-            query.setData(null);
-          }
-          continue;
-        }
-
-        // Silently cancel and clear immediately WITHOUT refetching so an
-        // in-flight logout POST cannot repopulate the outgoing account, a
-        // revoked refresh token cannot trigger a refetch loop, and cancelled
-        // work never surfaces CancelledError on the observer.
-        void query.cancel({ silent: true, revert: false });
-        if (kind === 'profile') {
-          query.setData(null);
-        } else {
-          clearTokenQueryState(query);
-        }
-        continue;
-      }
-
-      // `identity-change` for a mounted query (observersCount > 0):
-      if (isInitiatingQuery && kind === 'profile') {
-        // This profile query just fetched the new user's profile and triggered
-        // the identity-change notification; let its fetch settle naturally.
+      if (event.reason === 'logout' && isInitiatingQuery) {
+        // Manual writes replace TanStack's cancellation snapshot, so retry
+        // cancellation cannot restore credentials. Let the request settle.
+        query.setData(kind === 'profile' ? null : undefined, {
+          manual: true,
+          updatedAt: clearedAt(query),
+        });
+        if (kind === 'access-token') query.invalidate();
         continue;
       }
 
       void query.cancel({ silent: true, revert: false });
       if (kind === 'profile') {
-        query.setData(null);
-        if (query.isActive()) {
-          void queryClient.invalidateQueries({
-            predicate: (candidate) => candidate.queryHash === queryHash,
-          });
-        }
+        clearProfileQueryState(query, event.reason !== 'logout');
       } else {
-        // Explicitly clear token state instead of calling `resetQueries`, which
-        // would restore `initialData` from the previous account while the
-        // refetch is pending or if it fails.
         clearTokenQueryState(query);
-        if (query.isActive()) {
-          void queryClient.invalidateQueries({
-            predicate: (candidate) => candidate.queryHash === queryHash,
-          });
-        }
+      }
+      if (event.reason === 'identity-change' && query.isActive()) {
+        void queryClient.invalidateQueries({
+          predicate: (candidate) => candidate.queryHash === queryHash,
+        });
       }
       continue;
     }
@@ -466,27 +436,55 @@ function handleAuthStateEvent(
   }
 }
 
-// A preload that was already observed or fetching couldn't be rebuilt
-// at mount. Detach the live state before clearing a shared reset snapshot.
+// TanStack compares timestamps when it hydrates. A cleared query, including
+// its reset state, must be at least as recent as the snapshot it supersedes.
+function clearedAt(query: Query): number {
+  return Math.max(Date.now(), query.state.dataUpdatedAt);
+}
+
 function clearResetSnapshot(query: Query) {
   const snapshot = query.resetState;
-  if (snapshot?.data === undefined) return;
+  if (!snapshot) return;
   if (snapshot === query.state) query.setState({});
   snapshot.data = undefined;
-  snapshot.dataUpdatedAt = 0;
+  snapshot.dataUpdatedAt = clearedAt(query);
   snapshot.status = 'pending';
 }
 
-function clearTokenQueryState(query: {
-  setState: (state: Record<string, unknown>) => void;
-}): void {
+function clearProfileQueryState(query: Query, isInvalidated: boolean): void {
+  query.setState({
+    data: null,
+    dataUpdatedAt: clearedAt(query),
+    status: 'success',
+    fetchStatus: 'idle',
+    error: null,
+    errorUpdatedAt: 0,
+    isInvalidated,
+  });
+}
+
+function clearTokenQueryState(query: Query): void {
   query.setState({
     data: undefined,
-    dataUpdatedAt: 0,
+    dataUpdatedAt: clearedAt(query),
     status: 'pending',
     fetchStatus: 'idle',
     error: null,
     errorUpdatedAt: 0,
     isInvalidated: true,
   });
+}
+
+// Clearing credentials is unconditional. Never pass internal null/undefined
+// values to a merge function that expects a successful endpoint response.
+export function authStructuralSharing(
+  client: QueryClient,
+  queryKey: QueryKey,
+  sharing: Query['options']['structuralSharing'],
+) {
+  const merge =
+    sharing ?? client.defaultQueryOptions?.({ queryKey }).structuralSharing;
+  if (typeof merge !== 'function') return merge;
+  return (previous: unknown, incoming: unknown) =>
+    incoming == null ? incoming : merge(previous, incoming);
 }

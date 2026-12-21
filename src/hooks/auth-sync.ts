@@ -56,11 +56,13 @@ const cacheListeners = new Set<AuthStateChangeListener>();
 const seenNonces = new Set<string>();
 let channel: BroadcastChannel | undefined;
 let storageListener: ((event: StorageEvent) => void) | undefined;
-let lastTrackedSubject: string | null | undefined;
-let cachedProfile: { subject: string; generation: number } | undefined;
+let lastIdentity: ProfileIdentity | null | undefined;
+let cachedProfile:
+  | { identity: ProfileIdentity; generation: number }
+  | undefined;
 let refreshFailureLatched = false;
 let missingSessionLatched = false;
-let latchedSubject: string | null | undefined;
+let latchedIdentity: ProfileIdentity | null | undefined;
 let observedSignedOutSinceLatch = false;
 let logoutPending: LogoutPendingState | undefined;
 let authGeneration = 0;
@@ -171,9 +173,9 @@ export function notifyAuthStateChange(
   const isPendingLogout = reason === 'logout' && options?.pending !== false;
 
   if (reason === 'logout') {
-    const outgoingSubject = lastTrackedSubject ?? null;
+    const outgoingSubject = lastIdentity?.subject ?? null;
     if (!refreshFailureLatched && !missingSessionLatched) {
-      latchedSubject = lastTrackedSubject;
+      latchedIdentity = lastIdentity;
       observedSignedOutSinceLatch = false;
     }
     if (isPendingLogout) {
@@ -194,15 +196,12 @@ export function notifyAuthStateChange(
         missingSessionLatched = true;
       }
     }
-    lastTrackedSubject = null;
+    lastIdentity = null;
   } else if (reason === 'identity-change') {
-    refreshFailureLatched = false;
-    missingSessionLatched = false;
-    latchedSubject = undefined;
-    observedSignedOutSinceLatch = false;
+    resetTerminalFailures();
     logoutPending = undefined;
-    if (subject !== undefined) {
-      lastTrackedSubject = subject;
+    if (lastIdentity?.subject !== subject) {
+      lastIdentity = subject ? { subject } : null;
     }
   }
 
@@ -278,9 +277,13 @@ export function onLogoutFormSubmit(): void {
  * session cookie.
  */
 export function markTokenAcquired(): void {
+  resetTerminalFailures();
+}
+
+function resetTerminalFailures(): void {
   refreshFailureLatched = false;
   missingSessionLatched = false;
-  latchedSubject = undefined;
+  latchedIdentity = undefined;
   observedSignedOutSinceLatch = false;
 }
 
@@ -344,7 +347,7 @@ function repeatTerminalFailure(
 export function reportMissingSession(source?: AuthStateChangeSource): void {
   const wasPendingLogout = isLogoutPending();
   logoutPending = undefined;
-  lastTrackedSubject = null;
+  lastIdentity = null;
   if (!missingSessionLatched && !wasPendingLogout) {
     notifyAuthStateChange('logout', null, source, {
       pending: false,
@@ -358,100 +361,118 @@ export function reportMissingSession(source?: AuthStateChangeSource): void {
   observedSignedOutSinceLatch = true;
 }
 
-// The profile query can be garbage collected or hidden by a projection
-// refusal while a token is still cached. Remember only the subject, without
-// treating a preload as a successful sign-in or rearming a terminal failure.
-export function rememberCachedSubject(subject: string): void {
-  cachedProfile = { subject, generation: getAuthGeneration() };
+export type ProfileIdentity = { subject: string; tenant?: string };
+
+export function profileIdentity(profile: unknown): ProfileIdentity | undefined {
+  if (!profile || typeof profile !== 'object') return undefined;
+  const { sub, tnt } = profile as Record<string, unknown>;
+  if (typeof sub !== 'string' || !sub) return undefined;
+  return {
+    subject: sub,
+    tenant: typeof tnt === 'string' && tnt ? tnt : undefined,
+  };
 }
 
-/**
- * Tracks the currently observed user subject (`sub`) in this tab and
- * broadcasts a cross-tab invalidation event whenever a signed-in user logs out
- * or switches to a different identity.
- */
-export function trackUserSubject(
-  subject: string | null | undefined,
-  source?: AuthStateChangeSource,
-  previousSubject?: string,
-): void {
-  const normalized =
-    typeof subject === 'string' && subject.length > 0 ? subject : null;
-  const cachedSubject =
-    cachedProfile?.generation === authGeneration
-      ? cachedProfile.subject
-      : undefined;
-  cachedProfile = undefined;
+// Some projections omit tnt. Compare tenants when both are known, retaining
+// the last known tenant across projections that only include the subject.
+export function identitiesDiffer(
+  a: ProfileIdentity,
+  b: ProfileIdentity,
+): boolean {
+  return (
+    a.subject !== b.subject ||
+    (a.tenant !== undefined && b.tenant !== undefined && a.tenant !== b.tenant)
+  );
+}
 
-  if (normalized === null) {
-    if (lastTrackedSubject !== undefined && lastTrackedSubject !== null) {
-      lastTrackedSubject = null;
-      reportMissingSession(source);
-    } else {
-      lastTrackedSubject = null;
-    }
+function cachedIdentity() {
+  return cachedProfile?.generation === authGeneration
+    ? cachedProfile.identity
+    : undefined;
+}
+
+function switchIdentity(
+  identity: ProfileIdentity,
+  source?: AuthStateChangeSource,
+) {
+  lastIdentity = identity;
+  // Keep the wire format unchanged. Peers clear credentials and learn their
+  // new tenant from their own session endpoint.
+  notifyAuthStateChange('identity-change', identity.subject, source);
+}
+
+// A profile can be collected or hidden by a 403 while its token is still
+// cached. Compare a replacement before letting it supersede that evidence.
+export function rememberCachedIdentity(
+  identity: ProfileIdentity,
+  source?: AuthStateChangeSource,
+): void {
+  const generation = getAuthGeneration();
+  const previous = cachedIdentity() ?? lastIdentity;
+  if (previous && identitiesDiffer(previous, identity)) {
+    if (source && !isLogoutPending()) switchIdentity(identity, source);
+    return;
+  }
+  cachedProfile = {
+    identity: identity.tenant ? identity : (previous ?? identity),
+    generation,
+  };
+}
+
+/** Observe a confirmed profile, including tenant-only changes. */
+export function trackUserIdentity(
+  identity: ProfileIdentity | undefined,
+  source?: AuthStateChangeSource,
+  previous?: ProfileIdentity,
+): void {
+  const cached = cachedIdentity();
+  cachedProfile = undefined;
+  if (!identity) {
+    if (lastIdentity) reportMissingSession(source);
+    lastIdentity = null;
     if (refreshFailureLatched || missingSessionLatched) {
       observedSignedOutSinceLatch = true;
     }
     return;
   }
 
-  // A cached profile can predate the most recent imperative observation.
   if (
-    (previousSubject && previousSubject !== normalized) ||
-    (cachedSubject && cachedSubject !== normalized)
+    (previous && identitiesDiffer(previous, identity)) ||
+    (cached && identitiesDiffer(cached, identity))
   ) {
-    notifyAuthStateChange('identity-change', normalized, source);
+    switchIdentity(identity, source);
     return;
   }
 
   if (refreshFailureLatched || missingSessionLatched) {
     if (observedSignedOutSinceLatch) {
-      refreshFailureLatched = false;
-      missingSessionLatched = false;
-      latchedSubject = undefined;
-      observedSignedOutSinceLatch = false;
-      lastTrackedSubject = normalized;
+      resetTerminalFailures();
+    } else if (latchedIdentity && identitiesDiffer(latchedIdentity, identity)) {
+      switchIdentity(identity, source);
       return;
+    } else {
+      // A good profile for the same login does not rearm token failures.
+      latchedIdentity = identity.tenant
+        ? identity
+        : (latchedIdentity ?? identity);
     }
-
-    if (latchedSubject === undefined || latchedSubject === null) {
-      latchedSubject = normalized;
-      lastTrackedSubject = normalized;
-      return;
-    }
-
-    if (normalized === latchedSubject) {
-      lastTrackedSubject = normalized;
-      return;
-    }
-
-    refreshFailureLatched = false;
-    missingSessionLatched = false;
-    latchedSubject = undefined;
-    observedSignedOutSinceLatch = false;
-    lastTrackedSubject = normalized;
-    notifyAuthStateChange('identity-change', normalized, source);
+  } else if (lastIdentity && identitiesDiffer(lastIdentity, identity)) {
+    switchIdentity(identity, source);
     return;
   }
 
-  const previous = lastTrackedSubject;
-  lastTrackedSubject = normalized;
-  if (previous && previous !== normalized) {
-    notifyAuthStateChange('identity-change', normalized, source);
-  }
+  lastIdentity = identity.tenant
+    ? identity
+    : (cached ?? lastIdentity ?? identity);
 }
 
 /**
  * Resets the in-memory tracked session state. Intended for test isolation.
  */
 export function resetTrackedUserSubject(): void {
-  lastTrackedSubject = undefined;
+  lastIdentity = undefined;
   cachedProfile = undefined;
-  refreshFailureLatched = false;
-  missingSessionLatched = false;
-  latchedSubject = undefined;
-  observedSignedOutSinceLatch = false;
+  resetTerminalFailures();
   logoutPending = undefined;
   seenNonces.clear();
 }
@@ -564,9 +585,9 @@ function applyRemoteSubject(
   sessionMissing?: boolean,
 ): void {
   if (event.reason === 'logout') {
-    const outgoingSubject = lastTrackedSubject ?? null;
+    const outgoingSubject = lastIdentity?.subject ?? null;
     if (!refreshFailureLatched && !missingSessionLatched) {
-      latchedSubject = lastTrackedSubject;
+      latchedIdentity = lastIdentity;
       observedSignedOutSinceLatch = false;
     }
     if (pending !== false) {
@@ -586,14 +607,11 @@ function applyRemoteSubject(
         missingSessionLatched = true;
       }
     }
-    lastTrackedSubject = null;
+    lastIdentity = null;
   } else if (event.reason === 'identity-change') {
-    refreshFailureLatched = false;
-    missingSessionLatched = false;
-    latchedSubject = undefined;
-    observedSignedOutSinceLatch = false;
+    resetTerminalFailures();
     logoutPending = undefined;
-    lastTrackedSubject = event.subject ?? null;
+    lastIdentity = event.subject ? { subject: event.subject } : null;
   }
 }
 
