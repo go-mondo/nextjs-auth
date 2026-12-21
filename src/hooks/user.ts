@@ -8,7 +8,12 @@ import {
 import { useEffect } from 'react';
 import { getPublicSessionRoute } from '../config/routes';
 import type { Claims, UserProfile } from '../session/types';
-import { getAuthGeneration, trackUserSubject } from './auth-sync';
+import {
+  type AuthStateChangeSource,
+  getAuthGeneration,
+  subscribeAuthStateChange,
+  trackUserSubject,
+} from './auth-sync';
 import { registerAuthQuery, resolveQueryHash } from './query-sync';
 
 /**
@@ -88,41 +93,53 @@ export type UseUserProfileOptions<
 export async function fetchUserProfile<UserClaims extends Claims = Claims>(
   options: FetchUserProfileOptions = {},
 ): Promise<UserProfile<UserClaims> | undefined> {
+  return fetchUserProfileInternal<UserClaims>(options);
+}
+
+async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
+  options: FetchUserProfileOptions,
+  source?: AuthStateChangeSource,
+): Promise<UserProfile<UserClaims> | undefined> {
   const { request, route = getPublicSessionRoute() } = options;
-  const startGeneration = getAuthGeneration();
-  const response = await fetch(route, {
-    credentials: 'same-origin',
-    ...request,
-  });
+  const unsubscribe = subscribeAuthStateChange(() => {});
+  try {
+    const startGeneration = getAuthGeneration();
+    const response = await fetch(route, {
+      credentials: 'same-origin',
+      ...request,
+    });
 
-  if (getAuthGeneration() !== startGeneration) {
-    return undefined;
+    if (getAuthGeneration() !== startGeneration) {
+      return undefined;
+    }
+
+    if (response.status === 401 || response.status === 403) {
+      trackUserSubject(null, source);
+      return undefined;
+    }
+
+    if (!response.ok) {
+      throw new Error(`Unable to load the current user (${response.status}).`);
+    }
+
+    const profile = userProfileFromResponse<UserClaims>(
+      (await response.json()) as UserProfileEndpointResponse<UserClaims>,
+    );
+
+    if (getAuthGeneration() !== startGeneration) {
+      return undefined;
+    }
+
+    const subject =
+      profile && typeof (profile as Record<string, unknown>).sub === 'string'
+        ? ((profile as Record<string, unknown>).sub as string)
+        : null;
+    trackUserSubject(subject, source);
+
+    return profile;
+  } finally {
+    unsubscribe();
   }
-
-  if (response.status === 401 || response.status === 403) {
-    trackUserSubject(null);
-    return undefined;
-  }
-
-  if (!response.ok) {
-    throw new Error(`Unable to load the current user (${response.status}).`);
-  }
-
-  const profile = userProfileFromResponse<UserClaims>(
-    (await response.json()) as UserProfileEndpointResponse<UserClaims>,
-  );
-
-  if (getAuthGeneration() !== startGeneration) {
-    return undefined;
-  }
-
-  const subject =
-    profile && typeof (profile as Record<string, unknown>).sub === 'string'
-      ? ((profile as Record<string, unknown>).sub as string)
-      : null;
-  trackUserSubject(subject);
-
-  return profile;
 }
 
 /**
@@ -158,11 +175,10 @@ export function useUserProfile<
     ] satisfies UseUserProfileQueryKey)) as TQueryKey;
 
   const queryClient = useQueryClient();
-  const queryHash = resolveQueryHash(
-    queryClient,
-    resolvedQueryKey,
-    queryOptions.queryKeyHashFn,
-  );
+  const queryHash = resolveQueryHash(queryClient, resolvedQueryKey, {
+    queryKeyHashFn: queryOptions.queryKeyHashFn,
+    queryHash: queryOptions.queryHash,
+  });
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: queryHash tracks canonical TanStack Query identity for resolvedQueryKey
   useEffect(() => {
@@ -181,10 +197,13 @@ export function useUserProfile<
         context?.signal && !request?.signal
           ? { ...request, signal: context.signal }
           : request;
-      const profile = await fetchUserProfile<UserClaims>({
-        request: mergedRequest,
-        route,
-      });
+      const profile = await fetchUserProfileInternal<UserClaims>(
+        {
+          request: mergedRequest,
+          route,
+        },
+        { queryClient, queryHash },
+      );
       return profile ?? null;
     },
     select: (data: UserProfile<UserClaims> | null) => {

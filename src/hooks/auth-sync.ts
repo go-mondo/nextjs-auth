@@ -190,14 +190,17 @@ export function notifySessionTerminated(source?: AuthStateChangeSource): void {
  * broadcasts a cross-tab invalidation event whenever a signed-in user logs out
  * or switches to a different identity.
  */
-export function trackUserSubject(subject: string | null | undefined): void {
+export function trackUserSubject(
+  subject: string | null | undefined,
+  source?: AuthStateChangeSource,
+): void {
   const normalized =
     typeof subject === 'string' && subject.length > 0 ? subject : null;
 
   if (normalized === null) {
     if (lastTrackedSubject !== undefined && lastTrackedSubject !== null) {
       lastTrackedSubject = null;
-      notifySessionTerminated();
+      notifySessionTerminated(source);
     } else {
       lastTrackedSubject = null;
     }
@@ -231,7 +234,7 @@ export function trackUserSubject(subject: string | null | undefined): void {
     latchedSubject = undefined;
     observedSignedOutSinceLatch = false;
     lastTrackedSubject = normalized;
-    notifyAuthStateChange('identity-change', normalized);
+    notifyAuthStateChange('identity-change', normalized, source);
     return;
   }
 
@@ -242,7 +245,7 @@ export function trackUserSubject(subject: string | null | undefined): void {
 
   if (lastTrackedSubject !== normalized) {
     lastTrackedSubject = normalized;
-    notifyAuthStateChange('identity-change', normalized);
+    notifyAuthStateChange('identity-change', normalized, source);
     return;
   }
 

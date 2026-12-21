@@ -32,20 +32,29 @@ const registries = new WeakMap<QueryClient, ClientAuthRegistry>();
 export function resolveQueryHash<TQueryKey extends QueryKey = QueryKey>(
   queryClient: QueryClient,
   queryKey: TQueryKey,
-  queryKeyHashFn?: QueryKeyHashFunction<TQueryKey>,
+  options?: {
+    queryKeyHashFn?: QueryKeyHashFunction<TQueryKey>;
+    queryHash?: string;
+  },
 ): string {
+  if (options?.queryHash) {
+    return options.queryHash;
+  }
+
   if (typeof queryClient.defaultQueryOptions === 'function') {
     const defaulted = queryClient.defaultQueryOptions({
       queryKey,
-      ...(queryKeyHashFn ? { queryKeyHashFn } : {}),
+      ...(options?.queryKeyHashFn
+        ? { queryKeyHashFn: options.queryKeyHashFn }
+        : {}),
     });
     if (typeof defaulted.queryHash === 'string') {
       return defaulted.queryHash;
     }
   }
 
-  if (queryKeyHashFn) {
-    return queryKeyHashFn(queryKey);
+  if (options?.queryKeyHashFn) {
+    return options.queryKeyHashFn(queryKey);
   }
 
   return canonicalSerializeKey(queryKey);
@@ -189,32 +198,40 @@ function handleAuthStateEvent(
       // Truly unmounted cached query (zero observers): remove completely so a
       // later remount (even with `staleTime: Infinity`) cannot read stale data.
       if (observersCount === 0) {
-        void query.cancel({ revert: false });
+        void query.cancel({ silent: true, revert: false });
         cache.remove(query);
         continue;
       }
 
-      if (event.reason === 'logout') {
-        const isInitiatingQuery =
-          event.source?.queryClient === queryClient &&
-          event.source.queryHash === queryHash;
+      const isInitiatingQuery =
+        event.source?.queryClient === queryClient &&
+        event.source.queryHash === queryHash;
 
-        if (isInitiatingQuery && kind === 'access-token') {
-          // Preserve the initiating fetch so TanStack Query settles with the
-          // thrown FetchAccessTokenError, while immediately clearing any prior
-          // cached token value.
-          query.setState({
-            data: undefined,
-            dataUpdatedAt: 0,
-            isInvalidated: true,
-          });
+      if (event.reason === 'logout') {
+        if (isInitiatingQuery) {
+          if (kind === 'access-token') {
+            // Preserve the initiating fetch so TanStack Query settles with the
+            // thrown FetchAccessTokenError, while immediately clearing any
+            // prior cached token value.
+            query.setState({
+              data: undefined,
+              dataUpdatedAt: 0,
+              isInvalidated: true,
+            });
+          } else {
+            // Preserve the initiating profile fetch so its 401/null result
+            // settles cleanly at status: 'success', data: undefined instead of
+            // surfacing a CancelledError.
+            query.setData(null);
+          }
           continue;
         }
 
-        // Cancel and clear immediately WITHOUT refetching so an in-flight
-        // logout POST cannot repopulate the outgoing account and a revoked
-        // refresh token cannot trigger a refetch loop.
-        void query.cancel({ revert: false });
+        // Silently cancel and clear immediately WITHOUT refetching so an
+        // in-flight logout POST cannot repopulate the outgoing account, a
+        // revoked refresh token cannot trigger a refetch loop, and cancelled
+        // work never surfaces CancelledError on the observer.
+        void query.cancel({ silent: true, revert: false });
         if (kind === 'profile') {
           query.setData(null);
         } else {
@@ -224,7 +241,13 @@ function handleAuthStateEvent(
       }
 
       // `identity-change` for a mounted query (observersCount > 0):
-      void query.cancel({ revert: false });
+      if (isInitiatingQuery && kind === 'profile') {
+        // This profile query just fetched the new user's profile and triggered
+        // the identity-change notification; let its fetch settle naturally.
+        continue;
+      }
+
+      void query.cancel({ silent: true, revert: false });
       if (kind === 'profile') {
         query.setData(null);
         if (query.isActive()) {

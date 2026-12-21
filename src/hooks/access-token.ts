@@ -142,37 +142,45 @@ async function fetchAccessTokenInternal(
     headers.set('content-type', 'application/json');
   }
 
-  const startGeneration = getAuthGeneration();
-  const response = await fetch(route, {
-    ...request,
-    body: body ? JSON.stringify(body) : request?.body,
-    credentials: 'same-origin',
-    headers,
-    method: body ? 'POST' : request?.method,
-  });
+  // Keep cross-tab auth listeners attached for the duration of standalone
+  // requests so remote logout or identity-change events advance authGeneration
+  // even when no hook or AccessTokenProvider is subscribed in this tab.
+  const unsubscribe = subscribeAuthStateChange(() => {});
+  try {
+    const startGeneration = getAuthGeneration();
+    const response = await fetch(route, {
+      ...request,
+      body: body ? JSON.stringify(body) : request?.body,
+      credentials: 'same-origin',
+      headers,
+      method: body ? 'POST' : request?.method,
+    });
 
-  if (getAuthGeneration() !== startGeneration) {
-    throw createSupersededTokenError();
-  }
-
-  if (!response.ok) {
-    const { status, rawError, message } =
-      await getFetchAccessTokenErrorDetails(response);
     if (getAuthGeneration() !== startGeneration) {
       throw createSupersededTokenError();
     }
-    if (isTerminalSessionFailure(status, rawError)) {
-      notifySessionTerminated(source);
-    }
-    throw new FetchAccessTokenError(status, rawError, message);
-  }
 
-  const token = (await response.json()) as AccessTokenResult;
-  if (getAuthGeneration() !== startGeneration) {
-    throw createSupersededTokenError();
+    if (!response.ok) {
+      const { status, rawError, message } =
+        await getFetchAccessTokenErrorDetails(response);
+      if (getAuthGeneration() !== startGeneration) {
+        throw createSupersededTokenError();
+      }
+      if (isTerminalSessionFailure(status, rawError)) {
+        notifySessionTerminated(source);
+      }
+      throw new FetchAccessTokenError(status, rawError, message);
+    }
+
+    const token = (await response.json()) as AccessTokenResult;
+    if (getAuthGeneration() !== startGeneration) {
+      throw createSupersededTokenError();
+    }
+    markTokenAcquired();
+    return token;
+  } finally {
+    unsubscribe();
   }
-  markTokenAcquired();
-  return token;
 }
 
 function createSupersededTokenError(): FetchAccessTokenError {
@@ -341,11 +349,10 @@ export function useAccessToken<
     ] satisfies UseAccessTokenQueryKey)) as TQueryKey;
 
   const queryClient = useQueryClient();
-  const queryHash = resolveQueryHash(
-    queryClient,
-    resolvedQueryKey,
-    queryOptions.queryKeyHashFn,
-  );
+  const queryHash = resolveQueryHash(queryClient, resolvedQueryKey, {
+    queryKeyHashFn: queryOptions.queryKeyHashFn,
+    queryHash: queryOptions.queryHash,
+  });
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: queryHash tracks canonical TanStack Query identity for resolvedQueryKey
   useEffect(() => {

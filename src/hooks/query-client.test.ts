@@ -1003,4 +1003,306 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     expect(activeChannels).toBeGreaterThan(0);
     expect(closedChannels).toBe(activeChannels);
   });
+
+  it('rejects standalone fetchAccessToken when a remote BroadcastChannel sends logout with no pre-existing subscribers', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const peers: Array<{
+      name: string;
+      onmessage: ((event: MessageEvent<unknown>) => void) | null;
+      closed: boolean;
+    }> = [];
+    let closedCount = 0;
+
+    class StandalonePeerChannel {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+      closed = false;
+      constructor(readonly name: string) {
+        peers.push(this);
+      }
+      postMessage(data: unknown) {
+        for (const peer of peers) {
+          if (peer !== this && !peer.closed && peer.name === this.name) {
+            peer.onmessage?.({ data } as MessageEvent<unknown>);
+          }
+        }
+      }
+      close() {
+        if (!this.closed) {
+          this.closed = true;
+          closedCount += 1;
+        }
+      }
+    }
+    vi.stubGlobal('BroadcastChannel', StandalonePeerChannel);
+
+    let resolveTokenFetch!: (value: unknown) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        () =>
+          new Promise((resolve) => {
+            resolveTokenFetch = resolve;
+          }),
+      ),
+    );
+
+    // No hooks or AccessTokenProvider subscribed in this tab.
+    const { fetchAccessToken } = await import('./access-token');
+    const pendingToken = fetchAccessToken();
+
+    // Another tab broadcasts logout over BroadcastChannel while fetch is in flight.
+    const remoteTab = new StandalonePeerChannel(AUTH_SYNC_CHANNEL_NAME);
+    remoteTab.postMessage({
+      reason: 'logout',
+      subject: null,
+      timestamp: Date.now(),
+      nonce: 'remote-standalone-logout-1',
+    });
+
+    // Late 200 response for outgoing account must be rejected, not returned.
+    resolveTokenFetch({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        accessToken: 'outgoing-account-token',
+        expiresAt: now + 300,
+      }),
+    });
+
+    await expect(pendingToken).rejects.toMatchObject({
+      rawError: 'ERR_AUTH_STATE_CHANGED',
+    });
+
+    remoteTab.close();
+    // Temporary channel opened for standalone fetch must be closed in finally.
+    expect(closedCount).toBe(peers.length);
+  });
+
+  it('settles profile 401 sign-out cleanly without CancelledError and keeps slow identity-change refetches pending', async () => {
+    // Part 1: Signed-in profile refetches /auth/session and receives 401.
+    let sessionCall = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        sessionCall += 1;
+        if (sessionCall === 1) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ user: { tnt: 't1', sub: 'user_a' } }),
+          };
+        }
+        return {
+          ok: false,
+          status: 401,
+          json: async () => ({ error: 'SessionNotFound' }),
+        };
+      }),
+    );
+
+    useUserProfile({ retry: false });
+    const profileObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        UserProfile<Record<string, unknown>> | null,
+        Error,
+        UserProfile<Record<string, unknown>> | undefined
+      >,
+    );
+    const unsubProfile = profileObs.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(profileObs.getCurrentResult().data?.sub).toBe('user_a');
+    });
+
+    await profileObs.refetch();
+    // Wait for any asynchronous cancellation microtasks to settle.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    expect(profileObs.getCurrentResult().status).toBe('success');
+    expect(profileObs.getCurrentResult().fetchStatus).toBe('idle');
+    expect(profileObs.getCurrentResult().error).toBeNull();
+    expect(profileObs.getCurrentResult().data).toBeUndefined();
+
+    unsubProfile();
+    queryClient.clear();
+    resetTrackedUserSubject();
+
+    // Part 2: Slow in-flight profile refetch superseded by slow identity-change refetch.
+    let phase = 0;
+    let resolveStaleRefetch!: (value: unknown) => void;
+    let resolveUserBRefetch!: (value: unknown) => void;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => {
+        phase += 1;
+        if (phase === 1) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => ({ user: { tnt: 't1', sub: 'user_a' } }),
+          });
+        }
+        if (phase === 2) {
+          return new Promise((resolve) => {
+            resolveStaleRefetch = resolve;
+          });
+        }
+        return new Promise((resolve) => {
+          resolveUserBRefetch = resolve;
+        });
+      }),
+    );
+
+    useUserProfile({ retry: false, staleTime: Number.POSITIVE_INFINITY });
+    const slowObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        UserProfile<Record<string, unknown>> | null,
+        Error,
+        UserProfile<Record<string, unknown>> | undefined
+      >,
+    );
+    const unsubSlow = slowObs.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(slowObs.getCurrentResult().data?.sub).toBe('user_a');
+    });
+
+    // Start a slow refetch for user A, then switch identity to user B.
+    const inFlightRefetch = slowObs.refetch();
+    await vi.waitFor(() => {
+      expect(phase).toBe(2);
+    });
+
+    notifyAuthStateChange('identity-change', 'user_b');
+
+    await vi.waitFor(() => {
+      expect(phase).toBe(3);
+    });
+    // Wait a tick while user B's refetch is still pending — silent cancel must
+    // NOT overwrite the pending refetch with status: 'error' / fetchStatus: 'idle'.
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(slowObs.getCurrentResult().fetchStatus).toBe('fetching');
+    expect(slowObs.getCurrentResult().error).toBeNull();
+    expect(slowObs.getCurrentResult().data).toBeUndefined();
+
+    resolveStaleRefetch({
+      ok: true,
+      status: 200,
+      json: async () => ({ user: { tnt: 't1', sub: 'user_a' } }),
+    });
+    resolveUserBRefetch({
+      ok: true,
+      status: 200,
+      json: async () => ({ user: { tnt: 't1', sub: 'user_b' } }),
+    });
+
+    await vi.waitFor(() => {
+      expect(slowObs.getCurrentResult().data?.sub).toBe('user_b');
+    });
+    expect(slowObs.getCurrentResult().status).toBe('success');
+    expect(slowObs.getCurrentResult().error).toBeNull();
+
+    await inFlightRefetch.catch(() => {});
+    unsubSlow();
+  });
+
+  it('honors explicit queryHash options on useUserProfile and useAccessToken for logout, identity-change, and cleanup', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    let currentUser = 'user_a';
+    let tokenCounter = 0;
+
+    let openedChannels = 0;
+    let closedChannels = 0;
+    class HashTrackedChannel {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+      constructor(readonly name: string) {
+        openedChannels += 1;
+      }
+      postMessage() {}
+      close() {
+        closedChannels += 1;
+      }
+    }
+    vi.stubGlobal('BroadcastChannel', HashTrackedChannel);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/auth/session') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ user: { tnt: 't1', sub: currentUser } }),
+          };
+        }
+        tokenCounter += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            accessToken: `${currentUser}-token-${tokenCounter}`,
+            expiresAt: now + 300,
+          }),
+        };
+      }),
+    );
+
+    useUserProfile({
+      queryHash: 'explicit-profile-hash',
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const profileObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        UserProfile<Record<string, unknown>> | null,
+        Error,
+        UserProfile<Record<string, unknown>> | undefined
+      >,
+    );
+    const unsubProfile = profileObs.subscribe(() => {});
+
+    useAccessToken({
+      queryHash: 'explicit-token-hash',
+      staleTime: Number.POSITIVE_INFINITY,
+    });
+    const tokenObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        AccessTokenResult,
+        Error,
+        AccessTokenResult
+      >,
+    );
+    const unsubToken = tokenObs.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(profileObs.getCurrentResult().data?.sub).toBe('user_a');
+      expect(tokenObs.getCurrentResult().data?.accessToken).toBe(
+        'user_a-token-1',
+      );
+    });
+
+    // Logout must clear BOTH observers registered with explicit queryHash.
+    notifyAuthStateChange('logout', null);
+    expect(profileObs.getCurrentResult().data).toBeUndefined();
+    expect(tokenObs.getCurrentResult().data).toBeUndefined();
+
+    // Identity-change must refetch BOTH observers registered with explicit queryHash.
+    currentUser = 'user_b';
+    notifyAuthStateChange('identity-change', 'user_b');
+    await vi.waitFor(() => {
+      expect(profileObs.getCurrentResult().data?.sub).toBe('user_b');
+      expect(tokenObs.getCurrentResult().data?.accessToken).toBe(
+        'user_b-token-2',
+      );
+    });
+
+    unsubToken();
+    unsubProfile();
+    queryClient.clear();
+    expect(openedChannels).toBeGreaterThan(0);
+    expect(closedChannels).toBe(openedChannels);
+  });
 });

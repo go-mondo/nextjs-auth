@@ -422,6 +422,116 @@ describe('TransactionStore', () => {
     expect(jar.get('__Host-Mondo.Authentication')?.value).toBe('authn-value');
     expect(jar.get('__Host-Mondo.custom')?.value).toBe('custom-value');
   });
+
+  it('bounds overlapping simultaneous login responses on a large existing session under AUTH_COOKIE_HEADER_LIMIT_BYTES', async () => {
+    const config = createTestConfig();
+    // Simulate a valid 11,826-byte existing session present on BOTH simultaneous requests.
+    const initialCookies = new Map<string, string>([
+      ['__Host-Mondo.Session', 's'.repeat(3900)],
+      ['__Host-Mondo.Authorization', 'a'.repeat(3900)],
+      ['__Host-Mondo.Authentication', 'i'.repeat(3950)],
+    ]);
+    const initialHeader = [...initialCookies]
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+
+    const res1 = new Response();
+    const res2 = new Response();
+    const store1 = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/login', {
+          headers: { cookie: initialHeader },
+        }),
+        res1,
+      ),
+    );
+    const store2 = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/login', {
+          headers: { cookie: initialHeader },
+        }),
+        res2,
+      ),
+    );
+
+    // Two overlapping login starts with 1,200-char return_to filters from the
+    // exact same cookie snapshot must collapse onto the single bounded cookie
+    // rather than stacking above Node's 16,384-byte header limit.
+    await Promise.all([
+      store1.save({
+        code_verifier: `verifier-1-${'v'.repeat(43)}`,
+        nonce: `nonce-1-${'n'.repeat(43)}`,
+        state: 'concurrent-large-state-1',
+        return_to: `https://app.example.com/search?filter=${'x'.repeat(1200)}&tab=1`,
+      }),
+      store2.save({
+        code_verifier: `verifier-2-${'v'.repeat(43)}`,
+        nonce: `nonce-2-${'n'.repeat(43)}`,
+        state: 'concurrent-large-state-2',
+        return_to: `https://app.example.com/search?filter=${'y'.repeat(1200)}&tab=2`,
+      }),
+    ]);
+
+    // Apply BOTH responses' Set-Cookie headers into one browser cookie jar.
+    const browserCookies = new Map<string, string>(initialCookies);
+    for (const response of [res1, res2]) {
+      for (const field of response.headers.getSetCookie()) {
+        const pair = field.split(';')[0] ?? '';
+        const eq = pair.indexOf('=');
+        const name = pair.slice(0, eq);
+        const value = pair.slice(eq + 1);
+        if (value) browserCookies.set(name, value);
+        else browserCookies.delete(name);
+      }
+    }
+
+    const combinedPairs = [...browserCookies.entries()].map(
+      ([name, value]) => ({ name, value }),
+    );
+    expect(cookiePairsHeaderBytes(combinedPairs)).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
+
+    const cookieHeader = [...browserCookies]
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+
+    // Stale first tab callback returns mismatch WITHOUT deleting tab 2's cookie.
+    const staleRes = new Response();
+    const staleStore = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/callback', {
+          headers: { cookie: cookieHeader },
+        }),
+        staleRes,
+      ),
+    );
+    await expect(
+      staleStore.consume('concurrent-large-state-1'),
+    ).resolves.toEqual({ status: 'mismatch' });
+    expect(staleRes.headers.getSetCookie()).toEqual([]);
+
+    // Active second tab callback consumes the shared slot cleanly.
+    const activeRes = new Response();
+    const activeStore = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/callback', {
+          headers: { cookie: cookieHeader },
+        }),
+        activeRes,
+      ),
+    );
+    await expect(
+      activeStore.consume('concurrent-large-state-2'),
+    ).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { state: 'concurrent-large-state-2' },
+    });
+  });
 });
 
 class MemoryCookieStore implements CookieStore {

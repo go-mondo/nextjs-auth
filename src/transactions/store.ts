@@ -178,7 +178,7 @@ export class TransactionStore {
       expires_at: value.expires_at ?? now + this.ttl,
     };
 
-    const targetName = this.txCookieName(entry.state);
+    const addressedName = this.txCookieName(entry.state);
     const writeOptions: SerializeOptions = {
       ...this.cookieOptions,
       httpOnly: true,
@@ -198,6 +198,23 @@ export class TransactionStore {
       ttl: this.ttl,
     });
 
+    const existingSessionPairs = this.getExistingSessionCookies();
+    const existingSessionBytes = cookiePairsHeaderBytes(existingSessionPairs);
+    const addressedCookieBytes = addressedName.length + 1 + sealed.length;
+
+    // When remaining Cookie header headroom cannot safely hold concurrent
+    // independent login responses (e.g. a large existing session where two
+    // simultaneous starts from the same request snapshot would stack past the
+    // budget), collapse writes onto the single bounded base cookie name so
+    // overlapping responses overwrite each other instead of exceeding 16 KB.
+    const useSharedSlot =
+      existingSessionBytes >
+        AUTH_COOKIE_HEADER_LIMIT_BYTES - COOKIE_LIMIT_BYTES ||
+      existingSessionBytes +
+        MAX_CONCURRENT_TRANSACTIONS * (addressedCookieBytes + 2) >
+        AUTH_COOKIE_HEADER_LIMIT_BYTES;
+
+    const targetName = useSharedSlot ? this.cookieName : addressedName;
     const serializedBytes = serialize(targetName, sealed, writeOptions).length;
     if (serializedBytes > COOKIE_LIMIT_BYTES) {
       throw Object.assign(
@@ -208,7 +225,6 @@ export class TransactionStore {
       );
     }
 
-    const existingSessionPairs = this.getExistingSessionCookies();
     const newTxPair = { name: targetName, value: sealed };
     const minCombinedBytes = cookiePairsHeaderBytes([
       ...existingSessionPairs,
@@ -236,18 +252,24 @@ export class TransactionStore {
       .filter((existing) => existing.name !== targetName)
       .sort((a, b) => a.item.expires_at - b.item.expires_at);
 
-    while (
-      otherActive.length > 0 &&
-      (otherActive.length > MAX_CONCURRENT_TRANSACTIONS - 1 ||
-        cookiePairsHeaderBytes([
-          ...existingSessionPairs,
-          ...otherActive,
-          newTxPair,
-        ]) > AUTH_COOKIE_HEADER_LIMIT_BYTES)
-    ) {
-      const oldest = otherActive.shift();
-      if (oldest) {
-        this.clearCookie(oldest.name);
+    if (useSharedSlot) {
+      for (const existing of otherActive) {
+        this.clearCookie(existing.name);
+      }
+    } else {
+      while (
+        otherActive.length > 0 &&
+        (otherActive.length > MAX_CONCURRENT_TRANSACTIONS - 1 ||
+          cookiePairsHeaderBytes([
+            ...existingSessionPairs,
+            ...otherActive,
+            newTxPair,
+          ]) > AUTH_COOKIE_HEADER_LIMIT_BYTES)
+      ) {
+        const oldest = otherActive.shift();
+        if (oldest) {
+          this.clearCookie(oldest.name);
+        }
       }
     }
 
@@ -275,12 +297,12 @@ export class TransactionStore {
    */
   async consume(state: string): Promise<ConsumeTransactionResult> {
     const now = epoch();
-    const targetName = this.txCookieName(state);
-    const rawTarget = this.cookieStore.get(targetName)?.value;
+    const addressedName = this.txCookieName(state);
+    const rawAddressed = this.cookieStore.get(addressedName)?.value;
 
-    if (rawTarget) {
-      const parsed = await this.unsealTransaction(rawTarget, now);
-      this.clearCookie(targetName);
+    if (rawAddressed) {
+      const parsed = await this.unsealTransaction(rawAddressed, now);
+      this.clearCookie(addressedName);
       if (parsed && safeEqual(parsed.state, state)) {
         return {
           status: 'ok',
@@ -289,14 +311,34 @@ export class TransactionStore {
       }
     }
 
+    // Also check the shared single-slot / legacy base cookie name. Only clear
+    // it when it matches `state` or is invalid/expired so an active login for a
+    // different state is preserved on mismatch.
+    const rawShared = this.cookieStore.get(this.cookieName)?.value;
+    if (rawShared) {
+      const parsed = await this.unsealTransaction(rawShared, now);
+      if (parsed && safeEqual(parsed.state, state)) {
+        this.clearCookie(this.cookieName);
+        return {
+          status: 'ok',
+          transaction: toAuthVerification(parsed),
+        };
+      }
+      if (!parsed) {
+        this.clearCookie(this.cookieName);
+      }
+    }
+
     const { active, invalidNames } = await this.scanTransactions(now);
     for (const badName of invalidNames) {
-      if (badName !== targetName) {
+      if (badName !== addressedName) {
         this.clearCookie(badName);
       }
     }
 
-    const remainingActive = active.filter((entry) => entry.name !== targetName);
+    const remainingActive = active.filter(
+      (entry) => entry.name !== addressedName,
+    );
     if (remainingActive.length > 0) {
       return { status: 'mismatch' };
     }
