@@ -41,5 +41,6 @@ for (const create of [createAuthHandler, commonjs.createAuthHandler]) {
   );
   assert.equal(logout.status, 303);
   assert.equal(logout.headers.get('cache-control'), 'private, no-store');
-  assert.equal(logout.headers.getSetCookie().length, 3);
+  // Clears the 3 base session cookies plus the Touch and Refresh overlay cookies.
+  assert.equal(logout.headers.getSetCookie().length, 5);
 }
