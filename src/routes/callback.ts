@@ -13,6 +13,7 @@ import {
   NO_STORE_CACHE_CONTROL,
   redirect,
   resolveTrustedRequestOrigin,
+  toSafeRedirect,
 } from '../http/url';
 import { discoverOIDC } from '../oauth/oidc';
 import { decodeJwt, fromTokenEndpointResponse } from '../session/model';
@@ -293,9 +294,16 @@ async function handler<UserClaims extends Claims>(
     overlayState(session).loginSlots = authVerification.slots;
     overlayState(session).previousTag = authVerification.previousTag;
   }
+  // Configured return paths may be relative. Resolve them on the validated
+  // callback origin, preserving absolute destinations sealed at login.
+  const target = authVerification.return_to || config.baseURL;
+  const destination = URL.canParse(target)
+    ? new URL(target)
+    : toSafeRedirect(target, new URL(requestUrl.origin));
+  if (!destination) throw badRequest('Invalid login return destination.');
+  const response = redirect(destination, 303);
   await sessionStore.set(session);
-
-  return redirect(authVerification.return_to || config.baseURL, 303);
+  return response;
 }
 
 function validateAuthTime(idToken: string | undefined, maxAge: number): void {

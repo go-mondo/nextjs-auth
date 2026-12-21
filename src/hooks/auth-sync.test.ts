@@ -267,6 +267,32 @@ describe('auth-sync cross-tab invalidation', () => {
     }
   });
 
+  it('clears providers before notifying earlier listeners of a remote switch', async () => {
+    vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
+    const { createAccessTokenProvider } = await import('./access-token');
+    const peer = new MockBroadcastChannel(AUTH_SYNC_CHANNEL_NAME);
+    const expiresAt = Date.now() / 1000 + 600;
+    let subject = 'alice';
+    vi.stubGlobal('fetch', async () =>
+      Response.json({ accessToken: subject, expiresAt }),
+    );
+    let read: Promise<{ accessToken: string }> | undefined;
+    const off = subscribeAuthStateChange(() => {
+      read = provider.getAccessToken();
+    });
+    const provider = createAccessTokenProvider();
+    try {
+      expect((await provider.getAccessToken()).accessToken).toBe('alice');
+      subject = 'bob';
+      peer.postMessage({ reason: 'identity-change', subject });
+      expect((await read)?.accessToken).toBe('bob');
+    } finally {
+      off();
+      provider.dispose();
+      peer.close();
+    }
+  });
+
   it('tracks subject transitions and isolates listener errors', () => {
     const events: AuthStateChangeEvent[] = [];
     const unsubBad = subscribeAuthStateChange(() => {

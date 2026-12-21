@@ -223,6 +223,7 @@ export function createAccessTokenProvider(
   const entries = new Map<string, AccessTokenCacheEntry>();
   const keyGenerations = new Map<string, number>();
   let globalGeneration = 0;
+  let cacheGeneration = getAuthGeneration();
 
   const clearAllEntries = () => {
     globalGeneration += 1;
@@ -230,15 +231,15 @@ export function createAccessTokenProvider(
     keyGenerations.clear();
   };
 
-  const unsubscribe = subscribeAuthCache((event) => {
-    if (
-      event.reason === 'logout' ||
-      event.reason === 'identity-change' ||
-      event.reason === 'clear'
-    ) {
-      clearAllEntries();
-    }
-  });
+  // A query observer may read this provider before its subscription runs.
+  // Invalidate once so that a fresh request started by that read survives.
+  const syncGeneration = () => {
+    const generation = getAuthGeneration();
+    if (generation === cacheGeneration) return;
+    cacheGeneration = generation;
+    clearAllEntries();
+  };
+  const unsubscribe = subscribeAuthCache(syncGeneration);
 
   const loadAccessToken = async (options: FetchAccessTokenOptions) => {
     const key = getAccessTokenCacheKey(options);
@@ -283,6 +284,7 @@ export function createAccessTokenProvider(
 
   return {
     getAccessToken(options = {}) {
+      syncGeneration();
       const mergedOptions = mergeFetchAccessTokenOptions(
         defaultOptions,
         options,

@@ -241,16 +241,17 @@ export function registerAuthQuery(
 function observeCachedProfile(queryClient: QueryClient, query: Query): void {
   const identity = profileIdentity(query.state.data);
   if (!identity) return;
-  const switched = rememberCachedIdentity(identity, {
-    queryClient,
-    queryHash: query.queryHash,
-  });
-  if (switched && query.state.fetchStatus !== 'idle') {
-    // The incoming identity came from the cache. An older background fetch
-    // for this same key must not settle over it or revert to the old user.
-    void query.cancel({ silent: true, revert: false });
-    query.setState({ fetchStatus: 'idle' });
-  }
+  rememberCachedIdentity(
+    identity,
+    { queryClient, queryHash: query.queryHash },
+    () => {
+      if (query.state.fetchStatus === 'idle') return;
+      // The incoming identity came from the cache. An older background fetch
+      // for this same key must not settle over it or revert to the old user.
+      void query.cancel({ silent: true, revert: false });
+      query.setState({ fetchStatus: 'idle' });
+    },
+  );
 }
 
 // Hydration can populate SDK keys before their components ever mount.
@@ -525,6 +526,13 @@ export function authStructuralSharing(
   const merge =
     sharing ?? client.defaultQueryOptions?.({ queryKey }).structuralSharing;
   if (typeof merge !== 'function') return merge;
-  return (previous: unknown, incoming: unknown) =>
-    incoming == null ? incoming : merge(previous, incoming);
+  return (previous: unknown, incoming: unknown) => {
+    if (incoming == null || previous === incoming) return incoming;
+    // A custom merge must not carry the outgoing profile into the new
+    // login's cancellation snapshot, even for the same sub in a new tenant.
+    const before = profileIdentity(previous);
+    const after = profileIdentity(incoming);
+    if (before && after && identitiesDiffer(before, after)) return incoming;
+    return merge(previous, incoming);
+  };
 }

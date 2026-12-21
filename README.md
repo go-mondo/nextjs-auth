@@ -424,7 +424,9 @@ landing on a dedicated signed-out page). Terminal `401` responses
 (`ERR_MISSING_SESSION`, `ERR_INVALID_REFRESH_TOKEN`) also trigger automatic
 invalidation across tabs. A change to the profile subject (`sub`) or a switch
 between known tenants (`tnt`) does the same. If a profile omits `tnt`, the
-SDK keeps the last known tenant for that subject.
+SDK keeps the last known tenant for that subject, including during refresh
+recovery. The SDK invalidates its caches before calling application listeners
+registered with `subscribeAuthStateChange`.
 
 Auth hooks accept hydrated data and `initialData` until the first logout,
 identity change, terminal session failure, or explicit auth cache clear on
@@ -435,7 +437,8 @@ fresh data when needed. Disabled hooks can use `refetch()`.
 
 Both hooks ignore `placeholderData`, including `keepPreviousData`, so a
 pending query cannot display a profile or token from another account.
-Clearing credentials bypasses custom `structuralSharing` functions, and
+Clearing credentials and replacing profiles across accounts or tenants
+bypass custom `structuralSharing` functions, and
 `resetQueries()` after logout keeps the previous credentials cleared.
 Each tab clears its caches on every terminal failure and deduplicates public
 logout notifications locally.
@@ -690,6 +693,9 @@ By default, `auth.handleAuth()` handles:
   can't be reached, or has no `end_session_endpoint`, gets an app-only logout.
 - `/auth/session`: returns the current session as JSON.
 - `/auth/access-token`: returns or refreshes the current access token.
+
+A relative `login.returnTo` such as `/profile` resolves against the validated
+callback origin. This keeps users on the same trusted preview host after login.
 
 Set `routes.authorizationError` or `AUTHORIZATION_ERROR_ROUTE` to redirect
 verified provider authorization errors, including denied consent, to an

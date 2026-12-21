@@ -111,6 +111,7 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
   options: FetchUserProfileOptions,
   source?: AuthStateChangeSource,
   previous?: ProfileIdentity,
+  commitProfile?: (profile: UserProfile<UserClaims>) => void,
 ): Promise<UserProfile<UserClaims> | undefined> {
   const { request, route = getPublicSessionRoute() } = options;
   const unsubscribe = subscribeAuthStateChange(() => {});
@@ -167,6 +168,7 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
         identity,
         source,
         (identity && differentCachedIdentity(identity)) ?? previous,
+        () => commitProfile?.(profile),
       );
     } else {
       // Explicit signed-out JSON responses (e.g. `{ user: null }`) confirm no
@@ -238,15 +240,16 @@ export function useUserProfile<
           : request;
       // Hydration and initialData can supply the outgoing profile without a
       // previous network fetch. Read the raw data before any user select().
-      const previous = queryClient.getQueryCache?.()?.get(queryHash)
-        ?.state.data;
+      const query = queryClient.getQueryCache?.()?.get(queryHash);
       const profile = await fetchUserProfileInternal<UserClaims>(
         {
           request: mergedRequest,
           route,
         },
         { queryClient, queryHash },
-        profileIdentity(previous),
+        profileIdentity(query?.state.data),
+        // A manual write updates TanStack's cancellation snapshot too.
+        (incoming) => query?.setData(incoming, { manual: true }),
       );
       return profile ?? null;
     },

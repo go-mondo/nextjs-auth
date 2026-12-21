@@ -640,6 +640,60 @@ describe('standalone auth handler', () => {
     );
   });
 
+  it.each([origin, 'https://preview.example.com'])(
+    'resolves a configured relative login returnTo on %s through the callback',
+    async (host) => {
+      const visit = browser(
+        createAuthHandler(
+          createTestConfig({ trustedHosts: ['preview.example.com'] }),
+          { login: { returnTo: '/profile?view=me#info' } },
+        ),
+      );
+      const login = await visit(`${host}/auth/login`);
+      const state = new URL(
+        login.headers.get('location') ?? '',
+      ).searchParams.get('state');
+      assert(state);
+      vi.mocked(oidc.authorizationCodeGrant).mockResolvedValueOnce({
+        access_token: 'sign-in',
+        token_type: 'bearer',
+        id_token: createIdToken(),
+        expires_in: 3600,
+      } as Awaited<ReturnType<typeof oidc.authorizationCodeGrant>>);
+      const callback = await visit(
+        `${host}/auth/callback?code=accepted&state=${state}`,
+      );
+      expect(callback.status).toBe(303);
+      expect(callback.headers.get('location')).toBe(
+        `${host}/profile?view=me#info`,
+      );
+      expect((await visit(`${host}/auth/session`)).status).toBe(200);
+    },
+  );
+
+  it('rejects a network-path returnTo before saving a session', async () => {
+    const visit = browser(
+      createAuthHandler(createTestConfig(), {
+        login: { returnTo: '//other.example.com/profile' },
+      }),
+    );
+    const login = await visit('/auth/login');
+    const state = new URL(login.headers.get('location') ?? '').searchParams.get(
+      'state',
+    );
+    assert(state);
+    vi.mocked(oidc.authorizationCodeGrant).mockResolvedValueOnce({
+      access_token: 'sign-in',
+      token_type: 'bearer',
+      id_token: createIdToken(),
+      expires_in: 3600,
+    } as Awaited<ReturnType<typeof oidc.authorizationCodeGrant>>);
+    const callback = await visit(`/auth/callback?code=accepted&state=${state}`);
+    expect(callback.status).toBe(400);
+    expect(callback.headers.has('location')).toBe(false);
+    expect((await visit('/auth/session')).status).toBe(401);
+  });
+
   it('rejects POST requests to /auth/login so bodies are never forwarded', async () => {
     const visit = browser(createAuthHandler(createTestConfig()));
     const response = await visit('/auth/login', {
