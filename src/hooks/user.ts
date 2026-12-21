@@ -10,7 +10,10 @@ import { getPublicSessionRoute } from '../config/routes';
 import type { Claims, UserProfile } from '../session/types';
 import {
   type AuthStateChangeSource,
+  clearLogoutPending,
   getAuthGeneration,
+  isLogoutPendingForSubject,
+  reportMissingSession,
   subscribeAuthStateChange,
   trackUserSubject,
 } from './auth-sync';
@@ -113,8 +116,14 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
       return undefined;
     }
 
-    if (response.status === 401 || response.status === 403) {
-      trackUserSubject(null, source);
+    if (response.status === 401) {
+      reportMissingSession(source);
+      return undefined;
+    }
+
+    if (response.status === 403) {
+      // A 403 may come from a custom session projection refusal rather than a
+      // missing session; return undefined without terminating cached tokens.
       return undefined;
     }
 
@@ -134,7 +143,21 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
       profile && typeof (profile as Record<string, unknown>).sub === 'string'
         ? ((profile as Record<string, unknown>).sub as string)
         : null;
-    trackUserSubject(subject, source);
+
+    if (profile && isLogoutPendingForSubject(subject)) {
+      // Suppress outgoing-account profile results while a logout POST is still
+      // pending so focus or background refetches cannot restore the old user.
+      return undefined;
+    }
+
+    if (profile) {
+      clearLogoutPending();
+      trackUserSubject(subject, source);
+    } else {
+      // `{ user: null }` from a 200 session response confirms no user is active.
+      clearLogoutPending();
+      trackUserSubject(null, source);
+    }
 
     return profile;
   } finally {

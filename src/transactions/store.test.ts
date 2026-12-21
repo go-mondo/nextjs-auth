@@ -532,6 +532,178 @@ describe('TransactionStore', () => {
       transaction: { state: 'concurrent-large-state-2' },
     });
   });
+
+  it('uses a consistent layout for mixed-size overlapping starts so combined Cookie headers stay within budget', async () => {
+    const config = createTestConfig();
+
+    // Case 1: 10,205-byte session snapshot with three mixed-size concurrent starts
+    // (420, 420, and 2,380-character return_to filters). All three must pick the
+    // same shared-slot layout so applying all responses stays <= 14 KB.
+    const largeSessionCookies = new Map<string, string>([
+      ['__Host-Mondo.Session', 's'.repeat(3370)],
+      ['__Host-Mondo.Authorization', 'a'.repeat(3370)],
+      ['__Host-Mondo.Authentication', 'i'.repeat(3390)],
+    ]);
+    const largeHeader = [...largeSessionCookies]
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+    expect(largeHeader.length).toBeGreaterThanOrEqual(10200);
+
+    const mixedResponses = [new Response(), new Response(), new Response()];
+    const mixedStores = mixedResponses.map((res) =>
+      transactionStoreFactory(
+        config,
+        new HttpCookieStore(
+          new Request('https://app.example.com/auth/login', {
+            headers: { cookie: largeHeader },
+          }),
+          res,
+        ),
+      ),
+    );
+
+    const filterLengths = [420, 420, 2380];
+    await Promise.all(
+      mixedStores.map((store, index) =>
+        store.save({
+          code_verifier: `verifier-${index}-${'v'.repeat(43)}`,
+          nonce: `nonce-${index}-${'n'.repeat(43)}`,
+          state: `mixed-large-state-${index}`,
+          return_to: `https://app.example.com/search?filter=${'f'.repeat(filterLengths[index] ?? 420)}&tab=${index}`,
+        }),
+      ),
+    );
+
+    const browserCookies = new Map<string, string>(largeSessionCookies);
+    for (const response of mixedResponses) {
+      for (const field of response.headers.getSetCookie()) {
+        const pair = field.split(';')[0] ?? '';
+        const eq = pair.indexOf('=');
+        const name = pair.slice(0, eq);
+        const value = pair.slice(eq + 1);
+        if (value) browserCookies.set(name, value);
+        else browserCookies.delete(name);
+      }
+    }
+
+    const combinedBytes = cookiePairsHeaderBytes(
+      [...browserCookies.entries()].map(([name, value]) => ({ name, value })),
+    );
+    expect(combinedBytes).toBeLessThanOrEqual(AUTH_COOKIE_HEADER_LIMIT_BYTES);
+
+    // Case 2: Medium (8,000-byte) session uses multi-slot mode with a fixed per-slot
+    // allowance: small overlapping logins both succeed as addressed cookies, while
+    // an oversized login is declined with 400 rather than switching to a separate cookie.
+    const mediumSessionCookies = new Map<string, string>([
+      ['__Host-Mondo.Session', 's'.repeat(2600)],
+      ['__Host-Mondo.Authorization', 'a'.repeat(2600)],
+      ['__Host-Mondo.Authentication', 'i'.repeat(2725)],
+    ]);
+    const mediumHeader = [...mediumSessionCookies]
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+
+    const medRes1 = new Response();
+    const medRes2 = new Response();
+    const medResBig = new Response();
+    const medStore1 = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/login', {
+          headers: { cookie: mediumHeader },
+        }),
+        medRes1,
+      ),
+    );
+    const medStore2 = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/login', {
+          headers: { cookie: mediumHeader },
+        }),
+        medRes2,
+      ),
+    );
+    const medStoreBig = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/login', {
+          headers: { cookie: mediumHeader },
+        }),
+        medResBig,
+      ),
+    );
+
+    await Promise.all([
+      medStore1.save({
+        code_verifier: `v1-${'v'.repeat(43)}`,
+        nonce: `n1-${'n'.repeat(43)}`,
+        state: 'mixed-med-state-1',
+        return_to: `https://app.example.com/search?filter=${'a'.repeat(420)}`,
+      }),
+      medStore2.save({
+        code_verifier: `v2-${'v'.repeat(43)}`,
+        nonce: `n2-${'n'.repeat(43)}`,
+        state: 'mixed-med-state-2',
+        return_to: `https://app.example.com/search?filter=${'b'.repeat(420)}`,
+      }),
+    ]);
+
+    await expect(
+      medStoreBig.save({
+        code_verifier: `v3-${'v'.repeat(43)}`,
+        nonce: `n3-${'n'.repeat(43)}`,
+        state: 'mixed-med-state-big',
+        return_to: `https://app.example.com/search?filter=${'c'.repeat(2380)}`,
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(medResBig.headers.getSetCookie()).toEqual([]);
+
+    const medJar = new Map<string, string>(mediumSessionCookies);
+    for (const response of [medRes1, medRes2]) {
+      for (const field of response.headers.getSetCookie()) {
+        const pair = field.split(';')[0] ?? '';
+        const eq = pair.indexOf('=');
+        const name = pair.slice(0, eq);
+        const value = pair.slice(eq + 1);
+        if (value) medJar.set(name, value);
+        else medJar.delete(name);
+      }
+    }
+    expect(
+      cookiePairsHeaderBytes(
+        [...medJar.entries()].map(([name, value]) => ({ name, value })),
+      ),
+    ).toBeLessThanOrEqual(AUTH_COOKIE_HEADER_LIMIT_BYTES);
+
+    const medCombinedHeader = [...medJar]
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+    const verify1 = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/callback', {
+          headers: { cookie: medCombinedHeader },
+        }),
+        new Response(),
+      ),
+    );
+    const verify2 = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/callback', {
+          headers: { cookie: medCombinedHeader },
+        }),
+        new Response(),
+      ),
+    );
+    await expect(verify1.consume('mixed-med-state-1')).resolves.toMatchObject({
+      status: 'ok',
+    });
+    await expect(verify2.consume('mixed-med-state-2')).resolves.toMatchObject({
+      status: 'ok',
+    });
+  });
 });
 
 class MemoryCookieStore implements CookieStore {

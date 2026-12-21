@@ -20,6 +20,15 @@ import { epoch } from '../session/utils';
 /** Maximum number of concurrent pending login transactions kept per browser. */
 export const MAX_CONCURRENT_TRANSACTIONS = 3;
 
+/**
+ * Minimum per-slot Cookie header allowance required to use independent
+ * multi-tab transaction cookies for a given session snapshot. When existing
+ * session cookies leave less than this per slot, every concurrent login from
+ * that snapshot uses the single shared base cookie name so mixed-size
+ * overlapping responses can never stack past the combined header budget.
+ */
+const MIN_MULTI_SLOT_PER_TX_BYTES = 1536;
+
 const TX_ID_PATTERN = /^[0-9a-f]{12}$/;
 const SESSION_COOKIE_PARTS = [
   'Session',
@@ -200,20 +209,19 @@ export class TransactionStore {
 
     const existingSessionPairs = this.getExistingSessionCookies();
     const existingSessionBytes = cookiePairsHeaderBytes(existingSessionPairs);
-    const addressedCookieBytes = addressedName.length + 1 + sealed.length;
+    const remainingHeadroom =
+      AUTH_COOKIE_HEADER_LIMIT_BYTES -
+      (existingSessionBytes > 0 ? existingSessionBytes + 2 : 0);
+    const perSlotBudget = Math.floor(
+      (remainingHeadroom - (MAX_CONCURRENT_TRANSACTIONS - 1) * 2) /
+        MAX_CONCURRENT_TRANSACTIONS,
+    );
 
-    // When remaining Cookie header headroom cannot safely hold concurrent
-    // independent login responses (e.g. a large existing session where two
-    // simultaneous starts from the same request snapshot would stack past the
-    // budget), collapse writes onto the single bounded base cookie name so
-    // overlapping responses overwrite each other instead of exceeding 16 KB.
-    const useSharedSlot =
-      existingSessionBytes >
-        AUTH_COOKIE_HEADER_LIMIT_BYTES - COOKIE_LIMIT_BYTES ||
-      existingSessionBytes +
-        MAX_CONCURRENT_TRANSACTIONS * (addressedCookieBytes + 2) >
-        AUTH_COOKIE_HEADER_LIMIT_BYTES;
-
+    // Choose the storage layout strictly from capacity common to every
+    // concurrent request reading this session snapshot (never from this
+    // individual request's `return_to` size) so mixed-size overlapping starts
+    // cannot pick incompatible cookie modes and stack past the 16 KB limit.
+    const useSharedSlot = perSlotBudget < MIN_MULTI_SLOT_PER_TX_BYTES;
     const targetName = useSharedSlot ? this.cookieName : addressedName;
     const serializedBytes = serialize(targetName, sealed, writeOptions).length;
     if (serializedBytes > COOKIE_LIMIT_BYTES) {
@@ -226,6 +234,16 @@ export class TransactionStore {
     }
 
     const newTxPair = { name: targetName, value: sealed };
+    const newTxCookieBytes = newTxPair.name.length + 1 + newTxPair.value.length;
+    if (!useSharedSlot && newTxCookieBytes > perSlotBudget) {
+      throw Object.assign(
+        new Error(
+          `The login transaction cookie needs ${newTxCookieBytes} bytes, more than the ${perSlotBudget}-byte concurrent login allowance for the current session.`,
+        ),
+        { status: 400, statusCode: 400 },
+      );
+    }
+
     const minCombinedBytes = cookiePairsHeaderBytes([
       ...existingSessionPairs,
       newTxPair,

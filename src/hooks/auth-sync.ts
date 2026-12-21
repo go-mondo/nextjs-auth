@@ -32,8 +32,22 @@ export const AUTH_SYNC_STORAGE_KEY = 'mondo-auth:state-event';
 
 const MAX_SEEN_NONCES = 200;
 
+/**
+ * Duration (ms) during which a client-initiated or cross-tab logout suppresses
+ * outgoing-account `200` responses (e.g. from window-focus refetches while a
+ * logout POST is still in flight on the server) until the server confirms
+ * sign-out (`401`) or an identity change occurs.
+ */
+const LOGOUT_PENDING_WINDOW_MS = 10_000;
+
 type StoredSyncPayload = AuthStateChangeEvent & {
   nonce: string;
+  pending?: boolean;
+};
+
+type LogoutPendingState = {
+  subject: string | null;
+  expiresAt: number;
 };
 
 const listeners = new Set<AuthStateChangeListener>();
@@ -44,6 +58,7 @@ let lastTrackedSubject: string | null | undefined;
 let terminalTokenFailureLatched = false;
 let latchedSubject: string | null | undefined;
 let observedSignedOutSinceLatch = false;
+let logoutPending: LogoutPendingState | undefined;
 let authGeneration = 0;
 let eventCounter = 0;
 
@@ -52,6 +67,44 @@ let eventCounter = 0;
  */
 export function getAuthGeneration(): number {
   return authGeneration;
+}
+
+/**
+ * Returns `true` while a client-initiated or cross-tab logout is in progress
+ * and has not yet been confirmed by a server `401` or identity transition.
+ */
+export function isLogoutPending(): boolean {
+  if (!logoutPending) {
+    return false;
+  }
+  if (Date.now() >= logoutPending.expiresAt) {
+    logoutPending = undefined;
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Returns `true` when a pending logout should suppress a `200` profile
+ * response for `subject` (same outgoing user, or unknown subject while logout
+ * is in flight). Returns `false` for a genuinely different incoming user.
+ */
+export function isLogoutPendingForSubject(subject: string | null): boolean {
+  if (!isLogoutPending() || !logoutPending) {
+    return false;
+  }
+  if (logoutPending.subject === null || subject === null) {
+    return true;
+  }
+  return logoutPending.subject === subject;
+}
+
+/**
+ * Marks any in-flight logout as completed (for example after the server
+ * confirms `401` or a different user signs in).
+ */
+export function clearLogoutPending(): void {
+  logoutPending = undefined;
 }
 
 /**
@@ -83,13 +136,25 @@ export function notifyAuthStateChange(
   reason: AuthStateChangeReason = 'logout',
   subject: string | null = null,
   source?: AuthStateChangeSource,
+  options?: { pending?: boolean },
 ): void {
   authGeneration += 1;
 
+  const isPendingLogout = reason === 'logout' && options?.pending !== false;
+
   if (reason === 'logout') {
+    const outgoingSubject = lastTrackedSubject ?? null;
     if (!terminalTokenFailureLatched) {
       latchedSubject = lastTrackedSubject;
       observedSignedOutSinceLatch = false;
+    }
+    if (isPendingLogout) {
+      logoutPending = {
+        subject: outgoingSubject,
+        expiresAt: Date.now() + LOGOUT_PENDING_WINDOW_MS,
+      };
+    } else {
+      logoutPending = undefined;
     }
     lastTrackedSubject = null;
     terminalTokenFailureLatched = true;
@@ -97,6 +162,7 @@ export function notifyAuthStateChange(
     terminalTokenFailureLatched = false;
     latchedSubject = undefined;
     observedSignedOutSinceLatch = false;
+    logoutPending = undefined;
     if (subject !== undefined) {
       lastTrackedSubject = subject;
     }
@@ -116,6 +182,9 @@ export function notifyAuthStateChange(
   const payload: StoredSyncPayload = {
     ...wireEvent,
     nonce,
+    ...(reason === 'logout' && options?.pending === false
+      ? { pending: false }
+      : {}),
   };
 
   if (typeof BroadcastChannel !== 'undefined') {
@@ -178,11 +247,28 @@ export function markTokenAcquired(): void {
  * token coexists with a valid local session cookie.
  */
 export function notifySessionTerminated(source?: AuthStateChangeSource): void {
+  clearLogoutPending();
   if (terminalTokenFailureLatched) {
     return;
   }
 
-  notifyAuthStateChange('logout', null, source);
+  notifyAuthStateChange('logout', null, source, { pending: false });
+}
+
+/**
+ * Records a server-confirmed missing session (HTTP 401 from `/auth/session`).
+ *
+ * Unlike `trackUserSubject(null)`, this broadcasts a deduplicated `'logout'`
+ * invalidation even when no user profile had previously been loaded so cached
+ * tokens from token-only flows are cleared immediately.
+ */
+export function reportMissingSession(source?: AuthStateChangeSource): void {
+  clearLogoutPending();
+  lastTrackedSubject = null;
+  if (!terminalTokenFailureLatched) {
+    notifyAuthStateChange('logout', null, source, { pending: false });
+  }
+  observedSignedOutSinceLatch = true;
 }
 
 /**
@@ -260,6 +346,7 @@ export function resetTrackedUserSubject(): void {
   terminalTokenFailureLatched = false;
   latchedSubject = undefined;
   observedSignedOutSinceLatch = false;
+  logoutPending = undefined;
   seenNonces.clear();
 }
 
@@ -298,7 +385,7 @@ function handleRemotePayload(raw: unknown): void {
   }
 
   authGeneration += 1;
-  applyRemoteSubject(parsed.event);
+  applyRemoteSubject(parsed.event, parsed.pending);
   emitLocal(parsed.event);
 }
 
@@ -357,11 +444,23 @@ function detachCrossTabListeners(): void {
   }
 }
 
-function applyRemoteSubject(event: AuthStateChangeEvent): void {
+function applyRemoteSubject(
+  event: AuthStateChangeEvent,
+  pending?: boolean,
+): void {
   if (event.reason === 'logout') {
+    const outgoingSubject = lastTrackedSubject ?? null;
     if (!terminalTokenFailureLatched) {
       latchedSubject = lastTrackedSubject;
       observedSignedOutSinceLatch = false;
+    }
+    if (pending !== false) {
+      logoutPending = {
+        subject: outgoingSubject,
+        expiresAt: Date.now() + LOGOUT_PENDING_WINDOW_MS,
+      };
+    } else {
+      logoutPending = undefined;
     }
     lastTrackedSubject = null;
     terminalTokenFailureLatched = true;
@@ -369,13 +468,16 @@ function applyRemoteSubject(event: AuthStateChangeEvent): void {
     terminalTokenFailureLatched = false;
     latchedSubject = undefined;
     observedSignedOutSinceLatch = false;
+    logoutPending = undefined;
     lastTrackedSubject = event.subject ?? null;
   }
 }
 
 function parseSyncPayload(
   value: unknown,
-): { event: AuthStateChangeEvent; nonce?: string } | undefined {
+):
+  | { event: AuthStateChangeEvent; nonce?: string; pending?: boolean }
+  | undefined {
   if (!value || typeof value !== 'object') {
     return undefined;
   }
@@ -403,5 +505,7 @@ function parseSyncPayload(
           : Date.now(),
     },
     nonce: typeof candidate.nonce === 'string' ? candidate.nonce : undefined,
+    pending:
+      typeof candidate.pending === 'boolean' ? candidate.pending : undefined,
   };
 }

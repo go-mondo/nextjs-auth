@@ -586,6 +586,11 @@ describe('createAccessTokenProvider', () => {
       exact: true,
     });
 
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'user-b-token',
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+
     queryClientMock.cancelQueries.mockClear();
     queryClientMock.setQueryData.mockClear();
     queryClientMock.invalidateQueries.mockClear();
@@ -617,10 +622,6 @@ describe('createAccessTokenProvider', () => {
     );
     expect(queryClientMock.invalidateQueries).not.toHaveBeenCalled();
 
-    await expect(provider.getAccessToken()).resolves.toMatchObject({
-      accessToken: 'user-b-token',
-    });
-    expect(fetch).toHaveBeenCalledTimes(2);
     provider.dispose();
   });
 

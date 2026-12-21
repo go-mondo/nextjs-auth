@@ -14,7 +14,9 @@ import type {
 } from '../oauth/access-token';
 import {
   type AuthStateChangeSource,
+  clearLogoutPending,
   getAuthGeneration,
+  isLogoutPending,
   markTokenAcquired,
   notifySessionTerminated,
   subscribeAuthStateChange,
@@ -167,13 +169,14 @@ async function fetchAccessTokenInternal(
         throw createSupersededTokenError();
       }
       if (isTerminalSessionFailure(status, rawError)) {
+        clearLogoutPending();
         notifySessionTerminated(source);
       }
       throw new FetchAccessTokenError(status, rawError, message);
     }
 
     const token = (await response.json()) as AccessTokenResult;
-    if (getAuthGeneration() !== startGeneration) {
+    if (getAuthGeneration() !== startGeneration || isLogoutPending()) {
       throw createSupersededTokenError();
     }
     markTokenAcquired();

@@ -1305,4 +1305,264 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     expect(openedChannels).toBeGreaterThan(0);
     expect(closedChannels).toBe(openedChannels);
   });
+
+  it('prevents QueryCache.onFocus() refetches from restoring outgoing account data during a delayed logout', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const peers: Array<{
+      name: string;
+      onmessage: ((event: MessageEvent<unknown>) => void) | null;
+      closed: boolean;
+    }> = [];
+
+    class FocusTestChannel {
+      onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+      closed = false;
+      constructor(readonly name: string) {
+        peers.push(this);
+      }
+      postMessage(data: unknown) {
+        for (const peer of peers) {
+          if (peer !== this && !peer.closed && peer.name === this.name) {
+            peer.onmessage?.({ data } as MessageEvent<unknown>);
+          }
+        }
+      }
+      close() {
+        this.closed = true;
+      }
+    }
+    vi.stubGlobal('BroadcastChannel', FocusTestChannel);
+
+    let serverLoggedOut = false;
+    let currentUser: { tnt: string; sub: string; email: string } | null = {
+      tnt: 't1',
+      sub: 'user_a',
+      email: 'alice@example.com',
+    };
+    let currentToken: string | null = 'token-user-a';
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/auth/session') {
+          if (serverLoggedOut || !currentUser) {
+            return {
+              ok: false,
+              status: 401,
+              json: async () => ({ error: 'SessionNotFound' }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ user: currentUser }),
+          };
+        }
+        if (serverLoggedOut || !currentToken) {
+          return {
+            ok: false,
+            status: 401,
+            json: async () => ({
+              error: 'ERR_MISSING_SESSION',
+              error_description: 'A session is required.',
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            accessToken: currentToken,
+            expiresAt: now + 300,
+          }),
+        };
+      }),
+    );
+
+    useUserProfile({ retry: false });
+    const profileObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        UserProfile<Record<string, unknown>> | null,
+        Error,
+        UserProfile<Record<string, unknown>> | undefined
+      >,
+    );
+    const unsubProfile = profileObs.subscribe(() => {});
+
+    useAccessToken({ retry: false });
+    const tokenObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        AccessTokenResult,
+        Error,
+        AccessTokenResult
+      >,
+    );
+    const unsubToken = tokenObs.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(profileObs.getCurrentResult().data?.sub).toBe('user_a');
+      expect(tokenObs.getCurrentResult().data?.accessToken).toBe(
+        'token-user-a',
+      );
+    });
+
+    // Another tab broadcasts logout BEFORE the server logout POST clears cookies.
+    const otherTab = new FocusTestChannel(AUTH_SYNC_CHANNEL_NAME);
+    otherTab.postMessage({
+      reason: 'logout',
+      subject: null,
+      timestamp: Date.now(),
+      nonce: 'focus-logout-nonce-1',
+    });
+
+    expect(profileObs.getCurrentResult().data).toBeUndefined();
+    expect(tokenObs.getCurrentResult().data).toBeUndefined();
+
+    // User focuses this tab BEFORE the server logout POST completes (server still
+    // responds 200 for user_a). Neither observer may restore user_a's credentials.
+    queryClient.getQueryCache().onFocus();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+
+    expect(profileObs.getCurrentResult().data).toBeUndefined();
+    expect(tokenObs.getCurrentResult().data).toBeUndefined();
+
+    // Logout POST now completes on the server; values stay cleared and a 401
+    // confirms sign-out so a later fresh login succeeds cleanly.
+    serverLoggedOut = true;
+    await profileObs.refetch();
+    expect(profileObs.getCurrentResult().status).toBe('success');
+    expect(profileObs.getCurrentResult().data).toBeUndefined();
+
+    // User later signs back in cleanly.
+    serverLoggedOut = false;
+    currentUser = { tnt: 't1', sub: 'user_a', email: 'alice@example.com' };
+    currentToken = 'fresh-login-token';
+    await profileObs.refetch();
+    await tokenObs.refetch();
+    expect(profileObs.getCurrentResult().data?.sub).toBe('user_a');
+    expect(tokenObs.getCurrentResult().data?.accessToken).toBe(
+      'fresh-login-token',
+    );
+
+    otherTab.close();
+    unsubToken();
+    unsubProfile();
+  });
+
+  it('clears cached tokens on first /auth/session 401 while keeping 403 projection refusals separate', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    let sessionStatus = 403;
+    let tokenAvailable = true;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/auth/session') {
+          return {
+            ok: false,
+            status: sessionStatus,
+            json: async () => ({
+              error: sessionStatus === 401 ? 'SessionNotFound' : 'Forbidden',
+            }),
+          };
+        }
+        if (tokenAvailable) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              accessToken: 'cached-before-profile',
+              expiresAt: now + 300,
+            }),
+          };
+        }
+        return {
+          ok: false,
+          status: 401,
+          json: async () => ({
+            error: 'ERR_MISSING_SESSION',
+            error_description: 'A session is required.',
+          }),
+        };
+      }),
+    );
+
+    const events: string[] = [];
+    const unsubEvents = subscribeAuthStateChange((e) => events.push(e.reason));
+
+    // Acquire tokens BEFORE any profile has ever been loaded.
+    const provider = createAccessTokenProvider();
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'cached-before-profile',
+    });
+
+    useAccessToken({ retry: false, staleTime: Number.POSITIVE_INFINITY });
+    const tokenObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        AccessTokenResult,
+        Error,
+        AccessTokenResult
+      >,
+    );
+    const unsubToken = tokenObs.subscribe(() => {});
+    await vi.waitFor(() => {
+      expect(tokenObs.getCurrentResult().data?.accessToken).toBe(
+        'cached-before-profile',
+      );
+    });
+
+    // First /auth/session returns 403 (projection refusal): must NOT terminate tokens.
+    useUserProfile({ retry: false });
+    const profileObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        UserProfile<Record<string, unknown>> | null,
+        Error,
+        UserProfile<Record<string, unknown>> | undefined
+      >,
+    );
+    const unsubProfile = profileObs.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(profileObs.getCurrentResult().status).toBe('success');
+    });
+    expect(profileObs.getCurrentResult().data).toBeUndefined();
+    expect(events).toEqual([]);
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'cached-before-profile',
+    });
+    expect(tokenObs.getCurrentResult().data?.accessToken).toBe(
+      'cached-before-profile',
+    );
+
+    // Now /auth/session returns 401 (definitive missing session) even though no
+    // profile was ever loaded: MUST clear provider cache AND mounted useAccessToken!
+    sessionStatus = 401;
+    tokenAvailable = false;
+    await profileObs.refetch();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    expect(profileObs.getCurrentResult().status).toBe('success');
+    expect(profileObs.getCurrentResult().error).toBeNull();
+    expect(profileObs.getCurrentResult().data).toBeUndefined();
+    expect(tokenObs.getCurrentResult().data).toBeUndefined();
+    expect(events).toEqual(['logout']);
+
+    // Repeated 401 is deduplicated (still only one 'logout' event).
+    await profileObs.refetch();
+    expect(events).toEqual(['logout']);
+
+    // Imperative provider must not serve the stale cached token; it must hit the server.
+    await expect(provider.getAccessToken()).rejects.toThrow(
+      'A session is required.',
+    );
+
+    unsubProfile();
+    unsubToken();
+    unsubEvents();
+    provider.dispose();
+  });
 });
