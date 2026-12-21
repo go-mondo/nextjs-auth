@@ -70,14 +70,62 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     harness.lastQueryOptions = null;
   });
 
-  afterEach(() => {
+  function unmountHooks() {
     while (harness.cleanups.length > 0) {
       harness.cleanups.pop()?.();
     }
+  }
+
+  afterEach(() => {
+    unmountHooks();
     queryClient.clear();
     harness.queryClient = null;
     vi.unstubAllGlobals();
   });
+
+  it.each(['clear', 'removeQueries'] as const)(
+    'keeps mounted auth queries tracked across %s and refetch',
+    async (method) => {
+      vi.stubGlobal('fetch', async (url: string) =>
+        Response.json(
+          url === '/auth/session'
+            ? { user: { sub: 'alice' } }
+            : {
+                accessToken: 'alice-token',
+                expiresAt: Date.now() / 1000 + 600,
+              },
+        ),
+      );
+      useAccessToken({ staleTime: Infinity });
+      const token = new QueryObserver(
+        queryClient,
+        harness.lastQueryOptions as QueryObserverOptions,
+      );
+      useUserProfile({ staleTime: Infinity });
+      const profile = new QueryObserver(
+        queryClient,
+        harness.lastQueryOptions as QueryObserverOptions,
+      );
+      const observers = [token, profile];
+      const unsubscribe = observers.map((observer) =>
+        observer.subscribe(() => {}),
+      );
+      try {
+        await Promise.all(observers.map((observer) => observer.refetch()));
+        queryClient[method]();
+        await Promise.all(observers.map((observer) => observer.refetch()));
+        expect(token.getCurrentResult().data).toMatchObject({
+          accessToken: 'alice-token',
+        });
+        expect(profile.getCurrentResult().data).toMatchObject({ sub: 'alice' });
+        onLogoutFormSubmit();
+        expect(token.getCurrentResult().data).toBeUndefined();
+        expect(profile.getCurrentResult().data).toBeUndefined();
+      } finally {
+        for (const stop of unsubscribe) stop();
+      }
+    },
+  );
 
   it('clears mounted profile and token immediately on logout without refetching the outgoing account while logout POST is pending', async () => {
     const now = Math.floor(Date.now() / 1000);
@@ -999,6 +1047,7 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     unsubCustom();
     unsub2();
     unsub1();
+    unmountHooks();
     queryClient.clear();
     expect(activeChannels).toBeGreaterThan(0);
     expect(closedChannels).toBe(activeChannels);
@@ -1301,6 +1350,7 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
 
     unsubToken();
     unsubProfile();
+    unmountHooks();
     queryClient.clear();
     expect(openedChannels).toBeGreaterThan(0);
     expect(closedChannels).toBe(openedChannels);

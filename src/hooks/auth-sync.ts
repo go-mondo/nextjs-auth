@@ -519,6 +519,8 @@ function applyRemoteSubject(
       }
       refreshFailureLatched = true;
       if (sessionMissing === true) {
+        // A later profile, even for the same subject, starts a new session.
+        observedSignedOutSinceLatch = true;
         missingSessionLatched = true;
       }
     }

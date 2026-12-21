@@ -137,6 +137,58 @@ describe('auth-sync cross-tab invalidation', () => {
     expect(storageHandlers).toHaveLength(0);
   });
 
+  it('rearms a second sign-out after a remote missing session and same-user login', async () => {
+    vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
+    const { fetchUserProfile } = await import('./user');
+    const { createAccessTokenProvider } = await import('./access-token');
+    const peer = new MockBroadcastChannel(AUTH_SYNC_CHANNEL_NAME);
+    const provider = createAccessTokenProvider();
+    const profile = () => Response.json({ user: { sub: 'alice' } });
+    let release!: (response: Response) => void;
+    const delayed = new Promise<Response>((resolve) => {
+      release = resolve;
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(profile())
+        .mockResolvedValueOnce(profile())
+        .mockReturnValueOnce(delayed)
+        .mockImplementation(() =>
+          Promise.resolve(
+            Response.json({ error: 'ERR_MISSING_SESSION' }, { status: 401 }),
+          ),
+        ),
+    );
+    try {
+      await fetchUserProfile();
+      peer.postMessage({
+        reason: 'logout',
+        pending: false,
+        sessionMissing: true,
+      });
+      expect((await fetchUserProfile())?.sub).toBe('alice');
+      const token = provider.getAccessToken();
+      expect(await fetchUserProfile()).toBeUndefined();
+      release(
+        Response.json({
+          accessToken: 'old',
+          expiresAt: Date.now() / 1000 + 600,
+        }),
+      );
+      await expect(token).rejects.toMatchObject({
+        rawError: 'ERR_AUTH_STATE_CHANGED',
+      });
+      await expect(provider.getAccessToken()).rejects.toMatchObject({
+        status: 401,
+      });
+    } finally {
+      peer.close();
+      provider.dispose();
+    }
+  });
+
   it('tracks subject transitions and isolates listener errors', () => {
     const events: AuthStateChangeEvent[] = [];
     const unsubBad = subscribeAuthStateChange(() => {

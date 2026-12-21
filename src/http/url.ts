@@ -208,36 +208,20 @@ function matchesTrustedHost(candidate: URL, entry: string): boolean {
 }
 
 function matchesHostPattern(candidate: URL, pattern: string): boolean {
-  if (pattern.startsWith('*.')) {
-    const suffix = pattern.slice(2);
-    const { hostname, port } = splitHostAndPort(suffix);
-    if (!hostname) {
-      return false;
-    }
-    if (port && candidate.port !== port) {
-      return false;
-    }
-    if (!port && candidate.port !== '') {
-      return false;
-    }
-    const candidateHost = candidate.hostname.toLowerCase();
-    // Require at least one non-empty subdomain label before `.suffix`.
-    return (
-      candidateHost.length > hostname.length + 1 &&
-      candidateHost.endsWith(`.${hostname}`)
-    );
-  }
+  const wildcard = pattern.startsWith('*.');
+  const { hostname, port } = splitHostAndPort(
+    wildcard ? pattern.slice(2) : pattern,
+  );
+  if (!hostname) return false;
 
-  const { hostname, port } = splitHostAndPort(pattern);
-  if (!hostname) {
-    return false;
-  }
+  // URL.port omits the scheme's default, including an explicitly supplied one.
+  const defaultPort = candidate.protocol === 'https:' ? '443' : '80';
+  if ((port || defaultPort) !== (candidate.port || defaultPort)) return false;
 
-  if (candidate.hostname.toLowerCase() !== hostname) {
-    return false;
-  }
-
-  return port ? candidate.port === port : candidate.port === '';
+  const host = candidate.hostname.toLowerCase();
+  return wildcard
+    ? host.length > hostname.length + 1 && host.endsWith(`.${hostname}`)
+    : host === hostname;
 }
 
 function splitHostAndPort(host: string): { hostname: string; port: string } {

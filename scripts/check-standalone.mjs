@@ -41,6 +41,6 @@ for (const create of [createAuthHandler, commonjs.createAuthHandler]) {
   );
   assert.equal(logout.status, 303);
   assert.equal(logout.headers.get('cache-control'), 'private, no-store');
-  // Clears the 3 base session cookies plus the Touch and Refresh overlay cookies.
-  assert.equal(logout.headers.getSetCookie().length, 5);
+  // An anonymous logout clears the base cookies. There are no per-login overlays.
+  assert.equal(logout.headers.getSetCookie().length, 3);
 }

@@ -87,14 +87,17 @@ export function getAccessTokenFactory<UserClaims extends Claims>(
     }
 
     const authorization = session.authorization;
-    if (!authorization?.accessToken) {
+    if (!authorization?.accessToken && !authorization?.refreshToken) {
       throw new AccessTokenError(
         AccessTokenErrorCode.MISSING_ACCESS_TOKEN,
         'The session does not contain an access token.',
       );
     }
 
-    if (canUseAccessToken(authorization, options)) {
+    if (
+      authorization.accessToken &&
+      canUseAccessToken(authorization, options)
+    ) {
       return toAccessTokenResult(authorization);
     }
 

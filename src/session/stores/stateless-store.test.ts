@@ -1,6 +1,6 @@
 import { serialize } from 'cookie';
 import { getIronSession } from 'iron-session';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { getSecrets } from '../../crypto/secrets';
 import { type CookieStore, HttpCookieStore } from '../../http/cookies';
 import { createTestConfig, testSecret } from '../../test-utils';
@@ -206,7 +206,9 @@ describe('NewStatelessSessionStore', () => {
 
     await store.touch();
 
-    expect(jar.writes.map((w) => w.name)).toEqual([NAMES.touch]);
+    expect(jar.writes.map((w) => w.name)).toEqual([
+      expect.stringMatching(/^__Host-Mondo\.Touch\.[A-Za-z0-9_-]{22}$/),
+    ]);
     await expect(store.get()).resolves.toMatchObject({
       authorization: { refreshToken: 'r1' },
     });
@@ -228,7 +230,9 @@ describe('NewStatelessSessionStore', () => {
     };
     await store.updateAuthorization(session);
 
-    expect(jar.writes.map((w) => w.name)).toEqual([NAMES.refresh]);
+    expect(jar.writes.map((w) => w.name)).toEqual([
+      expect.stringMatching(/^__Host-Mondo\.Refresh\.[A-Za-z0-9_-]{22}$/),
+    ]);
     await expect(store.get()).resolves.toMatchObject({
       authorization: { refreshToken: 'r2' },
     });
@@ -310,26 +314,118 @@ describe('NewStatelessSessionStore', () => {
     }
   });
 
+  it('preserves B’s own rotation and idle deadline when A’s updates land last', async () => {
+    vi.useFakeTimers();
+    try {
+      const config = createTestConfig({ session: { idleDuration: 60 } });
+      const store = (jar: Jar) =>
+        new NewStatelessSessionStore(config, () => jar);
+      const browser = new Jar();
+      await store(browser).set(createSession({ refreshToken: 'A' }));
+      const late = browser.clone();
+      const update = async (jar: Jar, token: string) => {
+        const session = await store(jar).touch();
+        if (!session?.authorization) throw new Error('Missing session');
+        session.authorization = {
+          ...session.authorization,
+          accessToken: token,
+          refreshToken: token,
+        };
+        await store(jar).updateAuthorization(session);
+      };
+      await update(late, 'rotated-A');
+      vi.advanceTimersByTime(2000);
+      await store(browser).set(createSession({ refreshToken: 'B' }));
+      vi.advanceTimersByTime(40000);
+      await update(browser, 'rotated-B');
+      for (const w of late.writes) browser.set(w.name, w.value, w.options);
+      expect(browser.names()).toHaveLength(7);
+      vi.advanceTimersByTime(22000);
+      await expect(store(browser).get()).resolves.toMatchObject({
+        authorization: { accessToken: 'rotated-B', refreshToken: 'rotated-B' },
+      });
+      await store(browser).touch();
+      expect(browser.names()).toHaveLength(5);
+      await store(browser).delete();
+      expect(browser.names()).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a large sign-in token when a resource grant only rotates the refresh token', async () => {
+    const jar = new Jar();
+    const accessToken = 'a'.repeat(2000);
+    await createStore(jar).set(
+      createSession({ accessToken, refreshToken: 'first' }),
+    );
+    const store = createStore(jar);
+    const session = await store.get();
+    if (!session?.authorization) throw new Error('Expected authorization.');
+    session.authorization.refreshToken = 'second';
+    await store.updateAuthorization(session);
+
+    await expect(createStore(jar).get()).resolves.toMatchObject({
+      authorization: { accessToken, refreshToken: 'second' },
+    });
+  });
+
+  it('rejects an unrenewable refresh token before replacing a usable login', async () => {
+    const jar = new Jar();
+    await createStore(jar).set(createSession({ refreshToken: 'working' }));
+    jar.writes.length = 0;
+    await expect(
+      createStore(jar).set(createSession({ refreshToken: 'r'.repeat(4000) })),
+    ).rejects.toThrow(/Refresh cookie/);
+    expect(jar.writes).toHaveLength(0);
+    expect((await createStore(jar).get())?.authorization?.refreshToken).toBe(
+      'working',
+    );
+  });
+
+  it('keeps touch size independent of long issuer and client identifiers', async () => {
+    const config = createTestConfig({
+      issuerBaseURL:
+        'https://auth.example.com/realms/production/accounts/tenant-login',
+      clientId: 'c'.repeat(80),
+    });
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+    await store.set(createSession());
+    await expect(store.touch()).resolves.toMatchObject({
+      user: { sub: 'user_123' },
+    });
+    const touch = jar
+      .getAll()
+      .find((cookie) => cookie.name.startsWith(`${NAMES.touch}.`));
+    if (!touch) throw new Error('Missing touch');
+    expect(cookiePairsHeaderBytes([touch])).toBeLessThanOrEqual(
+      TOUCH_COOKIE_HEADER_LIMIT_BYTES,
+    );
+  });
+
   it('bounds concurrent base login, touch overlay, refresh overlay, and pending transactions within 14 KiB and rejects oversized parts', async () => {
     const config = createTestConfig();
 
     // Base session A with valid max-sized refreshable authorization (~6.9 KiB <= 7 KiB).
     const jarA = new Jar();
-    const sessionA = createSession({ refreshToken: 'r'.repeat(4000) });
+    const sessionA = createSession({ accessToken: 'r'.repeat(4000) });
     await new NewStatelessSessionStore(config, () => jarA).set(sessionA);
 
-    // Delayed touch overlay from A (<= 640 B).
+    // Delayed touch overlay from A.
     const touchJarA = jarA.clone();
     await new NewStatelessSessionStore(config, () => touchJarA).touch();
-    const touchCookie = touchJarA.get(NAMES.touch);
+    const touchCookie = touchJarA
+      .getAll()
+      .find((cookie) => cookie.name.startsWith(`${NAMES.touch}.`));
     expect(touchCookie).toBeDefined();
     expect(
       cookiePairsHeaderBytes([
-        { name: NAMES.touch, value: touchCookie?.value ?? '' },
+        { name: touchCookie?.name ?? '', value: touchCookie?.value ?? '' },
       ]),
     ).toBeLessThanOrEqual(TOUCH_COOKIE_HEADER_LIMIT_BYTES);
 
-    // Delayed refresh overlay from A near the 3 KiB cap (<= 3,072 B).
+    // Delayed refresh overlay from A near the per-login limit.
     const refreshJarA = jarA.clone();
     const loadedA = await new NewStatelessSessionStore(
       config,
@@ -340,26 +436,28 @@ describe('NewStatelessSessionStore', () => {
     }
     loadedA.authorization = {
       ...loadedA.authorization,
-      accessToken: 'a'.repeat(1800),
+      accessToken: 'a'.repeat(580),
       refreshToken: 'r'.repeat(100),
     };
     await new NewStatelessSessionStore(
       config,
       () => refreshJarA,
     ).updateAuthorization(loadedA);
-    const refreshCookie = refreshJarA.get(NAMES.refresh);
+    const refreshCookie = refreshJarA
+      .getAll()
+      .find((cookie) => cookie.name.startsWith(`${NAMES.refresh}.`));
     expect(refreshCookie).toBeDefined();
     expect(
       cookiePairsHeaderBytes([
-        { name: NAMES.refresh, value: refreshCookie?.value ?? '' },
+        { name: refreshCookie?.name ?? '', value: refreshCookie?.value ?? '' },
       ]),
     ).toBeLessThanOrEqual(REFRESH_COOKIE_HEADER_LIMIT_BYTES);
 
-    // Oversized refreshed authorization (> 3 KiB) is rejected atomically without writing.
+    // Reject an oversized rotation even if we omit the access token.
     const oversizedRefreshJar = jarA.clone();
     loadedA.authorization = {
       ...loadedA.authorization,
-      accessToken: 'a'.repeat(3000),
+      refreshToken: 'a'.repeat(3000),
     };
     await expect(
       new NewStatelessSessionStore(
@@ -386,14 +484,21 @@ describe('NewStatelessSessionStore', () => {
 
     // Replacement base login B near the 7 KiB cap (<= 7,168 B).
     const callbackJarB = new Jar();
-    const sessionB = createSession({ refreshToken: 'b'.repeat(4000) });
+    const sessionB = createSession({ accessToken: 'b'.repeat(4000) });
     sessionB.user = { tnt: 'tenant', sub: 'user_b' };
     await new NewStatelessSessionStore(config, () => callbackJarB).set(
       sessionB,
     );
 
-    // Worst-case concurrent overlap: B's base cookies + A's delayed Refresh + A's delayed Touch
-    // + 3 max-sized pending login transactions (1,148 B each) stay <= 14 KiB!
+    // B has already refreshed and touched when both delayed responses from A arrive.
+    const current = createStore(callbackJarB);
+    await current.touch();
+    sessionB.authorization = {
+      accessToken: 'b'.repeat(580),
+      refreshToken: 'B'.repeat(100),
+      expiresAt: epoch() + 600,
+    };
+    await current.updateAuthorization(sessionB);
     const combinedJar = new Jar();
     for (const write of [
       ...callbackJarB.writes,
@@ -407,12 +512,13 @@ describe('NewStatelessSessionStore', () => {
       combinedJar.set(txName, 't'.repeat(1148 - txName.length - 1));
     }
 
+    expect(combinedJar.names()).toHaveLength(11);
     expect(cookiePairsHeaderBytes(combinedJar.getAll())).toBeLessThanOrEqual(
       AUTH_COOKIE_HEADER_LIMIT_BYTES,
     );
     await expect(createStore(combinedJar).get()).resolves.toMatchObject({
       user: { sub: 'user_b' },
-      authorization: { refreshToken: 'b'.repeat(4000) },
+      authorization: { refreshToken: 'B'.repeat(100) },
     });
   });
 
@@ -432,7 +538,7 @@ describe('NewStatelessSessionStore', () => {
 
   it('splits a part over the cookie limit across cookies that each fit', async () => {
     const jar = new Jar();
-    const session = createSession({ refreshToken: 'r'.repeat(4000) });
+    const session = createSession({ accessToken: 'r'.repeat(4000) });
 
     await createStore(jar).set(session);
 
@@ -457,7 +563,7 @@ describe('NewStatelessSessionStore', () => {
   it('goes back to one cookie when a split part shrinks, clearing its pieces', async () => {
     const jar = new Jar();
     await createStore(jar).set(
-      createSession({ refreshToken: 'r'.repeat(4000) }),
+      createSession({ accessToken: 'r'.repeat(4000) }),
     );
     jar.writes.length = 0;
 
@@ -486,30 +592,30 @@ describe('NewStatelessSessionStore', () => {
   it('clears the one cookie, and any pieces past the new count, when a part is split', async () => {
     const jar = new Jar();
     await createStore(jar).set(
-      createSession({ refreshToken: 'r'.repeat(4000) }),
+      createSession({ accessToken: 'r'.repeat(4000) }),
     );
     jar.set(NAMES.authorization, 'stale');
     jar.set(`${NAMES.authorization}.2`, 'stale-extra-piece');
 
     await createStore(jar).set(
-      createSession({ refreshToken: 'r'.repeat(3000) }),
+      createSession({ accessToken: 'r'.repeat(3000) }),
     );
 
     expect(jar.has(NAMES.authorization)).toBe(false);
     expect(jar.has(`${NAMES.authorization}.1`)).toBe(true);
     expect(jar.has(`${NAMES.authorization}.2`)).toBe(false);
     await expect(createStore(jar).get()).resolves.toMatchObject({
-      authorization: { refreshToken: 'r'.repeat(3000) },
+      authorization: { accessToken: 'r'.repeat(3000) },
     });
   });
 
   it('reads only the pieces written together when a later write had fewer', async () => {
     const jar = new Jar();
     await createStore(jar).set(
-      createSession({ refreshToken: 'r'.repeat(4000) }),
+      createSession({ accessToken: 'r'.repeat(4000) }),
     );
     const other = new Jar();
-    const shorter = createSession({ refreshToken: 's'.repeat(3000) });
+    const shorter = createSession({ accessToken: 's'.repeat(3000) });
     await createStore(other).set(shorter);
     for (const name of other.names()) {
       jar.set(name, other.get(name)?.value ?? '');
@@ -560,7 +666,7 @@ describe('NewStatelessSessionStore', () => {
   it('keeps a split session within the Cookie header limit', async () => {
     const jar = new Jar();
     await createStore(jar).set(
-      createSession({ refreshToken: 'r'.repeat(4000) }),
+      createSession({ accessToken: 'r'.repeat(4000) }),
     );
 
     const header = jar
@@ -575,7 +681,7 @@ describe('NewStatelessSessionStore', () => {
   it('deletes every cookie and piece of a session', async () => {
     const jar = new Jar();
     await createStore(jar).set(
-      createSession({ refreshToken: 'r'.repeat(4000) }),
+      createSession({ accessToken: 'r'.repeat(4000) }),
     );
 
     await createStore(jar).delete();
@@ -587,7 +693,7 @@ describe('NewStatelessSessionStore', () => {
   it('deletes the pieces past one the browser dropped', async () => {
     const jar = new Jar();
     await createStore(jar).set(
-      createSession({ refreshToken: 'r'.repeat(4000) }),
+      createSession({ accessToken: 'r'.repeat(4000) }),
     );
     expect(jar.has(`${NAMES.authorization}.1`)).toBe(true);
     jar.remove(`${NAMES.authorization}.0`);
@@ -606,7 +712,7 @@ describe('NewStatelessSessionStore', () => {
     // Cross-site `form_post` callback omits existing SameSite=Lax session cookies
     // on the incoming request, so the callback sees an empty request cookie jar.
     const callbackJar = new Jar();
-    const replacement = createSession({ refreshToken: 'r'.repeat(4000) });
+    const replacement = createSession({ accessToken: 'r'.repeat(4000) });
     await createStore(callbackJar).set(replacement);
 
     // The Set-Cookie writes from the callback must expire the unsuffixed Authorization cookie.
@@ -625,7 +731,7 @@ describe('NewStatelessSessionStore', () => {
     // On the next GET, the browser sends only the replacement session's cookies and reads cleanly.
     expect(browserJar.has(NAMES.authorization)).toBe(false);
     await expect(createStore(browserJar).get()).resolves.toMatchObject({
-      authorization: { refreshToken: 'r'.repeat(4000) },
+      authorization: { accessToken: 'r'.repeat(4000) },
     });
   });
 
@@ -633,7 +739,7 @@ describe('NewStatelessSessionStore', () => {
     // Login 1 wrote a 2-chunk Authorization (`.0`, `.1`) plus an unseen legacy `.2` into the browser jar.
     const browserJar = new Jar();
     await createStore(browserJar).set(
-      createSession({ refreshToken: 'a'.repeat(4000) }),
+      createSession({ accessToken: 'a'.repeat(4000) }),
     );
     browserJar.set(`${NAMES.authorization}.2`, 'stale-piece-2');
     expect(browserJar.has(`${NAMES.authorization}.0`)).toBe(true);
@@ -666,14 +772,14 @@ describe('NewStatelessSessionStore', () => {
 
     // Case 2: Fewer-chunks transition (3 pieces `.0..2` -> 2 chunks `.0..1`) during cross-site `form_post`.
     await createStore(browserJar).set(
-      createSession({ refreshToken: 'b'.repeat(4000) }),
+      createSession({ accessToken: 'b'.repeat(4000) }),
     );
     browserJar.set(`${NAMES.authorization}.2`, 'stale-piece-2');
     expect(browserJar.has(`${NAMES.authorization}.2`)).toBe(true);
 
     const fewerChunksCallback = new Jar();
     await createStore(fewerChunksCallback).set(
-      createSession({ refreshToken: 'c'.repeat(3000) }),
+      createSession({ accessToken: 'c'.repeat(3000) }),
     );
     for (const write of fewerChunksCallback.writes) {
       browserJar.set(write.name, write.value, write.options);
@@ -683,7 +789,7 @@ describe('NewStatelessSessionStore', () => {
     expect(browserJar.has(`${NAMES.authorization}.1`)).toBe(true);
     expect(browserJar.has(`${NAMES.authorization}.2`)).toBe(false);
     await expect(createStore(browserJar).get()).resolves.toMatchObject({
-      authorization: { refreshToken: 'c'.repeat(3000) },
+      authorization: { accessToken: 'c'.repeat(3000) },
     });
   });
 
@@ -723,7 +829,7 @@ describe('NewStatelessSessionStore', () => {
     const largeSession = createSession({
       // Session alone fits under 7 KiB (~6.9 KiB), but combined with the two
       // remaining transaction cookies exceeds the 14 KiB auth Cookie header budget.
-      refreshToken: 'r'.repeat(4000),
+      accessToken: 'r'.repeat(4000),
     });
 
     await expect(store.set(largeSession)).rejects.toThrow(
@@ -750,7 +856,7 @@ describe('NewStatelessSessionStore', () => {
 
     const store = new NewStatelessSessionStore(config, () => cookies);
     const largeSession = createSession({
-      refreshToken: 'r'.repeat(4000),
+      accessToken: 'r'.repeat(4000),
     });
 
     await expect(store.set(largeSession)).resolves.toBeUndefined();
@@ -824,7 +930,9 @@ function createStore(jar: Jar, secret?: string | string[]) {
   );
 }
 
-function createSession(authorization: { refreshToken?: string } = {}) {
+function createSession(
+  authorization: { accessToken?: string; refreshToken?: string } = {},
+) {
   const now = epoch();
 
   return new Session({

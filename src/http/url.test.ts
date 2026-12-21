@@ -124,6 +124,24 @@ describe('url helpers', () => {
     ).toBeUndefined();
   });
 
+  it('matches explicit default ports without allowing non-default ports', () => {
+    const config = createTestConfig({
+      trustedHosts: [
+        'https://preview.example.com:443',
+        '*.build.example.com:443',
+        'http://localhost:80',
+      ],
+    });
+    for (const origin of [
+      'https://preview.example.com',
+      'https://one.build.example.com',
+      'http://localhost',
+    ]) {
+      expect(isTrustedOrigin(config, origin)).toBe(true);
+      expect(isTrustedOrigin(config, `${origin}:8443`)).toBe(false);
+    }
+  });
+
   it('verifies same-origin state-changing requests consistently', () => {
     const config = createTestConfig({
       baseURL: 'https://app.example.com',

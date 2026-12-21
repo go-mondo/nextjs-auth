@@ -94,7 +94,7 @@ export const loginHandlerFactory =
           instance.config,
           instance.config.routes.loginError,
           'login_error',
-          303,
+          req.url,
         );
       }
 

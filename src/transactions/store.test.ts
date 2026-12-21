@@ -861,9 +861,9 @@ describe('TransactionStore', () => {
       updatedAt: now,
       expiresAt: now + 3600,
       authorization: {
-        accessToken: 'access-token',
+        accessToken: 'a'.repeat(4000),
         expiresAt: now + 600,
-        refreshToken: 'r'.repeat(4000),
+        refreshToken: 'refresh-token',
       },
       authentication: { idToken: 'id-token' },
     });

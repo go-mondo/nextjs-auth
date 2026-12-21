@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { Config } from '../../config/types';
 import { getSecretKeyring } from '../../crypto/secrets';
 import type { CookieProvider, CookieStore } from '../../http/cookies';
@@ -19,6 +19,7 @@ import {
   REFRESH_COOKIE_HEADER_LIMIT_BYTES,
   SESSION_COOKIE_HEADER_LIMIT_BYTES,
   SealedCookies,
+  sessionOverlays,
   type SealedCookieWrites,
   TOUCH_COOKIE_HEADER_LIMIT_BYTES,
 } from './sealed-cookies';
@@ -46,10 +47,12 @@ type StoredSessionPart<UserClaims extends Claims> =
     extensions?: Record<string, unknown>;
   };
 
-type StoredTouchOverlay = {
-  updatedAt: number;
-  expiresAt: number;
-};
+type StoredTouchOverlay = [updatedAt: number, expiresAt: number];
+// When a grant cannot be cached in full, retain the rotation and only
+// reuse the original access token if this grant left it unchanged.
+type Rotation = { token: string; reuseBase?: true };
+type StoredRefreshOverlay = SessionAuthorization | Rotation;
+type Overlay<T> = { b: string; d: T };
 
 type SealedPartEnvelope<T> = {
   v: 1;
@@ -112,50 +115,28 @@ export class NewStatelessSessionStore<
     const sessionName = this.name('Session');
     const authzName = this.name('Authorization');
     const authnName = this.name('Authentication');
-    const touchName = this.name('Touch');
-    const refreshName = this.name('Refresh');
-
     const hasAuthz = this.sealed.has(cookies, authzName);
     const hasAuthn = this.sealed.has(cookies, authnName);
-    const hasTouch = this.sealed.has(cookies, touchName);
-    const hasRefresh = this.sealed.has(cookies, refreshName);
-
-    const [
-      sessionEnv,
-      authorizationEnv,
-      authenticationEnv,
-      touchEnv,
-      refreshEnv,
-    ] = await Promise.all([
-      this.sealed.read<SealedPartEnvelope<StoredSessionPart<UserClaims>>>(
-        cookies,
-        sessionName,
-      ),
-      hasAuthz
-        ? this.sealed.read<SealedPartEnvelope<SessionAuthorization>>(
-            cookies,
-            authzName,
-          )
-        : Promise.resolve(undefined),
-      hasAuthn
-        ? this.sealed.read<SealedPartEnvelope<SessionAuthentication>>(
-            cookies,
-            authnName,
-          )
-        : Promise.resolve(undefined),
-      hasTouch
-        ? this.sealed.read<SealedPartEnvelope<StoredTouchOverlay>>(
-            cookies,
-            touchName,
-          )
-        : Promise.resolve(undefined),
-      hasRefresh
-        ? this.sealed.read<SealedPartEnvelope<SessionAuthorization>>(
-            cookies,
-            refreshName,
-          )
-        : Promise.resolve(undefined),
-    ]);
+    const [sessionEnv, authorizationEnv, authenticationEnv] = await Promise.all(
+      [
+        this.sealed.read<SealedPartEnvelope<StoredSessionPart<UserClaims>>>(
+          cookies,
+          sessionName,
+        ),
+        hasAuthz
+          ? this.sealed.read<SealedPartEnvelope<SessionAuthorization>>(
+              cookies,
+              authzName,
+            )
+          : Promise.resolve(undefined),
+        hasAuthn
+          ? this.sealed.read<SealedPartEnvelope<SessionAuthentication>>(
+              cookies,
+              authnName,
+            )
+          : Promise.resolve(undefined),
+      ],
+    );
 
     if (!this.isValidEnvelope(sessionEnv, 'Session') || !sessionEnv.parts) {
       return undefined;
@@ -193,28 +174,22 @@ export class NewStatelessSessionStore<
       return undefined;
     }
 
-    // Apply sid-matching Touch overlay (stale overlays from a prior login are ignored).
-    let updatedAt = sessionEnv.data.updatedAt;
-    let expiresAt = sessionEnv.data.expiresAt;
-    if (
-      this.isValidEnvelope(touchEnv, 'Touch', sid) &&
-      typeof touchEnv.data?.updatedAt === 'number' &&
-      Number.isFinite(touchEnv.data.updatedAt) &&
-      typeof touchEnv.data?.expiresAt === 'number' &&
-      Number.isFinite(touchEnv.data.expiresAt) &&
-      touchEnv.data.updatedAt >= updatedAt
-    ) {
-      updatedAt = touchEnv.data.updatedAt;
-      expiresAt = touchEnv.data.expiresAt;
+    const [touch, refresh] = await Promise.all([
+      this.readOverlay<StoredTouchOverlay>(cookies, 'Touch', sid),
+      this.readOverlay<StoredRefreshOverlay>(cookies, 'Refresh', sid),
+    ]);
+    let { updatedAt, expiresAt } = sessionEnv.data;
+    if (touch && touch[0] >= updatedAt) {
+      [updatedAt, expiresAt] = touch;
     }
-
-    // Apply sid-matching Refresh overlay (stale overlays from a prior login are ignored).
-    if (
-      parts.authorization &&
-      this.isValidEnvelope(refreshEnv, 'Refresh', sid) &&
-      refreshEnv.data
-    ) {
-      authorization = refreshEnv.data;
+    if (authorization && refresh) {
+      if ('token' in refresh) {
+        authorization = refresh.reuseBase
+          ? { ...authorization, refreshToken: refresh.token }
+          : { accessToken: '', expiresAt: 0, refreshToken: refresh.token };
+      } else {
+        authorization = refresh;
+      }
     }
 
     return new Session({
@@ -291,51 +266,31 @@ export class NewStatelessSessionStore<
           ),
     ]);
 
-    const overlayClears: SealedCookieWrites = OVERLAY_COOKIE_TYPES.flatMap(
-      (type) => this.sealed.clear(cookies, this.name(type)),
-    );
-
     const baseWrites = [...sessionWrites, ...authzWrites, ...authnWrites];
     this.assertBaseSessionBudget(cookies, baseWrites);
-    this.write(cookies, [...baseWrites, ...overlayClears]);
+    // Reject an unusable configuration before replacing a working session.
+    if (this.config.session.idleDuration !== false) {
+      await this.planOverlay(cookies, 'Touch', sid, [updatedAt, expiresAt]);
+    }
+    if (authorization?.refreshToken) {
+      await this.planOverlay(cookies, 'Refresh', sid, {
+        token: authorization.refreshToken,
+        reuseBase: true,
+      });
+    }
+    this.write(cookies, [...baseWrites, ...this.staleOverlays(cookies)]);
   }
 
-  /**
-   * Writes only the `sid`-bound `Touch` overlay cookie when touching idle
-   * expiry so neither a concurrent token refresh nor a concurrent replacement
-   * login is ever overwritten.
-   */
   protected override async _touch(payload: Session<UserClaims>): Promise<void> {
-    if (!payload.sid) {
-      return this._set(payload);
-    }
-
+    if (!payload.sid) return this._set(payload);
     const cookies = await this.cookieStore();
-    const touchData: StoredTouchOverlay = {
-      updatedAt: payload.updatedAt,
-      expiresAt: payload.expiresAt,
-    };
-
-    const writes = await this.sealed.plan(
-      cookies,
-      this.name('Touch'),
-      this.wrap('Touch', payload.sid, touchData),
-    );
-    const touchBytes = cookieHeaderBytes(writes);
-    if (touchBytes > TOUCH_COOKIE_HEADER_LIMIT_BYTES) {
-      throw new Error(
-        `The session's touch cookie needs ${touchBytes} bytes of a request's Cookie header, more than ${TOUCH_COOKIE_HEADER_LIMIT_BYTES}.`,
-      );
-    }
-    this.assertOverlayCombinedBudget(cookies, 'Touch', writes);
-    this.write(cookies, writes);
+    const writes = await this.planOverlay(cookies, 'Touch', payload.sid, [
+      payload.updatedAt,
+      payload.expiresAt,
+    ]);
+    this.writeOverlay(cookies, 'Touch', payload.sid, writes);
   }
 
-  /**
-   * Writes only the `sid`-bound `Refresh` overlay cookie during a token
-   * refresh so neither a concurrent session touch nor a concurrent replacement
-   * login is ever overwritten.
-   */
   async updateAuthorization(payload: Session<UserClaims>): Promise<void> {
     const cookies = await this.cookieStore();
     if (
@@ -345,31 +300,124 @@ export class NewStatelessSessionStore<
     ) {
       return this.set(payload);
     }
-
-    const writes = await this.sealed.plan(
+    const writes = await this.planOverlay(
       cookies,
-      this.name('Refresh'),
-      this.wrap('Refresh', payload.sid, payload.authorization),
+      'Refresh',
+      payload.sid,
+      payload.authorization,
     );
-    const refreshBytes = cookieHeaderBytes(writes);
-    if (refreshBytes > REFRESH_COOKIE_HEADER_LIMIT_BYTES) {
-      throw new Error(
-        `The session's refreshed authorization cookie needs ${refreshBytes} bytes of a request's Cookie header, more than ${REFRESH_COOKIE_HEADER_LIMIT_BYTES}.`,
-      );
-    }
-    this.assertOverlayCombinedBudget(cookies, 'Refresh', writes);
-    this.write(cookies, writes);
+    this.writeOverlay(cookies, 'Refresh', payload.sid, writes);
   }
 
   async _delete(): Promise<void> {
     const cookies = await this.cookieStore();
-
-    this.write(
-      cookies,
-      [...BASE_COOKIE_TYPES, ...OVERLAY_COOKIE_TYPES].flatMap((type) =>
+    this.write(cookies, [
+      ...BASE_COOKIE_TYPES.flatMap((type) =>
         this.sealed.clear(cookies, this.name(type)),
       ),
+      ...this.staleOverlays(cookies),
+    ]);
+  }
+
+  // Bind the cookie name and sealed value to this exact login and purpose.
+  // A late Set-Cookie for a different sid cannot overwrite the current update.
+  private overlayKey(type: OverlayCookieType, sid: string) {
+    const binding = createHash('sha256')
+      .update(
+        JSON.stringify([
+          this.config.issuerBaseURL,
+          this.config.clientId,
+          type,
+          sid,
+        ]),
+      )
+      .digest('base64url');
+    return { name: `${this.name(type)}.${binding.slice(0, 22)}`, binding };
+  }
+
+  private async readOverlay<T>(
+    cookies: CookieStore,
+    type: OverlayCookieType,
+    sid: string,
+  ): Promise<T | undefined> {
+    const { name, binding } = this.overlayKey(type, sid);
+    const overlay = await this.sealed.read<Overlay<T>>(cookies, name);
+    return overlay?.b === binding ? overlay.d : undefined;
+  }
+
+  private async planOverlay(
+    cookies: CookieStore,
+    type: OverlayCookieType,
+    sid: string,
+    data: StoredTouchOverlay | StoredRefreshOverlay,
+  ): Promise<SealedCookieWrites> {
+    const { name, binding } = this.overlayKey(type, sid);
+    const limit =
+      type === 'Touch'
+        ? TOUCH_COOKIE_HEADER_LIMIT_BYTES
+        : REFRESH_COOKIE_HEADER_LIMIT_BYTES;
+    const plan = (value: typeof data) =>
+      this.sealed.plan(cookies, name, { b: binding, d: value });
+    // Skip sealing a full grant that is already larger than the budget.
+    // A resource grant may rotate credentials while keeping the sign-in token.
+    let writes: SealedCookieWrites;
+    if ('accessToken' in data && data.refreshToken) {
+      if (JSON.stringify(data).length <= limit) {
+        const full = await plan(data);
+        if (cookieHeaderBytes(full) <= limit) return full;
+      }
+      const base = await this.sealed.read<
+        SealedPartEnvelope<SessionAuthorization>
+      >(cookies, this.name('Authorization'));
+      const reuseBase =
+        this.isValidEnvelope(base, 'Authorization', sid) &&
+        data.accessToken === base.data.accessToken &&
+        data.expiresAt === base.data.expiresAt &&
+        data.scope === base.data.scope &&
+        data.type === base.data.type;
+      writes = await plan(
+        reuseBase
+          ? { token: data.refreshToken, reuseBase: true }
+          : { token: data.refreshToken },
+      );
+    } else {
+      writes = await plan(data);
+    }
+    const bytes = cookieHeaderBytes(writes);
+    if (bytes > limit) {
+      throw new Error(
+        `The session's ${type} cookie needs ${bytes} bytes of a request's Cookie header, more than ${limit}.`,
+      );
+    }
+    return writes;
+  }
+
+  // Prune only names seen in this request. In particular a delayed response
+  // cannot clear a future login's overlays, which it has never seen.
+  private staleOverlays(
+    cookies: CookieStore,
+    sid?: string,
+  ): SealedCookieWrites {
+    const keep = new Set(
+      sid
+        ? OVERLAY_COOKIE_TYPES.map((type) => this.overlayKey(type, sid).name)
+        : [],
     );
+    return sessionOverlays(cookies, this.cookieName)
+      .filter(({ name }) => !keep.has(name))
+      .flatMap(({ name }) => this.sealed.clear(cookies, name));
+  }
+
+  private writeOverlay(
+    cookies: CookieStore,
+    type: OverlayCookieType,
+    sid: string,
+    writes: SealedCookieWrites,
+  ) {
+    const other = type === 'Touch' ? 'Refresh' : 'Touch';
+    const retained = cookies.get(this.overlayKey(other, sid).name);
+    this.assertOverlayCombinedBudget(cookies, writes, retained);
+    this.write(cookies, [...this.staleOverlays(cookies, sid), ...writes]);
   }
 
   private wrap<T>(
@@ -448,15 +496,15 @@ export class NewStatelessSessionStore<
 
   private assertOverlayCombinedBudget(
     cookies: CookieStore,
-    replacing: OverlayCookieType,
     overlayWrites: SealedCookieWrites,
+    retained?: { name: string; value: string },
   ): void {
     const allPairs: Array<{ name: string; value: string }> = overlayWrites
       .filter(([, value]) => value !== '')
       .map(([name, value]) => ({ name, value }));
 
-    for (const type of [...BASE_COOKIE_TYPES, ...OVERLAY_COOKIE_TYPES]) {
-      if (type === replacing) continue;
+    if (retained) allPairs.push(retained);
+    for (const type of BASE_COOKIE_TYPES) {
       const base = this.name(type);
       const whole = cookies.get(base)?.value;
       if (whole) {

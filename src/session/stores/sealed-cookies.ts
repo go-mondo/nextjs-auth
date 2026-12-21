@@ -37,13 +37,13 @@ export const SESSION_COOKIE_HEADER_LIMIT_BYTES = 7 * 1024;
  * Fixed byte allowance reserved for the `sid`-bound `Touch` overlay cookie
  * written by sliding idle-expiry touches.
  */
-export const TOUCH_COOKIE_HEADER_LIMIT_BYTES = 640;
+export const TOUCH_COOKIE_HEADER_LIMIT_BYTES = 448;
 
 /**
  * Fixed byte allowance reserved for the `sid`-bound `Refresh` overlay cookie
  * written by partial token refreshes (`updateAuthorization`).
  */
-export const REFRESH_COOKIE_HEADER_LIMIT_BYTES = 3 * 1024;
+export const REFRESH_COOKIE_HEADER_LIMIT_BYTES = 1406;
 
 /**
  * Fixed combined byte allowance reserved for pending login transaction cookies
@@ -52,9 +52,20 @@ export const REFRESH_COOKIE_HEADER_LIMIT_BYTES = 3 * 1024;
 export const TRANSACTION_COOKIE_HEADER_LIMIT_BYTES =
   AUTH_COOKIE_HEADER_LIMIT_BYTES -
   SESSION_COOKIE_HEADER_LIMIT_BYTES -
-  TOUCH_COOKIE_HEADER_LIMIT_BYTES -
-  REFRESH_COOKIE_HEADER_LIMIT_BYTES -
-  6;
+  // Allow the current login and a late response from its predecessor.
+  2 * (TOUCH_COOKIE_HEADER_LIMIT_BYTES + REFRESH_COOKIE_HEADER_LIMIT_BYTES) -
+  10;
+
+/** Only enumerate this SDK's per-login overlays, never similarly named app cookies. */
+export function sessionOverlays(cookies: CookieStore, prefix: string) {
+  const root = `${prefix}.`;
+  return (cookies.getAll?.() ?? []).filter(
+    ({ name, value }) =>
+      value &&
+      name.startsWith(root) &&
+      /^(Touch|Refresh)\.[A-Za-z0-9_-]{22}$/.test(name.slice(root.length)),
+  );
+}
 
 /** The first piece leads with the last piece's index and a `.`: one digit, since there are at most 10 pieces. */
 const LAST_INDEX_PREFIX_LENGTH = 2;

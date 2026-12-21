@@ -690,11 +690,13 @@ bound to the same login identifier (`sid`), cookie purpose, issuer, and client:
 - `__Host-Mondo.Session`: user claims and session timestamps.
 - `__Host-Mondo.Authorization`: initial access token, expiry, scopes, and refresh token.
 - `__Host-Mondo.Authentication`: raw ID token.
-- `__Host-Mondo.Touch` and `__Host-Mondo.Refresh`: `sid`-bound overlay cookies written by sliding idle-expiry touches and token refreshes so delayed partial updates from a prior login cannot overwrite a replacement login.
+- `__Host-Mondo.Touch.<tag>` and `__Host-Mondo.Refresh.<tag>` hold idle-expiry
+  updates and renewed credentials. Each login has its own cookie names so a
+  delayed response from a previous login cannot overwrite the current updates.
 
 If any base cookie part is missing, swapped across logins, or bound to a different
 issuer or client, the entire session is rejected (stale `Touch`/`Refresh` overlays
-from a prior `sid` are ignored and cleared on the next login or logout). Login
+from a prior `sid` are ignored and cleared on the next session write or logout). Login
 transaction verification is stored in up to 3 bounded physical cookies
 (`__Host-Mondo.Verification.0`..`.2`) with an explicit short lifetime (10 minutes
 by default, configurable via `transaction.ttl`) and does not clear an existing
@@ -712,17 +714,22 @@ scopes, is split across numbered cookies (`__Host-Mondo.Authorization.0`, `.1`,
 and so on) and joined again when it's read. When it shrinks back to one cookie,
 or the session ends, the pieces are cleared.
 
-To stay safely under Node's default 16 KiB HTTP request header limit (14 KiB
-combined auth `Cookie` header ceiling, leaving 2 KiB for the request line and
-other headers) even when callbacks, touches, token refreshes, and concurrent
-logins overlap, the SDK statically partitions the 14 KiB budget:
+The SDK budgets 14 KiB for authentication cookies, leaving 2 KiB under Node's
+default 16 KiB request header limit. This includes space for the current
+login and one previous login’s delayed touch and refresh responses.
 
 - **Base session (`Session` + `Authorization` + `Authentication`)**: up to
   **7 KiB (7,168 bytes)** of the `Cookie` header. Larger sessions are refused
   without modifying existing cookies.
-- **Refreshed authorization overlay (`Refresh`)**: up to **3 KiB (3,072 bytes)**
-  in a single unsplit cookie.
-- **Sliding expiry overlay (`Touch`)**: up to **640 bytes**.
+- **Refreshed authorization (`Refresh`)** uses up to **1,406 bytes per login**,
+  including sealing overhead. If the full grant is too large, the caller still
+  receives the access token and the SDK persists the rotated refresh token.
+  The next call to `getAccessToken()` obtains a fresh grant when the access
+  token was too large to cache. An unchanged sign-in token remains available
+  after a resource grant. Login checks that the refresh token itself fits
+  before replacing an existing session. If a later rotation exceeds this limit
+  even on its own, the session update fails and the user may need to sign in again.
+- **Sliding expiry (`Touch`)** uses up to **448 bytes per login**.
 - **Pending login transactions (`Verification.0`..`.2`)**: up to **3,450 bytes**
   combined (**1,148 bytes** per slot, including sealing overhead and PKCE/nonce/
   state claims — roughly ~250–300 characters of `returnTo` URL per slot with
@@ -800,7 +807,9 @@ If you are upgrading from `2.0.x`, review these changed defaults and behaviors:
    7 days (`604800`s) and can no longer be disabled with `false`.
 5. **Bound session cookies**: Existing 2.0.x unbound session cookies are
    rejected after upgrade; users will seamlessly sign in again to obtain bound
-   cookies.
+   cookies. Check the [cookie budgets](#session-cookies) with representative
+   provider tokens before upgrading. The base session limit drops from 12 KiB
+   to 7 KiB, and refreshable sessions must also fit the rotation limit.
 6. **Trusted hosts for previews and multi-host deployments**: Requests to
    `/auth/login`, `/auth/callback`, and `/auth/logout` must match `baseURL` or
    configured `trustedHosts` (`MONDO_TRUSTED_HOSTS`). Add preview domains such

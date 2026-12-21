@@ -52,6 +52,46 @@ function browser(handle: (request: Request) => Promise<Response>) {
 }
 
 describe('standalone auth handler', () => {
+  it('keeps error redirects on a validated preview origin and falls back for untrusted hosts', async () => {
+    const preview = 'https://preview.example.com';
+    const visit = browser(
+      createAuthHandler(
+        createTestConfig({
+          trustedHosts: [`${preview}:443`],
+          routes: {
+            authorizationError: '/denied',
+            callbackError: '/failed',
+            loginError: '/login-failed',
+          },
+        }),
+      ),
+    );
+    const login = await visit(`${preview}/auth/login`);
+    const location = login.headers.get('location');
+    assert(location);
+    const state = new URL(location).searchParams.get('state');
+    const denial = await visit(
+      `${preview}/auth/callback?error=access_denied&state=${state}`,
+    );
+    expect(denial.headers.get('location')).toBe(
+      `${preview}/denied?error=access_denied`,
+    );
+    const missing = await visit(`${preview}/auth/callback`);
+    expect(missing.headers.get('location')).toBe(
+      `${preview}/failed?error=callback_error`,
+    );
+    const tooLong = await visit(
+      `${preview}/auth/login?returnTo=/${'x'.repeat(2000)}`,
+    );
+    expect(tooLong.headers.get('location')).toBe(
+      `${preview}/login-failed?error=login_error`,
+    );
+    const untrusted = await visit('https://other.example.com/auth/callback');
+    expect(untrusted.headers.get('location')).toBe(
+      `${origin}/failed?error=callback_error`,
+    );
+  });
+
   it('carries bound cookies through login, callback, session, resource refresh and logout', async () => {
     const handle = createAuthHandler(createTestConfig());
     const visit = browser(handle);
@@ -142,6 +182,57 @@ describe('standalone auth handler', () => {
       vi.mocked(oidc.tokenRevocation).mock.calls.map((call) => call[1]),
     ).toEqual(['second']);
     expect((await visit('/auth/session')).status).toBe(401);
+  });
+
+  it('persists rotation across cold workers when the full access token cannot be cached', async () => {
+    // Every request uses a fresh config, so no in-memory grant queue can hide a lost rotation.
+    const visit = browser((request) =>
+      createAuthHandler(createTestConfig())(request),
+    );
+    const login = await visit('/auth/login');
+    const location = login.headers.get('location');
+    assert(location);
+    const state = new URL(location).searchParams.get('state');
+    vi.mocked(oidc.authorizationCodeGrant).mockResolvedValueOnce({
+      id_token: createIdToken(),
+      token_type: 'bearer',
+      access_token: 'a'.repeat(2000),
+      refresh_token: 'initial',
+      expires_in: 600,
+    } as Awaited<ReturnType<typeof oidc.authorizationCodeGrant>>);
+    expect((await visit(`/auth/callback?code=ok&state=${state}`)).status).toBe(
+      303,
+    );
+    const refresh = vi.mocked(oidc.refreshTokenGrant);
+    for (const [credential, size] of [
+      ['rotated', 2000],
+      ['next', 5000],
+      ['last', 100],
+    ] as const) {
+      refresh.mockResolvedValueOnce({
+        access_token: 'b'.repeat(size),
+        refresh_token: credential,
+        token_type: 'bearer',
+        expires_in: 600,
+      } as Awaited<ReturnType<typeof oidc.refreshTokenGrant>>);
+    }
+    const first = await visit('/auth/access-token', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ refresh: true }),
+    });
+    expect(await first.json()).toMatchObject({ accessToken: 'b'.repeat(2000) });
+    for (const size of [5000, 100, 100]) {
+      const result = await visit('/auth/access-token');
+      expect(await result.json()).toMatchObject({
+        accessToken: 'b'.repeat(size),
+      });
+    }
+    expect(refresh.mock.calls.slice(-3).map((call) => call[1])).toEqual([
+      'initial',
+      'rotated',
+      'next',
+    ]);
   });
 
   it('preserves an existing session across cancelled login, provider failure, and replaces it on explicit account switching', async () => {

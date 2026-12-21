@@ -103,7 +103,7 @@ export const callbackHandlerFactory =
           instance.config,
           instance.config.routes.callbackError,
           'callback_error',
-          303,
+          req.url,
         );
       }
 
@@ -262,7 +262,7 @@ async function handler<UserClaims extends Claims>(
         config,
         config.routes.authorizationError,
         authorizationError.error,
-        303,
+        requestUrl,
       );
     }
     return authorizationErrorResponse(authorizationError);

@@ -14,6 +14,7 @@ import {
   COOKIE_LIMIT_BYTES,
   cookiePairsHeaderBytes,
   MAX_PIECES,
+  sessionOverlays,
   TRANSACTION_COOKIE_HEADER_LIMIT_BYTES,
 } from '../session/stores/sealed-cookies';
 import { epoch } from '../session/utils';
@@ -23,11 +24,8 @@ export const MAX_CONCURRENT_TRANSACTIONS = 3;
 
 /**
  * Fixed per-slot Cookie header byte budget derived statically from
- * {@link TRANSACTION_COOKIE_HEADER_LIMIT_BYTES}. Because `SESSION_COOKIE_HEADER_LIMIT_BYTES`
- * + `2` + `TRANSACTION_COOKIE_HEADER_LIMIT_BYTES` equals
- * {@link AUTH_COOKIE_HEADER_LIMIT_BYTES}, overlapping callbacks writing a
- * full-sized session and concurrent login starts writing all physical slots
- * can never exceed the 14 KiB combined Cookie header limit in any merge order.
+ * {@link TRANSACTION_COOKIE_HEADER_LIMIT_BYTES} after reserving space for
+ * the base session and both generations of session overlays.
  */
 export const MAX_TRANSACTION_SLOT_BYTES = Math.floor(
   (TRANSACTION_COOKIE_HEADER_LIMIT_BYTES -
@@ -465,7 +463,7 @@ export class TransactionStore {
       return [];
     }
 
-    const pairs: Array<{ name: string; value: string }> = [];
+    const pairs = sessionOverlays(this.cookieStore, this.sessionCookieName);
     for (const part of SESSION_COOKIE_PARTS) {
       const base = `${this.sessionCookieName}.${part}`;
       const whole = this.cookieStore.get(base)?.value;

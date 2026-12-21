@@ -14,6 +14,7 @@ type TrackedAuthQuery = {
   queryKey: QueryKey;
   queryHash: string;
   kind: AuthQueryKind;
+  mounts: number;
 };
 
 type ClientAuthRegistry = {
@@ -89,8 +90,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
  * Registers an auth query (`useUserProfile` or `useAccessToken`) with a single
  * per-`QueryClient` coordinator keyed by TanStack Query's canonical `queryHash`.
  *
- * Because subscription lifetime tracks cached queries rather than individual
- * React component mounts:
+ * Track each key while it has a mounted hook or a cached query:
  * - Multiple mounted hooks sharing a TanStack query identity (including object
  *   keys with different property insertion orders or custom hash functions)
  *   invalidate it only once per auth event.
@@ -116,26 +116,34 @@ export function registerAuthQuery(
     registries.set(queryClient, registry);
   }
 
-  registry.keys.set(queryHash, { queryKey, queryHash, kind });
-
+  const tracked = registry.keys.get(queryHash) ?? {
+    queryKey,
+    queryHash,
+    kind,
+    mounts: 0,
+  };
+  tracked.mounts += 1;
+  registry.keys.set(queryHash, tracked);
   ensureSubscribed(queryClient, registry);
-
-  // Real QueryClients detach automatically via QueryCache 'removed' events so
-  // cached queries stay tracked even while components are unmounted. For
-  // lightweight mocked QueryClients without getQueryCache(), detach on effect
-  // cleanup so test mocks do not retain stale listeners across cases.
-  const hasRealCache = typeof queryClient.getQueryCache === 'function';
-  if (hasRealCache) {
-    return () => {};
-  }
 
   const activeRegistry = registry;
   return () => {
-    activeRegistry.keys.delete(queryHash);
-    if (activeRegistry.keys.size === 0) {
-      detachRegistry(activeRegistry);
+    tracked.mounts -= 1;
+    if (!queryClient.getQueryCache?.()?.get(queryHash)) {
+      forgetUnmountedQuery(activeRegistry, queryHash);
     }
   };
+}
+
+// A mounted observer can recreate its query after clear()/removeQueries()
+// without rerunning the hook effect. Keep the registration across that gap.
+function forgetUnmountedQuery(
+  registry: ClientAuthRegistry,
+  hash: string,
+): void {
+  if (registry.keys.get(hash)?.mounts) return;
+  registry.keys.delete(hash);
+  if (registry.keys.size === 0) detachRegistry(registry);
 }
 
 function ensureSubscribed(
@@ -158,10 +166,7 @@ function ensureSubscribed(
         if (cacheEvent.type !== 'removed') {
           return;
         }
-        registry.keys.delete(cacheEvent.query.queryHash);
-        if (registry.keys.size === 0) {
-          detachRegistry(registry);
-        }
+        forgetUnmountedQuery(registry, cacheEvent.query.queryHash);
       });
     }
   }
