@@ -97,7 +97,7 @@ describe('standalone auth handler', () => {
       'user',
     ]);
     expect(session.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
-    // Touching rewrites only the Session cookie to avoid clobbering concurrent refreshes.
+    // Touching writes only the Touch overlay cookie so concurrent refreshes and logins are not clobbered.
     expect(session.headers.getSetCookie()).toHaveLength(1);
     expect((await browser(handle)('/auth/session')).status).toBe(401);
 
@@ -121,7 +121,7 @@ describe('standalone auth handler', () => {
       resource,
       accessToken: 'workspace-access',
     });
-    // Only the Authorization cookie is rewritten for a refresh rotation.
+    // Only the Refresh overlay cookie is written for a refresh rotation.
     expect(scoped.headers.getSetCookie()).toHaveLength(1);
     expect(refresh.mock.calls[0]?.[2]?.toString()).toBe(
       new URLSearchParams({ resource }).toString(),
@@ -136,7 +136,8 @@ describe('standalone auth handler', () => {
     });
 
     const logout = await visit('/auth/logout', { method: 'POST' });
-    expect(logout.headers.getSetCookie()).toHaveLength(3);
+    // Clears the 3 base session cookies plus the Touch and Refresh overlay cookies.
+    expect(logout.headers.getSetCookie()).toHaveLength(5);
     expect(
       vi.mocked(oidc.tokenRevocation).mock.calls.map((call) => call[1]),
     ).toEqual(['second']);
@@ -225,7 +226,7 @@ describe('standalone auth handler', () => {
     const state = new URL(location).searchParams.get('state');
     assert(state);
     vi.mocked(oidc.authorizationCodeGrant).mockResolvedValueOnce({
-      access_token: 'x'.repeat(6000),
+      access_token: 'x'.repeat(3500),
       token_type: 'bearer',
       id_token: createIdToken(),
       expires_in: 3600,

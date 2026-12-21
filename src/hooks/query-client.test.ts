@@ -2159,4 +2159,275 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
       vi.useRealTimers();
     }
   });
+
+  it.each(['session-401', 'token-missing-session'] as const)(
+    'preserves the distinction between cross-tab ERR_INVALID_REFRESH_TOKEN and a later confirmed missing session (%s)',
+    async (trigger) => {
+      const now = Math.floor(Date.now() / 1000);
+      const channels: Array<{
+        name: string;
+        onmessage: ((event: MessageEvent<unknown>) => void) | null;
+        closed: boolean;
+      }> = [];
+      const broadcastPayloads: unknown[] = [];
+
+      class CrossTabChannel {
+        onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+        closed = false;
+        constructor(readonly name: string) {
+          channels.push(this);
+        }
+        postMessage(data: unknown) {
+          broadcastPayloads.push(data);
+          for (const peer of channels) {
+            if (peer !== this && !peer.closed && peer.name === this.name) {
+              peer.onmessage?.({ data } as MessageEvent<unknown>);
+            }
+          }
+        }
+        close() {
+          this.closed = true;
+        }
+      }
+
+      vi.stubGlobal('BroadcastChannel', CrossTabChannel);
+
+      // First verify what Tab A broadcasts when receiving 401 ERR_INVALID_REFRESH_TOKEN.
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => ({
+          ok: false,
+          status: 401,
+          json: async () => ({
+            error: 'ERR_INVALID_REFRESH_TOKEN',
+            error_description: 'Refresh token revoked.',
+          }),
+        })),
+      );
+      const { fetchAccessToken } = await import('./access-token');
+      const { fetchUserProfile } = await import('./user');
+      await expect(fetchAccessToken({ refresh: true })).rejects.toMatchObject({
+        status: 401,
+        rawError: 'ERR_INVALID_REFRESH_TOKEN',
+      });
+      const tabAPayload = broadcastPayloads.at(-1) as Record<string, unknown>;
+      expect(tabAPayload).toMatchObject({
+        reason: 'logout',
+        subject: null,
+        pending: false,
+        sessionMissing: false,
+      });
+
+      // Reset module state to simulate Tab B receiving Tab A's exact broadcast payload.
+      resetTrackedUserSubject();
+
+      let resolveDeferredToken!: (value: unknown) => void;
+      let sessionCall = 0;
+      let tokenCall = 0;
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((url: string) => {
+          if (url === '/auth/session') {
+            sessionCall += 1;
+            if (sessionCall === 1) {
+              return Promise.resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({ user: { tnt: 't1', sub: 'user_a' } }),
+              });
+            }
+            return Promise.resolve({
+              ok: false,
+              status: 401,
+              json: async () => ({ error: 'SessionNotFound' }),
+            });
+          }
+
+          tokenCall += 1;
+          if (tokenCall === 1) {
+            return new Promise((resolve) => {
+              resolveDeferredToken = resolve;
+            });
+          }
+          return Promise.resolve({
+            ok: false,
+            status: 401,
+            json: async () => ({
+              error: 'ERR_MISSING_SESSION',
+              error_description: 'A session is required.',
+            }),
+          });
+        }),
+      );
+
+      const provider = createAccessTokenProvider();
+      const events: string[] = [];
+      const unsub = subscribeAuthStateChange((e) => events.push(e.reason));
+
+      // Deliver Tab A's ERR_INVALID_REFRESH_TOKEN payload to Tab B via BroadcastChannel.
+      const remotePeer = new CrossTabChannel(AUTH_SYNC_CHANNEL_NAME);
+      remotePeer.postMessage({
+        ...tabAPayload,
+        nonce: 'tab-a-refresh-rejection-nonce',
+      });
+      expect(events).toEqual(['logout']);
+
+      // Tab B loads the same profile (local session cookie still exists) and starts a deferred token request.
+      await expect(fetchUserProfile()).resolves.toMatchObject({
+        sub: 'user_a',
+      });
+      const pendingToken = provider.getAccessToken();
+      await vi.waitFor(() => {
+        expect(resolveDeferredToken).toBeTypeOf('function');
+      });
+
+      // Now Tab B observes the first confirmed missing session BEFORE the delayed 200 resolves.
+      if (trigger === 'session-401') {
+        await expect(fetchUserProfile()).resolves.toBeUndefined();
+      } else {
+        await expect(
+          fetchAccessToken({ scopes: ['other'] }),
+        ).rejects.toMatchObject({
+          status: 401,
+          rawError: 'ERR_MISSING_SESSION',
+        });
+      }
+      expect(events).toEqual(['logout', 'logout']);
+
+      // Release delayed 200 -> MUST reject, NOT return or cache stale token!
+      resolveDeferredToken({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          accessToken: 'stale-tab-b-token',
+          expiresAt: now + 300,
+        }),
+      });
+      await expect(pendingToken).rejects.toMatchObject({
+        rawError: 'ERR_AUTH_STATE_CHANGED',
+      });
+
+      // Next provider call hits server (401) and repeated missing-session is deduplicated.
+      await expect(provider.getAccessToken()).rejects.toMatchObject({
+        status: 401,
+        rawError: 'ERR_MISSING_SESSION',
+      });
+      expect(events).toEqual(['logout', 'logout']);
+
+      remotePeer.close();
+      unsub();
+      provider.dispose();
+    },
+  );
+
+  it.each(['session-401', 'token-missing-session'] as const)(
+    'invalidates an in-flight provider token request when an unconfirmed pending logout expires and is later followed by a confirmed missing session (%s)',
+    async (trigger) => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+        const now = Math.floor(Date.now() / 1000);
+        let resolveDeferredToken!: (value: unknown) => void;
+        let sessionCall = 0;
+        let tokenCall = 0;
+
+        vi.stubGlobal(
+          'fetch',
+          vi.fn((url: string) => {
+            if (url === '/auth/session') {
+              sessionCall += 1;
+              if (sessionCall <= 2) {
+                return Promise.resolve({
+                  ok: true,
+                  status: 200,
+                  json: async () => ({ user: { tnt: 't1', sub: 'alice' } }),
+                });
+              }
+              return Promise.resolve({
+                ok: false,
+                status: 401,
+                json: async () => ({ error: 'SessionNotFound' }),
+              });
+            }
+
+            tokenCall += 1;
+            if (tokenCall === 1) {
+              return new Promise((resolve) => {
+                resolveDeferredToken = resolve;
+              });
+            }
+            return Promise.resolve({
+              ok: false,
+              status: 401,
+              json: async () => ({
+                error: 'ERR_MISSING_SESSION',
+                error_description: 'A session is required.',
+              }),
+            });
+          }),
+        );
+
+        const { fetchAccessToken } = await import('./access-token');
+        const { fetchUserProfile } = await import('./user');
+        const provider = createAccessTokenProvider();
+
+        // 1. Load Alice, then trigger an unconfirmed logout form submission.
+        await expect(fetchUserProfile()).resolves.toMatchObject({
+          sub: 'alice',
+        });
+        onLogoutFormSubmit();
+
+        // 2. Pending logout expires after 10s without server confirmation (e.g. cancelled/failed POST).
+        vi.advanceTimersByTime(10_001);
+
+        // 3. Load Alice again and start a deferred provider.getAccessToken() AFTER expiry.
+        await expect(fetchUserProfile()).resolves.toMatchObject({
+          sub: 'alice',
+        });
+        const pendingToken = provider.getAccessToken();
+        expect(resolveDeferredToken).toBeTypeOf('function');
+
+        // 4. First confirmed missing session arrives while the token request is still in flight.
+        const events: string[] = [];
+        const unsub = subscribeAuthStateChange((e) => events.push(e.reason));
+        if (trigger === 'session-401') {
+          await expect(fetchUserProfile()).resolves.toBeUndefined();
+        } else {
+          await expect(
+            fetchAccessToken({ scopes: ['other'] }),
+          ).rejects.toMatchObject({
+            status: 401,
+            rawError: 'ERR_MISSING_SESSION',
+          });
+        }
+        expect(events).toEqual(['logout']);
+
+        // 5. Release delayed 200 -> MUST reject with ERR_AUTH_STATE_CHANGED!
+        resolveDeferredToken({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            accessToken: 'stale-token-after-expired-pending-logout',
+            expiresAt: now + 300,
+          }),
+        });
+        await expect(pendingToken).rejects.toMatchObject({
+          rawError: 'ERR_AUTH_STATE_CHANGED',
+        });
+
+        // 6. Next provider call hits server (401) and repeated missing-session is deduplicated.
+        await expect(provider.getAccessToken()).rejects.toMatchObject({
+          status: 401,
+          rawError: 'ERR_MISSING_SESSION',
+        });
+        expect(events).toEqual(['logout']);
+
+        unsub();
+        provider.dispose();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
 });

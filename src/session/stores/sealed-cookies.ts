@@ -16,28 +16,45 @@ export const COOKIE_LIMIT_BYTES = 4096;
 export const MAX_PIECES = 10;
 
 /**
- * The most bytes combined auth cookies (session + pending login transactions)
- * may take in a request's `Cookie` header. Leaves 2 KiB of headroom under
- * Node's default 16 KiB HTTP header limit for the request line and other
- * headers.
+ * The most bytes combined auth cookies (base session, touch overlay, refresh
+ * overlay, and pending login transactions) may take in a request's `Cookie`
+ * header. Leaves 2 KiB of headroom under Node's default 16 KiB HTTP header
+ * limit for the request line and other headers.
  */
 export const AUTH_COOKIE_HEADER_LIMIT_BYTES = 14 * 1024;
 
 /**
- * The most bytes a session's cookies may take in a request's `Cookie` header,
- * every part and piece together. Statically reserves room for concurrent
- * transaction cookies ({@link TRANSACTION_COOKIE_HEADER_LIMIT_BYTES}) inside
- * {@link AUTH_COOKIE_HEADER_LIMIT_BYTES} so a callback writing a new session
- * and overlapping login starts can never combine past the header budget.
+ * The most bytes a base login's cookies (`Session`, `Authorization`,
+ * `Authentication`, including any split pieces) may take in a request's
+ * `Cookie` header. Statically partitioned inside
+ * {@link AUTH_COOKIE_HEADER_LIMIT_BYTES} alongside the touch overlay, refresh
+ * overlay, and pending login transactions so overlapping callback, touch,
+ * refresh, and login responses can never combine past 14 KiB.
  */
-export const SESSION_COOKIE_HEADER_LIMIT_BYTES = 10 * 1024;
+export const SESSION_COOKIE_HEADER_LIMIT_BYTES = 7 * 1024;
+
+/**
+ * Fixed byte allowance reserved for the `sid`-bound `Touch` overlay cookie
+ * written by sliding idle-expiry touches.
+ */
+export const TOUCH_COOKIE_HEADER_LIMIT_BYTES = 640;
+
+/**
+ * Fixed byte allowance reserved for the `sid`-bound `Refresh` overlay cookie
+ * written by partial token refreshes (`updateAuthorization`).
+ */
+export const REFRESH_COOKIE_HEADER_LIMIT_BYTES = 3 * 1024;
 
 /**
  * Fixed combined byte allowance reserved for pending login transaction cookies
  * inside {@link AUTH_COOKIE_HEADER_LIMIT_BYTES}.
  */
 export const TRANSACTION_COOKIE_HEADER_LIMIT_BYTES =
-  AUTH_COOKIE_HEADER_LIMIT_BYTES - SESSION_COOKIE_HEADER_LIMIT_BYTES - 2;
+  AUTH_COOKIE_HEADER_LIMIT_BYTES -
+  SESSION_COOKIE_HEADER_LIMIT_BYTES -
+  TOUCH_COOKIE_HEADER_LIMIT_BYTES -
+  REFRESH_COOKIE_HEADER_LIMIT_BYTES -
+  6;
 
 /** The first piece leads with the last piece's index and a `.`: one digit, since there are at most 10 pieces. */
 const LAST_INDEX_PREFIX_LENGTH = 2;

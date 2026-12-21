@@ -16,19 +16,25 @@ import {
   cookieHeaderBytes,
   cookiePairsHeaderBytes,
   MAX_PIECES,
+  REFRESH_COOKIE_HEADER_LIMIT_BYTES,
   SESSION_COOKIE_HEADER_LIMIT_BYTES,
   SealedCookies,
   type SealedCookieWrites,
+  TOUCH_COOKIE_HEADER_LIMIT_BYTES,
 } from './sealed-cookies';
 import type { SessionStoreInterface } from './types';
 
-type CookieType = 'Session' | 'Authorization' | 'Authentication';
+type BaseCookieType = 'Session' | 'Authorization' | 'Authentication';
+type OverlayCookieType = 'Touch' | 'Refresh';
+type CookieType = BaseCookieType | OverlayCookieType;
 
-const COOKIE_TYPES: readonly CookieType[] = [
+const BASE_COOKIE_TYPES: readonly BaseCookieType[] = [
   'Session',
   'Authorization',
   'Authentication',
 ];
+
+const OVERLAY_COOKIE_TYPES: readonly OverlayCookieType[] = ['Touch', 'Refresh'];
 
 type ExpectedParts = {
   authorization: boolean;
@@ -39,6 +45,11 @@ type StoredSessionPart<UserClaims extends Claims> =
   SessionInterface<UserClaims> & {
     extensions?: Record<string, unknown>;
   };
+
+type StoredTouchOverlay = {
+  updatedAt: number;
+  expiresAt: number;
+};
 
 type SealedPartEnvelope<T> = {
   v: 1;
@@ -64,9 +75,15 @@ export function sessionStoreFactory<UserClaims extends Claims>(
 }
 
 /**
- * Stateless session store backed by three sealed cookies, each bound to the
- * same login identifier, cookie purpose, issuer, and client, and split across
- * numbered cookies when over the browser's per-cookie limit.
+ * Stateless session store backed by three base sealed cookies (`Session`,
+ * `Authorization`, `Authentication`) plus two `sid`-bound overlay cookies
+ * (`Touch` and `Refresh`) for partial updates.
+ *
+ * Isolating `_touch()` and `updateAuthorization()` into `sid`-bound overlays
+ * prevents a delayed touch or token refresh from a prior login from overwriting
+ * a replacement login's base cookies, while keeping base mixed-`sid` tampering
+ * strictly rejected and capping all four cookie classes statically within
+ * {@link AUTH_COOKIE_HEADER_LIMIT_BYTES}.
  */
 export class NewStatelessSessionStore<
   UserClaims extends Claims,
@@ -95,30 +112,50 @@ export class NewStatelessSessionStore<
     const sessionName = this.name('Session');
     const authzName = this.name('Authorization');
     const authnName = this.name('Authentication');
+    const touchName = this.name('Touch');
+    const refreshName = this.name('Refresh');
 
     const hasAuthz = this.sealed.has(cookies, authzName);
     const hasAuthn = this.sealed.has(cookies, authnName);
+    const hasTouch = this.sealed.has(cookies, touchName);
+    const hasRefresh = this.sealed.has(cookies, refreshName);
 
-    const [sessionEnv, authorizationEnv, authenticationEnv] = await Promise.all(
-      [
-        this.sealed.read<SealedPartEnvelope<StoredSessionPart<UserClaims>>>(
-          cookies,
-          sessionName,
-        ),
-        hasAuthz
-          ? this.sealed.read<SealedPartEnvelope<SessionAuthorization>>(
-              cookies,
-              authzName,
-            )
-          : Promise.resolve(undefined),
-        hasAuthn
-          ? this.sealed.read<SealedPartEnvelope<SessionAuthentication>>(
-              cookies,
-              authnName,
-            )
-          : Promise.resolve(undefined),
-      ],
-    );
+    const [
+      sessionEnv,
+      authorizationEnv,
+      authenticationEnv,
+      touchEnv,
+      refreshEnv,
+    ] = await Promise.all([
+      this.sealed.read<SealedPartEnvelope<StoredSessionPart<UserClaims>>>(
+        cookies,
+        sessionName,
+      ),
+      hasAuthz
+        ? this.sealed.read<SealedPartEnvelope<SessionAuthorization>>(
+            cookies,
+            authzName,
+          )
+        : Promise.resolve(undefined),
+      hasAuthn
+        ? this.sealed.read<SealedPartEnvelope<SessionAuthentication>>(
+            cookies,
+            authnName,
+          )
+        : Promise.resolve(undefined),
+      hasTouch
+        ? this.sealed.read<SealedPartEnvelope<StoredTouchOverlay>>(
+            cookies,
+            touchName,
+          )
+        : Promise.resolve(undefined),
+      hasRefresh
+        ? this.sealed.read<SealedPartEnvelope<SessionAuthorization>>(
+            cookies,
+            refreshName,
+          )
+        : Promise.resolve(undefined),
+    ]);
 
     if (!this.isValidEnvelope(sessionEnv, 'Session') || !sessionEnv.parts) {
       return undefined;
@@ -156,8 +193,34 @@ export class NewStatelessSessionStore<
       return undefined;
     }
 
+    // Apply sid-matching Touch overlay (stale overlays from a prior login are ignored).
+    let updatedAt = sessionEnv.data.updatedAt;
+    let expiresAt = sessionEnv.data.expiresAt;
+    if (
+      this.isValidEnvelope(touchEnv, 'Touch', sid) &&
+      typeof touchEnv.data?.updatedAt === 'number' &&
+      Number.isFinite(touchEnv.data.updatedAt) &&
+      typeof touchEnv.data?.expiresAt === 'number' &&
+      Number.isFinite(touchEnv.data.expiresAt) &&
+      touchEnv.data.updatedAt >= updatedAt
+    ) {
+      updatedAt = touchEnv.data.updatedAt;
+      expiresAt = touchEnv.data.expiresAt;
+    }
+
+    // Apply sid-matching Refresh overlay (stale overlays from a prior login are ignored).
+    if (
+      parts.authorization &&
+      this.isValidEnvelope(refreshEnv, 'Refresh', sid) &&
+      refreshEnv.data
+    ) {
+      authorization = refreshEnv.data;
+    }
+
     return new Session({
       ...sessionEnv.data,
+      updatedAt,
+      expiresAt,
       authorization,
       authentication,
       sid,
@@ -165,7 +228,7 @@ export class NewStatelessSessionStore<
   }
 
   async _set(payload: Session<UserClaims>): Promise<void> {
-    // Seal and plan all three parts before publishing any session cookie.
+    // Seal and plan all base parts (and clear stale overlays) before publishing any cookie.
     const cookies = await this.cookieStore();
     const sid = payload.sid || randomUUID();
     payload.sid = sid;
@@ -228,14 +291,19 @@ export class NewStatelessSessionStore<
           ),
     ]);
 
-    const writes = [...sessionWrites, ...authzWrites, ...authnWrites];
-    this.assertCookieHeaderBudget(cookies, writes);
-    this.write(cookies, writes);
+    const overlayClears: SealedCookieWrites = OVERLAY_COOKIE_TYPES.flatMap(
+      (type) => this.sealed.clear(cookies, this.name(type)),
+    );
+
+    const baseWrites = [...sessionWrites, ...authzWrites, ...authnWrites];
+    this.assertBaseSessionBudget(cookies, baseWrites);
+    this.write(cookies, [...baseWrites, ...overlayClears]);
   }
 
   /**
-   * Rewrites only the `Session` cookie when touching idle expiry so a
-   * concurrent token refresh on `Authorization` is never overwritten.
+   * Writes only the `sid`-bound `Touch` overlay cookie when touching idle
+   * expiry so neither a concurrent token refresh nor a concurrent replacement
+   * login is ever overwritten.
    */
   protected override async _touch(payload: Session<UserClaims>): Promise<void> {
     if (!payload.sid) {
@@ -243,37 +311,30 @@ export class NewStatelessSessionStore<
     }
 
     const cookies = await this.cookieStore();
-    const { user, issuedAt, updatedAt, expiresAt, extensions } = payload;
-    const partsMeta: ExpectedParts = {
-      authorization: Boolean(payload.authorization),
-      authentication: Boolean(payload.authentication),
-    };
-
-    const sessionData: StoredSessionPart<UserClaims> = {
-      user,
-      issuedAt,
-      updatedAt,
-      expiresAt,
-      ...(extensions && Object.keys(extensions).length > 0
-        ? { extensions }
-        : {}),
+    const touchData: StoredTouchOverlay = {
+      updatedAt: payload.updatedAt,
+      expiresAt: payload.expiresAt,
     };
 
     const writes = await this.sealed.plan(
       cookies,
-      this.name('Session'),
-      this.wrap('Session', payload.sid, sessionData, partsMeta),
+      this.name('Touch'),
+      this.wrap('Touch', payload.sid, touchData),
     );
-    this.assertCookieHeaderBudget(
-      cookies,
-      this.sessionEntriesWithExisting(cookies, 'Session', writes),
-    );
+    const touchBytes = cookieHeaderBytes(writes);
+    if (touchBytes > TOUCH_COOKIE_HEADER_LIMIT_BYTES) {
+      throw new Error(
+        `The session's touch cookie needs ${touchBytes} bytes of a request's Cookie header, more than ${TOUCH_COOKIE_HEADER_LIMIT_BYTES}.`,
+      );
+    }
+    this.assertOverlayCombinedBudget(cookies, 'Touch', writes);
     this.write(cookies, writes);
   }
 
   /**
-   * Rewrites only the `Authorization` cookie during a token refresh so a
-   * concurrent session touch on `Session` is never overwritten.
+   * Writes only the `sid`-bound `Refresh` overlay cookie during a token
+   * refresh so neither a concurrent session touch nor a concurrent replacement
+   * login is ever overwritten.
    */
   async updateAuthorization(payload: Session<UserClaims>): Promise<void> {
     const cookies = await this.cookieStore();
@@ -287,13 +348,16 @@ export class NewStatelessSessionStore<
 
     const writes = await this.sealed.plan(
       cookies,
-      this.name('Authorization'),
-      this.wrap('Authorization', payload.sid, payload.authorization),
+      this.name('Refresh'),
+      this.wrap('Refresh', payload.sid, payload.authorization),
     );
-    this.assertCookieHeaderBudget(
-      cookies,
-      this.sessionEntriesWithExisting(cookies, 'Authorization', writes),
-    );
+    const refreshBytes = cookieHeaderBytes(writes);
+    if (refreshBytes > REFRESH_COOKIE_HEADER_LIMIT_BYTES) {
+      throw new Error(
+        `The session's refreshed authorization cookie needs ${refreshBytes} bytes of a request's Cookie header, more than ${REFRESH_COOKIE_HEADER_LIMIT_BYTES}.`,
+      );
+    }
+    this.assertOverlayCombinedBudget(cookies, 'Refresh', writes);
     this.write(cookies, writes);
   }
 
@@ -302,7 +366,7 @@ export class NewStatelessSessionStore<
 
     this.write(
       cookies,
-      COOKIE_TYPES.flatMap((type) =>
+      [...BASE_COOKIE_TYPES, ...OVERLAY_COOKIE_TYPES].flatMap((type) =>
         this.sealed.clear(cookies, this.name(type)),
       ),
     );
@@ -352,11 +416,11 @@ export class NewStatelessSessionStore<
     return true;
   }
 
-  private assertCookieHeaderBudget(
+  private assertBaseSessionBudget(
     cookies: CookieStore,
-    sessionWrites: SealedCookieWrites,
+    baseWrites: SealedCookieWrites,
   ): void {
-    const sessionBytes = cookieHeaderBytes(sessionWrites);
+    const sessionBytes = cookieHeaderBytes(baseWrites);
     if (sessionBytes > SESSION_COOKIE_HEADER_LIMIT_BYTES) {
       throw new Error(
         `The session's cookies need ${sessionBytes} bytes of a request's Cookie header, more than ${SESSION_COOKIE_HEADER_LIMIT_BYTES}.`,
@@ -368,13 +432,49 @@ export class NewStatelessSessionStore<
       return;
     }
 
-    const sessionPairs = sessionWrites
+    const sessionPairs = baseWrites
       .filter(([, value]) => value !== '')
       .map(([name, value]) => ({ name, value }));
     const combinedBytes = cookiePairsHeaderBytes([
       ...sessionPairs,
       ...remainingTransactions,
     ]);
+    if (combinedBytes > AUTH_COOKIE_HEADER_LIMIT_BYTES) {
+      throw new Error(
+        `The session's cookies combined with pending login cookies need ${combinedBytes} bytes of a request's Cookie header, more than ${AUTH_COOKIE_HEADER_LIMIT_BYTES}.`,
+      );
+    }
+  }
+
+  private assertOverlayCombinedBudget(
+    cookies: CookieStore,
+    replacing: OverlayCookieType,
+    overlayWrites: SealedCookieWrites,
+  ): void {
+    const allPairs: Array<{ name: string; value: string }> = overlayWrites
+      .filter(([, value]) => value !== '')
+      .map(([name, value]) => ({ name, value }));
+
+    for (const type of [...BASE_COOKIE_TYPES, ...OVERLAY_COOKIE_TYPES]) {
+      if (type === replacing) continue;
+      const base = this.name(type);
+      const whole = cookies.get(base)?.value;
+      if (whole) {
+        allPairs.push({ name: base, value: whole });
+        continue;
+      }
+      for (let i = 0; i < MAX_PIECES; i++) {
+        const chunkName = `${base}.${i}`;
+        const chunkValue = cookies.get(chunkName)?.value;
+        if (chunkValue) {
+          allPairs.push({ name: chunkName, value: chunkValue });
+        }
+      }
+    }
+
+    allPairs.push(...this.getRemainingTransactionCookies(cookies));
+
+    const combinedBytes = cookiePairsHeaderBytes(allPairs);
     if (combinedBytes > AUTH_COOKIE_HEADER_LIMIT_BYTES) {
       throw new Error(
         `The session's cookies combined with pending login cookies need ${combinedBytes} bytes of a request's Cookie header, more than ${AUTH_COOKIE_HEADER_LIMIT_BYTES}.`,
@@ -401,31 +501,6 @@ export class NewStatelessSessionStore<
       }
     }
     return pairs;
-  }
-
-  private sessionEntriesWithExisting(
-    cookies: CookieStore,
-    replacing: CookieType,
-    newWrites: SealedCookieWrites,
-  ): SealedCookieWrites {
-    const entries: SealedCookieWrites = [...newWrites];
-    for (const type of COOKIE_TYPES) {
-      if (type === replacing) continue;
-      const base = this.name(type);
-      const whole = cookies.get(base)?.value;
-      if (whole) {
-        entries.push([base, whole, {}]);
-        continue;
-      }
-      for (let i = 0; i < MAX_PIECES; i++) {
-        const chunkName = `${base}.${i}`;
-        const chunkValue = cookies.get(chunkName)?.value;
-        if (chunkValue) {
-          entries.push([chunkName, chunkValue, {}]);
-        }
-      }
-    }
-    return entries;
   }
 
   private name(type: CookieType): string {

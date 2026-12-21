@@ -43,6 +43,7 @@ const LOGOUT_PENDING_WINDOW_MS = 10_000;
 type StoredSyncPayload = AuthStateChangeEvent & {
   nonce: string;
   pending?: boolean;
+  sessionMissing?: boolean;
 };
 
 type LogoutPendingState = {
@@ -167,9 +168,13 @@ export function notifyAuthStateChange(
         expiresAt: Date.now() + LOGOUT_PENDING_WINDOW_MS,
       };
       refreshFailureLatched = true;
-      missingSessionLatched = true;
+      // Keep missingSessionLatched false until the server confirms sign-out
+      // so an unconfirmed pending logout that expires after 10s still arms the
+      // first confirmed missing-session invalidation.
     } else {
-      logoutPending = undefined;
+      if (options?.sessionMissing !== false) {
+        logoutPending = undefined;
+      }
       refreshFailureLatched = true;
       if (options?.sessionMissing === true) {
         missingSessionLatched = true;
@@ -203,6 +208,9 @@ export function notifyAuthStateChange(
     nonce,
     ...(reason === 'logout' && options?.pending === false
       ? { pending: false }
+      : {}),
+    ...(reason === 'logout' && typeof options?.sessionMissing === 'boolean'
+      ? { sessionMissing: options.sessionMissing }
       : {}),
   };
 
@@ -429,7 +437,7 @@ function handleRemotePayload(raw: unknown): void {
   }
 
   authGeneration += 1;
-  applyRemoteSubject(parsed.event, parsed.pending);
+  applyRemoteSubject(parsed.event, parsed.pending, parsed.sessionMissing);
   emitLocal(parsed.event);
 }
 
@@ -491,6 +499,7 @@ function detachCrossTabListeners(): void {
 function applyRemoteSubject(
   event: AuthStateChangeEvent,
   pending?: boolean,
+  sessionMissing?: boolean,
 ): void {
   if (event.reason === 'logout') {
     const outgoingSubject = lastTrackedSubject ?? null;
@@ -504,11 +513,14 @@ function applyRemoteSubject(
         expiresAt: Date.now() + LOGOUT_PENDING_WINDOW_MS,
       };
       refreshFailureLatched = true;
-      missingSessionLatched = true;
     } else {
-      logoutPending = undefined;
+      if (sessionMissing !== false) {
+        logoutPending = undefined;
+      }
       refreshFailureLatched = true;
-      missingSessionLatched = true;
+      if (sessionMissing === true) {
+        missingSessionLatched = true;
+      }
     }
     lastTrackedSubject = null;
   } else if (event.reason === 'identity-change') {
@@ -521,10 +533,13 @@ function applyRemoteSubject(
   }
 }
 
-function parseSyncPayload(
-  value: unknown,
-):
-  | { event: AuthStateChangeEvent; nonce?: string; pending?: boolean }
+function parseSyncPayload(value: unknown):
+  | {
+      event: AuthStateChangeEvent;
+      nonce?: string;
+      pending?: boolean;
+      sessionMissing?: boolean;
+    }
   | undefined {
   if (!value || typeof value !== 'object') {
     return undefined;
@@ -555,5 +570,9 @@ function parseSyncPayload(
     nonce: typeof candidate.nonce === 'string' ? candidate.nonce : undefined,
     pending:
       typeof candidate.pending === 'boolean' ? candidate.pending : undefined,
+    sessionMissing:
+      typeof candidate.sessionMissing === 'boolean'
+        ? candidate.sessionMissing
+        : undefined,
   };
 }

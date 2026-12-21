@@ -13,6 +13,7 @@ import { epoch } from '../session/utils';
 import { createTestConfig } from '../test-utils';
 import {
   MAX_CONCURRENT_TRANSACTIONS,
+  MAX_TRANSACTION_SLOT_BYTES,
   TransactionStore,
   transactionStoreFactory,
 } from './store';
@@ -235,6 +236,93 @@ describe('TransactionStore', () => {
     });
   });
 
+  it('bounds cookie slots and preserves the surviving tab when two simultaneous empty-jar logins collide on the same sha256 slot', async () => {
+    const config = createTestConfig();
+    const res1 = new Response();
+    const res3 = new Response();
+
+    // `state-tab-1` and `state-tab-3` both map to the same slot under the 3-slot stateless partition.
+    await transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/login'),
+        res1,
+      ),
+    ).save({
+      code_verifier: 'verifier-tab-1',
+      nonce: 'nonce-tab-1',
+      state: 'state-tab-1',
+      return_to: '/tab-1',
+    });
+    await transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/login'),
+        res3,
+      ),
+    ).save({
+      code_verifier: 'verifier-tab-3',
+      nonce: 'nonce-tab-3',
+      state: 'state-tab-3',
+      return_to: '/tab-3',
+    });
+
+    const browserCookies = new Map<string, string>();
+    for (const response of [res1, res3]) {
+      for (const field of response.headers.getSetCookie()) {
+        const pair = field.split(';')[0] ?? '';
+        const eq = pair.indexOf('=');
+        const name = pair.slice(0, eq);
+        const value = pair.slice(eq + 1);
+        if (value) browserCookies.set(name, value);
+        else browserCookies.delete(name);
+      }
+    }
+
+    // Both wrote the same physical slot, so only 1 cookie is held and size stays <= MAX_TRANSACTION_SLOT_BYTES.
+    expect(browserCookies.size).toBe(1);
+    expect(
+      cookiePairsHeaderBytes(
+        [...browserCookies.entries()].map(([name, value]) => ({ name, value })),
+      ),
+    ).toBeLessThanOrEqual(MAX_TRANSACTION_SLOT_BYTES);
+
+    const cookieHeader = [...browserCookies]
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+
+    // Overwritten tab receives `mismatch` without deleting the surviving tab's transaction.
+    const mismatchRes = new Response();
+    await expect(
+      transactionStoreFactory(
+        config,
+        new HttpCookieStore(
+          new Request('https://app.example.com/auth/callback', {
+            headers: { cookie: cookieHeader },
+          }),
+          mismatchRes,
+        ),
+      ).consume('state-tab-1'),
+    ).resolves.toEqual({ status: 'mismatch' });
+    expect(mismatchRes.headers.getSetCookie()).toEqual([]);
+
+    // Surviving tab completes cleanly.
+    await expect(
+      transactionStoreFactory(
+        config,
+        new HttpCookieStore(
+          new Request('https://app.example.com/auth/callback', {
+            headers: { cookie: cookieHeader },
+          }),
+          new Response(),
+        ),
+      ).consume('state-tab-3'),
+    ).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { state: 'state-tab-3', return_to: '/tab-3' },
+    });
+  });
+
   it('evicts the oldest transaction when concurrent logins exceed the cap and preserves remaining sign-ins on stale callbacks', async () => {
     const jar = new MemoryCookieStore();
     const store = transactionStoreFactory(createTestConfig(), jar);
@@ -272,13 +360,13 @@ describe('TransactionStore', () => {
     const jar = new MemoryCookieStore();
     const store = transactionStoreFactory(createTestConfig(), jar);
 
-    // Three pending logins with 420-char return_to values and realistic PKCE/state/nonce lengths
+    // Three pending logins with 240-char return_to values and realistic PKCE/state/nonce lengths
     for (let i = 1; i <= 3; i++) {
       await store.save({
         code_verifier: `verifier-${i}-${'v'.repeat(43)}`,
         nonce: `nonce-${i}-${'n'.repeat(43)}`,
         state: `state-${i}-${'s'.repeat(43)}`,
-        return_to: `https://app.example.com/search?filter=${'x'.repeat(400)}&tab=${i}`,
+        return_to: `https://app.example.com/search?filter=${'x'.repeat(240)}&tab=${i}`,
       });
 
       const lastWrite = jar.writes.at(-1);
@@ -362,14 +450,14 @@ describe('TransactionStore', () => {
 
     const store = transactionStoreFactory(config, jar);
 
-    // Three sequential logins with 420-character return_to filters stay within
-    // the combined 14 KiB budget alongside a full-sized 10 KiB session.
+    // Three sequential logins with 240-character return_to filters stay within
+    // the combined 14 KiB budget alongside a full-sized existing session.
     for (let i = 1; i <= 3; i++) {
       await store.save({
         code_verifier: `verifier-${i}-${'v'.repeat(43)}`,
         nonce: `nonce-${i}-${'n'.repeat(43)}`,
         state: `state-${i}-${'s'.repeat(43)}`,
-        return_to: `https://app.example.com/search?filter=${'x'.repeat(400)}&tab=${i}`,
+        return_to: `https://app.example.com/search?filter=${'x'.repeat(240)}&tab=${i}`,
       });
 
       const headerBytes = cookiePairsHeaderBytes(jar.getAll());
@@ -493,13 +581,13 @@ describe('TransactionStore', () => {
         code_verifier: `verifier-1-${'v'.repeat(43)}`,
         nonce: `nonce-1-${'n'.repeat(43)}`,
         state: 'state-tab-1',
-        return_to: `https://app.example.com/search?filter=${'x'.repeat(420)}&tab=1`,
+        return_to: `https://app.example.com/search?filter=${'x'.repeat(240)}&tab=1`,
       }),
       store2.save({
         code_verifier: `verifier-2-${'v'.repeat(43)}`,
         nonce: `nonce-2-${'n'.repeat(43)}`,
         state: 'state-tab-2',
-        return_to: `https://app.example.com/search?filter=${'y'.repeat(420)}&tab=2`,
+        return_to: `https://app.example.com/search?filter=${'y'.repeat(240)}&tab=2`,
       }),
     ]);
 
@@ -568,13 +656,13 @@ describe('TransactionStore', () => {
         code_verifier: `v1-${'v'.repeat(43)}`,
         nonce: `n1-${'n'.repeat(43)}`,
         state: 'state-tab-1',
-        return_to: `https://app.example.com/search?filter=${'a'.repeat(420)}`,
+        return_to: `https://app.example.com/search?filter=${'a'.repeat(240)}`,
       }),
       store2.save({
         code_verifier: `v2-${'v'.repeat(43)}`,
         nonce: `n2-${'n'.repeat(43)}`,
         state: 'state-tab-2',
-        return_to: `https://app.example.com/search?filter=${'b'.repeat(420)}`,
+        return_to: `https://app.example.com/search?filter=${'b'.repeat(240)}`,
       }),
     ]);
 
@@ -583,7 +671,7 @@ describe('TransactionStore', () => {
         code_verifier: `v3-${'v'.repeat(43)}`,
         nonce: `n3-${'n'.repeat(43)}`,
         state: 'mixed-oversized-state',
-        return_to: `https://app.example.com/search?filter=${'c'.repeat(2380)}`,
+        return_to: `https://app.example.com/search?filter=${'c'.repeat(450)}`,
       }),
     ).rejects.toMatchObject({ status: 400 });
     expect(resBig.headers.getSetCookie()).toEqual([]);
@@ -626,7 +714,7 @@ describe('TransactionStore', () => {
     const toHeader = () =>
       [...browserCookies].map(([k, v]) => `${k}=${v}`).join('; ');
 
-    // Wave 1: Populate two pending logins (~1,317 bytes each with 420-char return_to).
+    // Wave 1: Populate two pending logins (~1,080 bytes each with 240-char return_to).
     for (let i = 1; i <= 2; i++) {
       const res = new Response();
       const store = transactionStoreFactory(
@@ -642,7 +730,7 @@ describe('TransactionStore', () => {
         code_verifier: `w1-v-${i}-${'v'.repeat(43)}`,
         nonce: `w1-n-${i}-${'n'.repeat(43)}`,
         state: `wave1-state-${i}`,
-        return_to: `https://app.example.com/search?filter=${'a'.repeat(420)}&w=1&t=${i}`,
+        return_to: `https://app.example.com/search?filter=${'a'.repeat(240)}&w=1&t=${i}`,
       });
       applySetCookies(res);
     }
@@ -675,13 +763,13 @@ describe('TransactionStore', () => {
         code_verifier: `w2-v-1-${'v'.repeat(43)}`,
         nonce: `w2-n-1-${'n'.repeat(43)}`,
         state: 'wave2-state-1',
-        return_to: `https://app.example.com/search?filter=${'b'.repeat(420)}&w=2&t=1`,
+        return_to: `https://app.example.com/search?filter=${'b'.repeat(240)}&w=2&t=1`,
       }),
       wave2Store2.save({
         code_verifier: `w2-v-2-${'v'.repeat(43)}`,
         nonce: `w2-n-2-${'n'.repeat(43)}`,
         state: 'wave2-state-2',
-        return_to: `https://app.example.com/search?filter=${'c'.repeat(420)}&w=2&t=2`,
+        return_to: `https://app.example.com/search?filter=${'c'.repeat(240)}&w=2&t=2`,
       }),
     ]);
 
@@ -751,8 +839,8 @@ describe('TransactionStore', () => {
       .map(([k, v]) => `${k}=${v}`)
       .join('; ');
 
-    // From that snapshot, callback A consumes A and writes a max-valid session (~9.7 KiB),
-    // while overlapping logins B and C write max-valid transaction cookies (~1.3 KiB each).
+    // From that snapshot, callback A consumes A and writes a max-valid base session (~6.9 KiB),
+    // while overlapping logins B and C write max-valid transaction cookies (~1.08 KiB each).
     const callbackRes = new Response();
     const callbackCookieStore = new HttpCookieStore(
       new Request('https://app.example.com/auth/callback', {
@@ -775,7 +863,7 @@ describe('TransactionStore', () => {
       authorization: {
         accessToken: 'access-token',
         expiresAt: now + 600,
-        refreshToken: 'r'.repeat(6000),
+        refreshToken: 'r'.repeat(4000),
       },
       authentication: { idToken: 'id-token' },
     });
@@ -783,7 +871,7 @@ describe('TransactionStore', () => {
       maxValidSession,
     );
 
-    // An oversized 11,640-byte session is rejected before writing.
+    // An oversized base session (> 7 KiB) is rejected before writing.
     const oversizedSessionRes = new Response();
     const oversizedSessionStore = new HttpCookieStore(
       new Request('https://app.example.com/auth/callback', {
@@ -826,7 +914,7 @@ describe('TransactionStore', () => {
         code_verifier: `b-v-${'v'.repeat(43)}`,
         nonce: `b-n-${'n'.repeat(43)}`,
         state: 'state-tab-1',
-        return_to: `https://app.example.com/search?filter=${'b'.repeat(420)}`,
+        return_to: `https://app.example.com/search?filter=${'b'.repeat(240)}`,
       }),
       transactionStoreFactory(
         config,
@@ -840,7 +928,7 @@ describe('TransactionStore', () => {
         code_verifier: `c-v-${'v'.repeat(43)}`,
         nonce: `c-n-${'n'.repeat(43)}`,
         state: 'state-tab-2',
-        return_to: `https://app.example.com/search?filter=${'c'.repeat(420)}`,
+        return_to: `https://app.example.com/search?filter=${'c'.repeat(240)}`,
       }),
     ]);
 

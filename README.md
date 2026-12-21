@@ -688,14 +688,17 @@ The session is split into sealed `iron-session` cookies, each cryptographically
 bound to the same login identifier (`sid`), cookie purpose, issuer, and client:
 
 - `__Host-Mondo.Session`: user claims and session timestamps.
-- `__Host-Mondo.Authorization`: access token, expiry, scopes, and refresh token.
+- `__Host-Mondo.Authorization`: initial access token, expiry, scopes, and refresh token.
 - `__Host-Mondo.Authentication`: raw ID token.
+- `__Host-Mondo.Touch` and `__Host-Mondo.Refresh`: `sid`-bound overlay cookies written by sliding idle-expiry touches and token refreshes so delayed partial updates from a prior login cannot overwrite a replacement login.
 
-If any cookie part is missing, swapped across logins, or bound to a different
-issuer or client, the entire session is rejected. Login transaction verification
-is stored in `__Host-Mondo.Verification` with an explicit short lifetime
-(10 minutes by default, configurable via `transaction.ttl`) and does not clear
-an existing session until the replacement callback succeeds.
+If any base cookie part is missing, swapped across logins, or bound to a different
+issuer or client, the entire session is rejected (stale `Touch`/`Refresh` overlays
+from a prior `sid` are ignored and cleared on the next login or logout). Login
+transaction verification is stored in up to 3 bounded physical cookies
+(`__Host-Mondo.Verification.0`..`.2`) with an explicit short lifetime (10 minutes
+by default, configurable via `transaction.ttl`) and does not clear an existing
+session until the replacement callback succeeds.
 
 When using `authorization.response_mode: 'form_post'`, browsers send a
 cross-site `POST` from the identity provider to `/auth/callback`, so set
@@ -703,16 +706,38 @@ cross-site `POST` from the identity provider to `/auth/callback`, so set
 verification cookie. Verify cookie delivery for both `query` and `form_post`
 modes in your target browsers before shipping.
 
-A browser keeps cookies of at most 4,096 bytes. A part whose seal doesn't fit,
-usually `Authorization` when the access token lists many granted scopes, is
-split across numbered cookies (`__Host-Mondo.Authorization.0`, `.1`, and so on)
-and joined again when it's read. When it shrinks back to one cookie, or the
-session ends, the pieces are cleared. A session whose cookies together would
-take more than 12 KB of a request's `Cookie` header is refused, and sign-in
-fails without changing the session: past that, servers start refusing every
-request until the cookies are cleared. Node's default request header limit is
-16 KB. nginx keeps each request header line within 8 KB by default, so behind
-nginx raise `large_client_header_buffers` (and `proxy_buffer_size` for the
+A browser keeps cookies of at most 4,096 bytes. A base session part whose seal
+doesn't fit, usually `Authorization` when the access token lists many granted
+scopes, is split across numbered cookies (`__Host-Mondo.Authorization.0`, `.1`,
+and so on) and joined again when it's read. When it shrinks back to one cookie,
+or the session ends, the pieces are cleared.
+
+To stay safely under Node's default 16 KiB HTTP request header limit (14 KiB
+combined auth `Cookie` header ceiling, leaving 2 KiB for the request line and
+other headers) even when callbacks, touches, token refreshes, and concurrent
+logins overlap, the SDK statically partitions the 14 KiB budget:
+
+- **Base session (`Session` + `Authorization` + `Authentication`)**: up to
+  **7 KiB (7,168 bytes)** of the `Cookie` header. Larger sessions are refused
+  without modifying existing cookies.
+- **Refreshed authorization overlay (`Refresh`)**: up to **3 KiB (3,072 bytes)**
+  in a single unsplit cookie.
+- **Sliding expiry overlay (`Touch`)**: up to **640 bytes**.
+- **Pending login transactions (`Verification.0`..`.2`)**: up to **3,450 bytes**
+  combined (**1,148 bytes** per slot, including sealing overhead and PKCE/nonce/
+  state claims — roughly ~250–300 characters of `returnTo` URL per slot with
+  default names). Because `auth.proxy()` forwards the full pathname and query
+  string as `returnTo` by default, apps with long search/filter query strings
+  should configure a shorter `returnTo` callback in `auth.proxy({ returnTo })`
+  (for example, stripping verbose query parameters or redirecting to a base path).
+- **Stateless concurrent logins**: Sequential concurrent logins up to 3 occupy
+  distinct physical slots cleanly. Simultaneous empty-jar starts hash `state`
+  across the 3 slots without shared server state, so two simultaneous empty-jar
+  tabs have a 1-in-3 chance of colliding on the same slot (in which case the
+  overwritten tab receives a state mismatch and can retry).
+
+nginx keeps each request header line within 8 KiB by default, so behind nginx
+raise `large_client_header_buffers` (and `proxy_buffer_size` for the
 `Set-Cookie` headers on the way back) if sessions are split.
 
 Cookies are HTTP-only by default. The default names use the `__Host-` prefix,

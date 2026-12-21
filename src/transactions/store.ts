@@ -46,6 +46,8 @@ const SESSION_COOKIE_PARTS = [
   'Session',
   'Authorization',
   'Authentication',
+  'Touch',
+  'Refresh',
 ] as const;
 
 /**
@@ -140,15 +142,21 @@ export type TransactionStoreBinding = {
 };
 
 /**
- * Short-lived store for PKCE, nonce, state, response mode, and `returnTo`
- * verification data.
+ * Short-lived stateless store for PKCE, nonce, state, response mode, and
+ * `returnTo` verification data.
  *
- * Each login transaction is stored in an independently addressed cookie
- * (`${cookieName}.${txId}`) derived from `state`, so simultaneous login starts
- * across multiple tabs never overwrite each other's cookies. Sequential starts
- * prune expired cookies and cap active cookies at
- * {@link MAX_CONCURRENT_TRANSACTIONS}, and every write is bounded by
- * {@link COOKIE_LIMIT_BYTES}.
+ * Transactions are stored in a fixed set of {@link MAX_CONCURRENT_TRANSACTIONS}
+ * physical cookies (`${cookieName}.0` .. `.${MAX_CONCURRENT_TRANSACTIONS - 1}`),
+ * each capped at {@link MAX_TRANSACTION_SLOT_BYTES} so all pending transactions
+ * together never exceed {@link TRANSACTION_COOKIE_HEADER_LIMIT_BYTES} even when
+ * overlapping with concurrent callbacks, touches, or refreshes.
+ *
+ * Sequential concurrent logins occupy free slots deterministically with no
+ * collisions up to {@link MAX_CONCURRENT_TRANSACTIONS}. When multiple free
+ * slots are available on an empty cookie jar, a slot is selected purely from
+ * `sha256(state)` (zero cross-browser interference and 100% stateless across
+ * workers; two simultaneous empty-jar starts share a 1/3 birthday collision
+ * rate, in which case the overwritten tab receives `mismatch` and can retry).
  */
 export class TransactionStore {
   private readonly sealSecrets: Secrets;
