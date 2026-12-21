@@ -21,7 +21,11 @@ import {
   subscribeAuthCache,
   subscribeAuthStateChange,
 } from './auth-sync';
-import { registerAuthQuery, resolveQueryHash } from './query-sync';
+import {
+  registerAuthQuery,
+  resolveQueryHash,
+  seedAuthQuery,
+} from './query-sync';
 
 /**
  * Options for fetching an access token from browser code.
@@ -365,8 +369,7 @@ export function useAccessToken<
     queryKeyHashFn: queryOptions.queryKeyHashFn,
     queryHash: queryOptions.queryHash,
   });
-  const initialData = queryOptions.initialData;
-  const generation = getAuthGeneration();
+  seedAuthQuery(queryClient, resolvedQueryKey, queryHash, queryOptions);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: queryHash tracks canonical TanStack Query identity for resolvedQueryKey
   useEffect(() => {
@@ -398,19 +401,7 @@ export function useAccessToken<
       );
     },
     ...queryOptions,
-    // TanStack reapplies initialData to an empty query on setOptions. Seed
-    // only a new query, never one cleared during logout or account switching.
-    ...(initialData !== undefined && {
-      initialData: () => {
-        if (
-          getAuthGeneration() !== generation ||
-          isLogoutPending() ||
-          queryClient.getQueryCache?.()?.get(queryHash)
-        )
-          return undefined;
-        return typeof initialData === 'function' ? initialData() : initialData;
-      },
-    }),
+    initialData: undefined,
   } as UseQueryOptions<AccessTokenResult, Error, TData, TQueryKey>);
 }
 

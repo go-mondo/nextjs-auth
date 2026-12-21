@@ -291,6 +291,7 @@ async function handler<UserClaims extends Claims>(
   const session = fromTokenEndpointResponse<UserClaims>(tokens);
   if (authVerification.slots !== undefined) {
     overlayState(session).loginSlots = authVerification.slots;
+    overlayState(session).previousTag = authVerification.previousTag;
   }
   await sessionStore.set(session);
 

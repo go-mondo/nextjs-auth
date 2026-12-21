@@ -80,6 +80,8 @@ export type AuthVerification = Pick<
 
   /** Replacement session slots for callbacks without prior session cookies. */
   slots?: number;
+  /** Distinguishes previous login slots without carrying credentials. */
+  previousTag?: string;
 
   /** Epoch seconds when this login transaction expires. */
   expires_at?: number;
@@ -87,6 +89,10 @@ export type AuthVerification = Pick<
 
 type StoredTransaction = AuthVerification & {
   expires_at: number;
+  /** Compact placement and response mode fields keep the transaction budget unchanged. */
+  s?: number;
+  b?: string;
+  m?: 'p' | 'q';
   /** Compact timestamp leaves room for slot metadata in the same byte budget. */
   ms?: number;
   /** Legacy transaction timestamp. */
@@ -206,10 +212,18 @@ export class TransactionStore {
       state: value.state,
       ...(value.max_age !== undefined ? { max_age: value.max_age } : {}),
       ...(value.return_to !== undefined ? { return_to: value.return_to } : {}),
-      ...(value.slots !== undefined ? { slots: value.slots } : {}),
-      ...(value.response_mode !== undefined
+      ...(value.slots === undefined
         ? { response_mode: value.response_mode }
-        : {}),
+        : {
+            s: value.slots,
+            b: value.previousTag,
+            m:
+              value.response_mode === 'form_post'
+                ? 'p'
+                : value.response_mode === 'query'
+                  ? 'q'
+                  : undefined,
+          }),
       expires_at: value.expires_at ?? now + this.ttl,
       ms: Date.now(),
       seq: ++saveSequence,
@@ -611,8 +625,14 @@ function toAuthVerification(item: StoredTransaction): AuthVerification {
     state: item.state,
     max_age: item.max_age,
     return_to: item.return_to,
-    ...(item.slots !== undefined ? { slots: item.slots } : {}),
-    response_mode: item.response_mode,
+    slots: item.s ?? item.slots,
+    previousTag: item.b,
+    response_mode:
+      item.m === 'p'
+        ? 'form_post'
+        : item.m === 'q'
+          ? 'query'
+          : item.response_mode,
     expires_at: item.expires_at,
   };
 }

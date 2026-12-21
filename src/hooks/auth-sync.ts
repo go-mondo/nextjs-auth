@@ -305,6 +305,7 @@ export function notifySessionTerminated(
   }
 
   if (refreshFailureLatched || missingSessionLatched) {
+    repeatTerminalFailure(source, false);
     return;
   }
 
@@ -312,6 +313,22 @@ export function notifySessionTerminated(
     pending: false,
     sessionMissing: false,
   });
+}
+
+// A peer may have signed back in since our last failure. Always tell peers
+// and discard intervening local work, even when public listeners were notified.
+function repeatTerminalFailure(
+  source: AuthStateChangeSource | undefined,
+  sessionMissing: boolean,
+): void {
+  authGeneration += 1;
+  const event = {
+    reason: 'logout',
+    subject: null,
+    timestamp: Date.now(),
+  } as const;
+  emitLocal({ ...event, source }, cacheListeners);
+  broadcast(event, { pending: false, sessionMissing });
 }
 
 /**
@@ -325,7 +342,7 @@ export function notifySessionTerminated(
  */
 export function reportMissingSession(source?: AuthStateChangeSource): void {
   const wasPendingLogout = isLogoutPending();
-  clearLogoutPending();
+  logoutPending = undefined;
   lastTrackedSubject = null;
   if (!missingSessionLatched && !wasPendingLogout) {
     notifyAuthStateChange('logout', null, source, {
@@ -335,20 +352,7 @@ export function reportMissingSession(source?: AuthStateChangeSource): void {
   } else {
     missingSessionLatched = true;
     refreshFailureLatched = true;
-    // Deduplicate public notifications, not local invalidation. Hydration or a
-    // new request can have populated a cache since the last sign-out report.
-    if (!wasPendingLogout) authGeneration += 1;
-    emitLocal(
-      { reason: 'logout', subject: null, timestamp: Date.now(), source },
-      cacheListeners,
-    );
-    // Peers still need confirmation after a pending logout.
-    if (wasPendingLogout) {
-      broadcast(
-        { reason: 'logout', subject: null, timestamp: Date.now() },
-        { pending: false, sessionMissing: true },
-      );
-    }
+    repeatTerminalFailure(source, true);
   }
   observedSignedOutSinceLatch = true;
 }
@@ -469,9 +473,17 @@ function handleRemotePayload(raw: unknown): void {
     return;
   }
 
+  // Deduplicate at the receiver. The sender cannot know whether this tab
+  // acquired new credentials since its previous terminal failure.
+  const repeated =
+    parsed.event.reason === 'logout' &&
+    parsed.pending === false &&
+    (parsed.sessionMissing === true
+      ? missingSessionLatched
+      : parsed.sessionMissing === false && refreshFailureLatched);
   authGeneration += 1;
   applyRemoteSubject(parsed.event, parsed.pending, parsed.sessionMissing);
-  emitLocal(parsed.event);
+  emitLocal(parsed.event, repeated ? cacheListeners : listeners);
 }
 
 function attachCrossTabListeners(): void {

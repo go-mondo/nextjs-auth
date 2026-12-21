@@ -305,6 +305,36 @@ describe('standalone auth handler', () => {
     },
   );
 
+  it('recovers when different overlapping batches each overwrite one slot', async () => {
+    const { visit, path, post, refresh, send, snapshot } =
+      await startRefreshTest();
+    mockRotations(7);
+    vi.useFakeTimers();
+    try {
+      const one = await send(snapshot());
+      const two = await send(snapshot());
+      const three = await send(snapshot());
+      visit.deliver(two);
+      visit.deliver(three);
+      // All three requests left the browser with r3, even if the worker
+      // recovered r4 or r5 by the time it processed them.
+      const four = await send(snapshot());
+      const five = await send(snapshot());
+      const six = await send(snapshot());
+      for (const response of [five, six, four, one]) visit.deliver(response);
+      await vi.advanceTimersByTimeAsync(
+        (REFRESH_TOKEN_ROTATION_GRACE_SECONDS + 1) * 1000,
+      );
+      expect(await (await visit(path)).json()).toMatchObject({
+        accessToken: 'access6',
+      });
+      expect((await visit(path, post)).status).toBe(200);
+      expect(refresh.mock.calls.at(-1)?.[1]).toBe('r6');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('does not promote a stale pair from sequential rotations to the latest grant', async () => {
     const { visit, path, post, send } = await startRefreshTest();
     mockRotations(4);
@@ -317,13 +347,15 @@ describe('standalone auth handler', () => {
   });
 
   it.each([
-    { visible: 0, interleaved: false },
-    { visible: 1, interleaved: false },
-    { visible: 2, interleaved: false },
-    { visible: 0, interleaved: true },
+    { visible: 0, interleaved: false, older: 0 },
+    { visible: 1, interleaved: false, older: 0 },
+    { visible: 2, interleaved: false, older: 0 },
+    { visible: 0, interleaved: true, older: 0 },
+    { visible: 1, interleaved: false, older: 2 },
+    { visible: 0, interleaved: false, older: 2 },
   ])(
-    'keeps form_post rotations across $visible visible refreshes and a late response (interleaved: $interleaved)',
-    async ({ visible, interleaved }) => {
+    'keeps form_post rotations across $visible visible refreshes and a late response (interleaved: $interleaved, older slots: $older)',
+    async ({ visible, interleaved, older }) => {
       const worker = () =>
         createAuthHandler(
           createTestConfig({
@@ -368,8 +400,14 @@ describe('standalone auth handler', () => {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ refresh: true }),
       };
-      const latest = visible + (interleaved ? 3 : 2);
+      const latest = older + visible + (interleaved ? 3 : 2);
       mockRotations(latest + 1);
+      if (older) {
+        await login('carol');
+        for (let i = 0; i < older; i++) {
+          expect((await visit(path, post)).status).toBe(200);
+        }
+      }
       await login('alice');
       let delayed!: Response;
       await login('bob', async () => {

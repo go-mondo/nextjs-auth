@@ -424,6 +424,11 @@ landing on a dedicated signed-out page). Terminal `401` responses
 (`ERR_MISSING_SESSION`, `ERR_INVALID_REFRESH_TOKEN`) and profile subject
 changes also broadcast invalidation across tabs automatically.
 
+The auth hooks use `initialData` from hook options or query defaults to seed
+a new query once. Calling `resetQueries()` clears that data so a reset after
+logout cannot restore an earlier account. Each tab clears its caches on
+every terminal failure and deduplicates public logout notifications locally.
+
 ```tsx
 'use client';
 
@@ -714,10 +719,11 @@ or a switch to another worker can require a fresh sign-in.
 When using `authorization.response_mode: 'form_post'`, browsers send a
 cross-site `POST` from the identity provider to `/auth/callback`, so set
 `transaction.cookie.sameSite: 'none'` (with `secure: true`) for the
-verification cookie. The SDK saves the replacement slot numbers in that
-sealed cookie. If the browser omits the previous session cookies on callback,
-the SDK rechecks slot placement when they are visible again. This accounts
-for rotations that completed while the browser was at the identity provider.
+verification cookie. The SDK saves the replacement slot numbers and a short
+identifier for the previous login in that sealed cookie. If the browser omits
+the previous session cookies on callback, the SDK rechecks that login's slot
+placement when the cookies are visible again. This accounts for rotations
+that completed while the browser was at the identity provider.
 Verify cookie delivery for both `query` and `form_post`
 modes in your target browsers before shipping.
 

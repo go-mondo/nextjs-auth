@@ -21,6 +21,7 @@ import {
   differentCachedSubject,
   registerAuthQuery,
   resolveQueryHash,
+  seedAuthQuery,
 } from './query-sync';
 
 /**
@@ -215,6 +216,7 @@ export function useUserProfile<
     queryKeyHashFn: queryOptions.queryKeyHashFn,
     queryHash: queryOptions.queryHash,
   });
+  seedAuthQuery(queryClient, resolvedQueryKey, queryHash, queryOptions);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: queryHash tracks canonical TanStack Query identity for resolvedQueryKey
   useEffect(() => {
@@ -254,6 +256,7 @@ export function useUserProfile<
       return userSelect ? userSelect(normalized) : (normalized as TData);
     },
     ...queryOptions,
+    initialData: undefined,
   } as unknown as UseQueryOptions<
     UserProfile<UserClaims> | null,
     Error,

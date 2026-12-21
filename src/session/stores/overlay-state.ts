@@ -3,13 +3,19 @@ import { MAX_KEYS_PER_LINEAGE } from '../../oauth/refresh-grant-queue';
 import type { Session } from '../model';
 import { epoch } from '../utils';
 
+// Fixed-width sentinel outside the base64url alphabet of overlay bindings.
+export const NO_PREVIOUS_LOGIN = '............';
+
 // Keep cookie bookkeeping off the public session and its JSON representation.
 type OverlayState = {
   slot: number;
   refreshSlot: number;
   /** Fallback captured before the browser left for a cross-site callback. */
   loginSlots?: number;
+  previousTag?: string;
   revision: number;
+  /** Browser snapshot before a worker recovered a newer rotation. */
+  visibleRevision?: number;
   grantRevision?: number;
   rotationOnly?: boolean;
 };

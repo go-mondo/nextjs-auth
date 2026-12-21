@@ -3,7 +3,11 @@ import type {
   QueryKey,
   QueryKeyHashFunction,
 } from '@tanstack/react-query';
-import { type AuthStateChangeEvent, subscribeAuthCache } from './auth-sync';
+import {
+  type AuthStateChangeEvent,
+  isLogoutPending,
+  subscribeAuthCache,
+} from './auth-sync';
 
 export type AuthQueryKind = 'profile' | 'access-token';
 
@@ -25,6 +29,44 @@ const registries = new WeakMap<QueryClient, ClientAuthRegistry>();
 const profileReaders = new Set<
   NonNullable<ClientAuthRegistry['readProfile']>
 >();
+
+/**
+ * Seed a new auth query as current data only. TanStack snapshots initialData
+ * for resetQueries(), including defaults registered on the client. Both the
+ * cache entry and the observer must therefore start with initialData disabled.
+ */
+export function seedAuthQuery(
+  client: QueryClient,
+  queryKey: QueryKey,
+  queryHash: string,
+  options: {
+    initialData?: unknown;
+    initialDataUpdatedAt?: number | (() => number | undefined);
+    gcTime?: number;
+  },
+): void {
+  const cache = client.getQueryCache?.();
+  if (!cache || cache.get(queryHash) || isLogoutPending()) return;
+  const defaults = client.defaultQueryOptions({
+    ...options,
+    queryKey,
+    queryHash,
+  });
+  const { initialData, initialDataUpdatedAt } = defaults;
+  if (initialData === undefined) return;
+  const data = typeof initialData === 'function' ? initialData() : initialData;
+  if (data === undefined) return;
+  const updatedAt =
+    typeof initialDataUpdatedAt === 'function'
+      ? initialDataUpdatedAt()
+      : initialDataUpdatedAt;
+  const query = cache.build(client, { ...defaults, initialData: undefined });
+  query.setState({
+    data,
+    dataUpdatedAt: updatedAt ?? Date.now(),
+    status: 'success',
+  });
+}
 
 // Imperative fetches have no query key. Check the same raw profiles that
 // mounted observers and future remounts can still read, including hydration.

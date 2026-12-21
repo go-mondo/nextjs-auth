@@ -140,7 +140,7 @@ describe('auth-sync cross-tab invalidation', () => {
     expect(storageHandlers).toHaveLength(0);
   });
 
-  it('confirms pending logout to peers once without repeating the local notification', async () => {
+  it('confirms pending logout and lets each peer deduplicate its public notifications', async () => {
     vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
     const peer = new MockBroadcastChannel(AUTH_SYNC_CHANNEL_NAME);
     const messages: unknown[] = [];
@@ -153,7 +153,7 @@ describe('auth-sync cross-tab invalidation', () => {
       reportMissingSession();
       reportMissingSession();
       expect(local).toHaveBeenCalledTimes(1);
-      expect(messages).toHaveLength(2);
+      expect(messages).toHaveLength(3);
       expect(messages[1]).toMatchObject({
         pending: false,
         sessionMissing: true,
@@ -164,6 +164,9 @@ describe('auth-sync cross-tab invalidation', () => {
       expect(isLogoutPending()).toBe(true);
       peer.postMessage(messages[1]);
       expect(isLogoutPending()).toBe(false);
+      local.mockClear();
+      peer.postMessage(messages[2]);
+      expect(local).not.toHaveBeenCalled();
       const { fetchUserProfile } = await import('./user');
       vi.stubGlobal('fetch', async () =>
         Response.json({ user: { sub: 'alice' } }),
@@ -171,6 +174,43 @@ describe('auth-sync cross-tab invalidation', () => {
       expect(await fetchUserProfile()).toMatchObject({ sub: 'alice' });
     } finally {
       off();
+      peer.close();
+    }
+  });
+
+  it('invalidates a peer that acquired a token between two missing-session reports', async () => {
+    vi.stubGlobal('BroadcastChannel', MockBroadcastChannel);
+    const { createAccessTokenProvider } = await import('./access-token');
+    const provider = createAccessTokenProvider();
+    const peer = new MockBroadcastChannel(AUTH_SYNC_CHANNEL_NAME);
+    const messages: unknown[] = [];
+    peer.onmessage = ({ data }) => messages.push(data);
+    const token = {
+      accessToken: 'new-session',
+      expiresAt: Date.now() / 1000 + 600,
+    };
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json(token))
+      .mockResolvedValueOnce(
+        Response.json({ error: 'ERR_MISSING_SESSION' }, { status: 401 }),
+      );
+    vi.stubGlobal('fetch', fetch);
+    try {
+      // The reporting tab never saw the intervening login.
+      reportMissingSession();
+      reportMissingSession();
+      expect(messages).toHaveLength(2);
+      resetTrackedUserSubject();
+      peer.postMessage(messages[0]);
+      await expect(provider.getAccessToken()).resolves.toEqual(token);
+      peer.postMessage(messages[1]);
+      await expect(provider.getAccessToken()).rejects.toMatchObject({
+        rawError: 'ERR_MISSING_SESSION',
+      });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      provider.dispose();
       peer.close();
     }
   });

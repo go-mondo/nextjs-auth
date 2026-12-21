@@ -15,6 +15,7 @@ import {
   CodeChallengeMethod,
   type OverrideAuthorizationParams,
 } from '../oauth/types';
+import { NO_PREVIOUS_LOGIN } from '../session/stores/overlay-state';
 import { NewStatelessSessionStore } from '../session/stores/stateless-store';
 import {
   type AuthVerification,
@@ -142,14 +143,16 @@ async function handler(
     authVerification.max_age = parameters.max_age;
   }
 
-  // Cross-site form posts omit SameSite=Lax session cookies. Carry just
-  // the slot choice inside the sealed transaction, never in the redirect.
+  // Cross-site form posts omit SameSite=Lax session cookies. Keep placement
+  // hints inside the sealed transaction, never in the redirect.
   if (
     authVerification.response_mode === 'form_post' ||
     config.session.cookie.sameSite === 'strict'
   ) {
     const store = new NewStatelessSessionStore(config, () => cookies);
-    authVerification.slots = (await store.replacementSlots(cookies)) ?? 0;
+    const previous = await store.replacementSlots(cookies);
+    authVerification.slots = previous?.slots ?? 0;
+    authVerification.previousTag = previous?.previousTag ?? NO_PREVIOUS_LOGIN;
   }
   await transactionStore.save(authVerification);
 
