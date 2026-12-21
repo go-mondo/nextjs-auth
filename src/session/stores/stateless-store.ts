@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import type { Config } from '../../config/types';
 import { getSecretKeyring } from '../../crypto/secrets';
 import type { CookieProvider, CookieStore } from '../../http/cookies';
-import { isOwnedTransactionCookieName } from '../../transactions/store';
+import { MAX_CONCURRENT_TRANSACTIONS } from '../../transactions/store';
 import { Session } from '../model';
 import type {
   Claims,
@@ -386,18 +386,21 @@ export class NewStatelessSessionStore<
     cookies: CookieStore,
   ): Array<{ name: string; value: string }> {
     const txName = this.config.transaction.name;
-    if (typeof cookies.getAll === 'function') {
-      return cookies
-        .getAll()
-        .filter(
-          (entry) =>
-            entry.value.length > 0 &&
-            isOwnedTransactionCookieName(entry.name, txName),
-        );
+    const names = [
+      ...Array.from(
+        { length: MAX_CONCURRENT_TRANSACTIONS },
+        (_, index) => `${txName}.${index}`,
+      ),
+      txName,
+    ];
+    const pairs: Array<{ name: string; value: string }> = [];
+    for (const name of names) {
+      const value = cookies.get(name)?.value;
+      if (value) {
+        pairs.push({ name, value });
+      }
     }
-
-    const base = cookies.get(txName);
-    return base?.value ? [base] : [];
+    return pairs;
   }
 
   private sessionEntriesWithExisting(

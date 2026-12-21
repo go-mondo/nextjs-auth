@@ -1565,4 +1565,427 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     unsubEvents();
     provider.dispose();
   });
+
+  it.each(['session-first', 'token-first'] as const)(
+    'rejects a deferred focus token 200 started during pending logout (%s)',
+    async (order) => {
+      const now = Math.floor(Date.now() / 1000);
+      let phase: 'initial' | 'focus' = 'initial';
+      let resolveDeferredSession!: (value: unknown) => void;
+      let resolveDeferredToken!: (value: unknown) => void;
+
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((url: string) => {
+          if (phase === 'initial') {
+            if (url === '/auth/session') {
+              return Promise.resolve({
+                ok: true,
+                status: 200,
+                json: async () => ({ user: { tnt: 't1', sub: 'user_a' } }),
+              });
+            }
+            return Promise.resolve({
+              ok: true,
+              status: 200,
+              json: async () => ({
+                accessToken: 'outgoing-token',
+                expiresAt: now + 300,
+              }),
+            });
+          }
+
+          if (url === '/auth/session') {
+            return new Promise((resolve) => {
+              resolveDeferredSession = resolve;
+            });
+          }
+          return new Promise((resolve) => {
+            resolveDeferredToken = resolve;
+          });
+        }),
+      );
+
+      useUserProfile({ retry: false });
+      const profileObs = new QueryObserver(
+        queryClient,
+        harness.lastQueryOptions as QueryObserverOptions<
+          UserProfile<Record<string, unknown>> | null,
+          Error,
+          UserProfile<Record<string, unknown>> | undefined
+        >,
+      );
+      const unsubProfile = profileObs.subscribe(() => {});
+
+      useAccessToken({ retry: false });
+      const tokenObs = new QueryObserver(
+        queryClient,
+        harness.lastQueryOptions as QueryObserverOptions<
+          AccessTokenResult,
+          Error,
+          AccessTokenResult
+        >,
+      );
+      const unsubToken = tokenObs.subscribe(() => {});
+
+      await vi.waitFor(() => {
+        expect(profileObs.getCurrentResult().data?.sub).toBe('user_a');
+        expect(tokenObs.getCurrentResult().data?.accessToken).toBe(
+          'outgoing-token',
+        );
+      });
+
+      // Logout starts, then focus refetches BOTH queries while old cookies are still valid.
+      phase = 'focus';
+      onLogoutFormSubmit();
+      expect(profileObs.getCurrentResult().data).toBeUndefined();
+      expect(tokenObs.getCurrentResult().data).toBeUndefined();
+
+      queryClient.getQueryCache().onFocus();
+      await vi.waitFor(() => {
+        expect(resolveDeferredSession).toBeTypeOf('function');
+        expect(resolveDeferredToken).toBeTypeOf('function');
+      });
+
+      if (order === 'session-first') {
+        // /auth/session confirms 401 BEFORE the delayed 200 token response resolves.
+        resolveDeferredSession({
+          ok: false,
+          status: 401,
+          json: async () => ({ error: 'SessionNotFound' }),
+        });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        resolveDeferredToken({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            accessToken: 'outgoing-token',
+            expiresAt: now + 300,
+          }),
+        });
+      } else {
+        // Delayed 200 token response resolves BEFORE /auth/session confirms 401.
+        resolveDeferredToken({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            accessToken: 'outgoing-token',
+            expiresAt: now + 300,
+          }),
+        });
+        await new Promise((resolve) => setTimeout(resolve, 15));
+
+        resolveDeferredSession({
+          ok: false,
+          status: 401,
+          json: async () => ({ error: 'SessionNotFound' }),
+        });
+      }
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      // Neither response order may restore the outgoing account's profile or token!
+      expect(profileObs.getCurrentResult().data).toBeUndefined();
+      expect(tokenObs.getCurrentResult().data).toBeUndefined();
+
+      unsubToken();
+      unsubProfile();
+    },
+  );
+
+  it('keeps logout pending when a forced refresh returns ERR_INVALID_REFRESH_TOKEN so a same-subject profile 200 is still suppressed', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    let tokenPhase: 'initial' | 'refresh-rejected' = 'initial';
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/auth/session') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ user: { tnt: 't1', sub: 'user_a' } }),
+          };
+        }
+        if (tokenPhase === 'initial') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              accessToken: 'initial-token',
+              expiresAt: now + 300,
+            }),
+          };
+        }
+        return {
+          ok: false,
+          status: 401,
+          json: async () => ({
+            error: 'ERR_INVALID_REFRESH_TOKEN',
+            error_description: 'Refresh token revoked.',
+          }),
+        };
+      }),
+    );
+
+    useUserProfile({ retry: false });
+    const profileObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        UserProfile<Record<string, unknown>> | null,
+        Error,
+        UserProfile<Record<string, unknown>> | undefined
+      >,
+    );
+    const unsubProfile = profileObs.subscribe(() => {});
+
+    useAccessToken({ refresh: true, retry: false });
+    const tokenObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        AccessTokenResult,
+        Error,
+        AccessTokenResult
+      >,
+    );
+    const unsubToken = tokenObs.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(profileObs.getCurrentResult().data?.sub).toBe('user_a');
+      expect(tokenObs.getCurrentResult().data?.accessToken).toBe(
+        'initial-token',
+      );
+    });
+
+    // Form logout starts (logout POST still pending on server).
+    tokenPhase = 'refresh-rejected';
+    onLogoutFormSubmit();
+    expect(profileObs.getCurrentResult().data).toBeUndefined();
+    expect(tokenObs.getCurrentResult().data).toBeUndefined();
+
+    // Forced-refresh token query gets 401 ERR_INVALID_REFRESH_TOKEN (local session
+    // cookie still present!). This must NOT clear pending logout protection.
+    await tokenObs.refetch();
+    expect(tokenObs.getCurrentResult().status).toBe('error');
+    expect(
+      (tokenObs.getCurrentResult().error as FetchAccessTokenError).rawError,
+    ).toBe('ERR_INVALID_REFRESH_TOKEN');
+
+    // Refetching /auth/session before logout POST completes STILL returns 200 user_a,
+    // which must remain suppressed!
+    await profileObs.refetch();
+    expect(profileObs.getCurrentResult().data).toBeUndefined();
+
+    unsubToken();
+    unsubProfile();
+  });
+
+  it('clears cached tokens on an explicit signed-out 200 { user: null } response while preserving transformed profiles without sub', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    let sessionBody: unknown = { tnt: 'tenant-only' };
+    let tokenAvailable = true;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/auth/session') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => sessionBody,
+          };
+        }
+        if (tokenAvailable) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              accessToken: 'preloaded-token',
+              expiresAt: now + 300,
+            }),
+          };
+        }
+        return {
+          ok: false,
+          status: 401,
+          json: async () => ({
+            error: 'ERR_MISSING_SESSION',
+            error_description: 'A session is required.',
+          }),
+        };
+      }),
+    );
+
+    const provider = createAccessTokenProvider();
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'preloaded-token',
+    });
+
+    useAccessToken({ retry: false, staleTime: Number.POSITIVE_INFINITY });
+    const tokenObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        AccessTokenResult,
+        Error,
+        AccessTokenResult
+      >,
+    );
+    const unsubToken = tokenObs.subscribe(() => {});
+    await vi.waitFor(() => {
+      expect(tokenObs.getCurrentResult().data?.accessToken).toBe(
+        'preloaded-token',
+      );
+    });
+
+    // Valid transformed profile without `sub` must NOT clear cached tokens.
+    useUserProfile({ retry: false });
+    const profileObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        UserProfile<Record<string, unknown>> | null,
+        Error,
+        UserProfile<Record<string, unknown>> | undefined
+      >,
+    );
+    const unsubProfile = profileObs.subscribe(() => {});
+    await vi.waitFor(() => {
+      expect(profileObs.getCurrentResult().data).toEqual({
+        tnt: 'tenant-only',
+      });
+    });
+    expect(tokenObs.getCurrentResult().data?.accessToken).toBe(
+      'preloaded-token',
+    );
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'preloaded-token',
+    });
+
+    // Reset tracker so `{ user: null }` is tested even before any profile loads.
+    unsubProfile();
+    queryClient.removeQueries({
+      queryKey: ['mondo-auth', 'user-profile', '/auth/session'],
+      exact: true,
+    });
+    resetTrackedUserSubject();
+
+    // First profile request returns explicit signed-out `200 { user: null }`.
+    sessionBody = { user: null };
+    tokenAvailable = false;
+    useUserProfile({ retry: false });
+    const signedOutProfileObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        UserProfile<Record<string, unknown>> | null,
+        Error,
+        UserProfile<Record<string, unknown>> | undefined
+      >,
+    );
+    const unsubSignedOut = signedOutProfileObs.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(signedOutProfileObs.getCurrentResult().status).toBe('success');
+      expect(tokenObs.getCurrentResult().data).toBeUndefined();
+    });
+    expect(signedOutProfileObs.getCurrentResult().data).toBeUndefined();
+    expect(signedOutProfileObs.getCurrentResult().error).toBeNull();
+    await expect(provider.getAccessToken()).rejects.toThrow(
+      'A session is required.',
+    );
+
+    unsubSignedOut();
+    unsubToken();
+    provider.dispose();
+  });
+
+  it('honors notifyAuthStateChange("clear") consistently across AccessTokenProvider and mounted TanStack Query hooks without initiating logout', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    let profileVersion = 1;
+    let tokenVersion = 1;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        if (url === '/auth/session') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              user: {
+                tnt: 't1',
+                sub: 'user_a',
+                email: `alice-v${profileVersion}@example.com`,
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            accessToken: `token-v${tokenVersion}`,
+            expiresAt: now + 300,
+          }),
+        };
+      }),
+    );
+
+    const provider = createAccessTokenProvider();
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'token-v1',
+    });
+
+    useUserProfile({ staleTime: Number.POSITIVE_INFINITY, retry: false });
+    const profileObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        UserProfile<Record<string, unknown>> | null,
+        Error,
+        UserProfile<Record<string, unknown>> | undefined
+      >,
+    );
+    const unsubProfile = profileObs.subscribe(() => {});
+
+    useAccessToken({ staleTime: Number.POSITIVE_INFINITY, retry: false });
+    const tokenObs = new QueryObserver(
+      queryClient,
+      harness.lastQueryOptions as QueryObserverOptions<
+        AccessTokenResult,
+        Error,
+        AccessTokenResult
+      >,
+    );
+    const unsubToken = tokenObs.subscribe(() => {});
+
+    await vi.waitFor(() => {
+      expect(profileObs.getCurrentResult().data?.email).toBe(
+        'alice-v1@example.com',
+      );
+      expect(tokenObs.getCurrentResult().data?.accessToken).toBe('token-v1');
+    });
+
+    // Clear all caches explicitly without initiating logout.
+    profileVersion = 2;
+    tokenVersion = 2;
+    notifyAuthStateChange('clear');
+
+    // Both mounted observers immediately drop stale cached values.
+    expect(profileObs.getCurrentResult().data).toBeUndefined();
+    expect(tokenObs.getCurrentResult().data).toBeUndefined();
+
+    // Because `clear` did NOT initiate logout, subsequent fetches succeed immediately!
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'token-v2',
+    });
+    await profileObs.refetch();
+    await tokenObs.refetch();
+    expect(profileObs.getCurrentResult().data?.email).toBe(
+      'alice-v2@example.com',
+    );
+    expect(tokenObs.getCurrentResult().data?.accessToken).toBe('token-v2');
+
+    unsubToken();
+    unsubProfile();
+    provider.dispose();
+  });
 });

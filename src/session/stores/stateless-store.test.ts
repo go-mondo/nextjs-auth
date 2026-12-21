@@ -526,8 +526,8 @@ describe('NewStatelessSessionStore', () => {
   it('rejects writing a replacement session when combined with remaining pending transaction cookies it exceeds the auth Cookie header budget', async () => {
     const jar = new Jar();
     // Two remaining pending login transaction cookies from other tabs (~3,600 bytes).
-    jar.set('__Host-Mondo.Verification.0123456789ab', 't'.repeat(1800));
-    jar.set('__Host-Mondo.Verification.abcdef012345', 't'.repeat(1800));
+    jar.set('__Host-Mondo.Verification.0', 't'.repeat(1800));
+    jar.set('__Host-Mondo.Verification.1', 't'.repeat(1800));
     jar.writes.length = 0;
 
     const store = createStore(jar);
@@ -548,8 +548,8 @@ describe('NewStatelessSessionStore', () => {
     const request = new Request('https://app.example.com/auth/callback', {
       headers: {
         cookie: [
-          `__Host-Mondo.Verification.0123456789ab=${'t'.repeat(2000)}`,
-          `__Host-Mondo.Verification.abcdef012345=${'t'.repeat(1800)}`,
+          `__Host-Mondo.Verification.0=${'t'.repeat(2000)}`,
+          `__Host-Mondo.Verification.1=${'t'.repeat(1800)}`,
         ].join('; '),
       },
     });
@@ -557,7 +557,7 @@ describe('NewStatelessSessionStore', () => {
     const cookies = new HttpCookieStore(request, response);
 
     // Simulate callback consuming the first transaction cookie before writing the session.
-    cookies.set('__Host-Mondo.Verification.0123456789ab', '', { maxAge: 0 });
+    cookies.set('__Host-Mondo.Verification.0', '', { maxAge: 0 });
 
     const store = new NewStatelessSessionStore(config, () => cookies);
     const largeSession = createSession({

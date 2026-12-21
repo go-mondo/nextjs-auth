@@ -704,6 +704,122 @@ describe('TransactionStore', () => {
       status: 'ok',
     });
   });
+
+  it('caps transaction count and Cookie header bytes when a second wave of overlapping starts hits a partially full jar', async () => {
+    const config = createTestConfig();
+    // 5,993-byte existing session across the three default session cookies.
+    const browserCookies = new Map<string, string>([
+      ['__Host-Mondo.Session', 's'.repeat(1970)],
+      ['__Host-Mondo.Authorization', 'a'.repeat(1970)],
+      ['__Host-Mondo.Authentication', 'i'.repeat(1978)],
+    ]);
+    const applySetCookies = (response: Response) => {
+      for (const field of response.headers.getSetCookie()) {
+        const pair = field.split(';')[0] ?? '';
+        const eq = pair.indexOf('=');
+        const name = pair.slice(0, eq);
+        const value = pair.slice(eq + 1);
+        if (value) browserCookies.set(name, value);
+        else browserCookies.delete(name);
+      }
+    };
+    const toHeader = () =>
+      [...browserCookies].map(([k, v]) => `${k}=${v}`).join('; ');
+
+    // Wave 1: Populate two pending logins (~2,660 bytes each with ~1,400-char return_to).
+    for (let i = 1; i <= 2; i++) {
+      const res = new Response();
+      const store = transactionStoreFactory(
+        config,
+        new HttpCookieStore(
+          new Request('https://app.example.com/auth/login', {
+            headers: { cookie: toHeader() },
+          }),
+          res,
+        ),
+      );
+      await store.save({
+        code_verifier: `w1-v-${i}-${'v'.repeat(43)}`,
+        nonce: `w1-n-${i}-${'n'.repeat(43)}`,
+        state: `wave1-state-${i}`,
+        return_to: `https://app.example.com/search?filter=${'a'.repeat(1400)}&w=1&t=${i}`,
+      });
+      applySetCookies(res);
+    }
+
+    // Wave 2: Start TWO more logins simultaneously from the exact same partially-full snapshot.
+    const snapshotHeader = toHeader();
+    const wave2Res1 = new Response();
+    const wave2Res2 = new Response();
+    const wave2Store1 = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/login', {
+          headers: { cookie: snapshotHeader },
+        }),
+        wave2Res1,
+      ),
+    );
+    const wave2Store2 = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/login', {
+          headers: { cookie: snapshotHeader },
+        }),
+        wave2Res2,
+      ),
+    );
+
+    await Promise.all([
+      wave2Store1.save({
+        code_verifier: `w2-v-1-${'v'.repeat(43)}`,
+        nonce: `w2-n-1-${'n'.repeat(43)}`,
+        state: 'wave2-state-1',
+        return_to: `https://app.example.com/search?filter=${'b'.repeat(1400)}&w=2&t=1`,
+      }),
+      wave2Store2.save({
+        code_verifier: `w2-v-2-${'v'.repeat(43)}`,
+        nonce: `w2-n-2-${'n'.repeat(43)}`,
+        state: 'wave2-state-2',
+        return_to: `https://app.example.com/search?filter=${'c'.repeat(1400)}&w=2&t=2`,
+      }),
+    ]);
+
+    applySetCookies(wave2Res1);
+    applySetCookies(wave2Res2);
+
+    // Must NEVER hold more than MAX_CONCURRENT_TRANSACTIONS (3) transaction cookies
+    // and combined Cookie header must stay <= AUTH_COOKIE_HEADER_LIMIT_BYTES (14 KB).
+    const txCookies = [...browserCookies.keys()].filter((name) =>
+      name.startsWith('__Host-Mondo.Verification'),
+    );
+    expect(txCookies.length).toBeLessThanOrEqual(MAX_CONCURRENT_TRANSACTIONS);
+    expect(
+      cookiePairsHeaderBytes(
+        [...browserCookies.entries()].map(([name, value]) => ({ name, value })),
+      ),
+    ).toBeLessThanOrEqual(AUTH_COOKIE_HEADER_LIMIT_BYTES);
+
+    // Both Wave 1 logins and the surviving Wave 2 login still consume cleanly.
+    const cbStore = transactionStoreFactory(
+      config,
+      new HttpCookieStore(
+        new Request('https://app.example.com/auth/callback', {
+          headers: { cookie: toHeader() },
+        }),
+        new Response(),
+      ),
+    );
+    await expect(cbStore.consume('wave1-state-1')).resolves.toMatchObject({
+      status: 'ok',
+    });
+    await expect(cbStore.consume('wave1-state-2')).resolves.toMatchObject({
+      status: 'ok',
+    });
+    await expect(cbStore.consume('wave2-state-2')).resolves.toMatchObject({
+      status: 'ok',
+    });
+  });
 });
 
 class MemoryCookieStore implements CookieStore {

@@ -512,7 +512,7 @@ const Schema = z
           transaction.name,
           transaction.cookie,
           context,
-          '.0123456789ab',
+          '.0',
         );
       })
       .describe('Short-lived state used to verify authorization callbacks.'),

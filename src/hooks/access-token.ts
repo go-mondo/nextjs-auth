@@ -14,7 +14,6 @@ import type {
 } from '../oauth/access-token';
 import {
   type AuthStateChangeSource,
-  clearLogoutPending,
   getAuthGeneration,
   isLogoutPending,
   markTokenAcquired,
@@ -150,6 +149,7 @@ async function fetchAccessTokenInternal(
   const unsubscribe = subscribeAuthStateChange(() => {});
   try {
     const startGeneration = getAuthGeneration();
+    const startedDuringLogout = isLogoutPending();
     const response = await fetch(route, {
       ...request,
       body: body ? JSON.stringify(body) : request?.body,
@@ -169,14 +169,22 @@ async function fetchAccessTokenInternal(
         throw createSupersededTokenError();
       }
       if (isTerminalSessionFailure(status, rawError)) {
-        clearLogoutPending();
-        notifySessionTerminated(source);
+        // Only ERR_MISSING_SESSION confirms the local session cookies are gone;
+        // ERR_INVALID_REFRESH_TOKEN can coexist with a still-valid session cookie
+        // during a pending logout and must NOT clear logoutPending.
+        notifySessionTerminated(source, {
+          sessionMissing: rawError === 'ERR_MISSING_SESSION',
+        });
       }
       throw new FetchAccessTokenError(status, rawError, message);
     }
 
     const token = (await response.json()) as AccessTokenResult;
-    if (getAuthGeneration() !== startGeneration || isLogoutPending()) {
+    if (
+      startedDuringLogout ||
+      isLogoutPending() ||
+      getAuthGeneration() !== startGeneration
+    ) {
       throw createSupersededTokenError();
     }
     markTokenAcquired();

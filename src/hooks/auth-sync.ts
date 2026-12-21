@@ -79,6 +79,7 @@ export function isLogoutPending(): boolean {
   }
   if (Date.now() >= logoutPending.expiresAt) {
     logoutPending = undefined;
+    authGeneration += 1;
     return false;
   }
   return true;
@@ -101,10 +102,16 @@ export function isLogoutPendingForSubject(subject: string | null): boolean {
 
 /**
  * Marks any in-flight logout as completed (for example after the server
- * confirms `401` or a different user signs in).
+ * confirms `401` or a different user signs in), advancing `authGeneration`
+ * on the pending -> confirmed transition so delayed requests started during
+ * pending logout cannot repopulate caches even when notifications are
+ * deduplicated.
  */
 export function clearLogoutPending(): void {
-  logoutPending = undefined;
+  if (logoutPending !== undefined) {
+    logoutPending = undefined;
+    authGeneration += 1;
+  }
 }
 
 /**
@@ -246,8 +253,13 @@ export function markTokenAcquired(): void {
  * session transition occurs, preventing refetch loops when a revoked refresh
  * token coexists with a valid local session cookie.
  */
-export function notifySessionTerminated(source?: AuthStateChangeSource): void {
-  clearLogoutPending();
+export function notifySessionTerminated(
+  source?: AuthStateChangeSource,
+  options?: { sessionMissing?: boolean },
+): void {
+  if (options?.sessionMissing === true) {
+    clearLogoutPending();
+  }
   if (terminalTokenFailureLatched) {
     return;
   }

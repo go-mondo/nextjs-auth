@@ -154,9 +154,9 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
       clearLogoutPending();
       trackUserSubject(subject, source);
     } else {
-      // `{ user: null }` from a 200 session response confirms no user is active.
-      clearLogoutPending();
-      trackUserSubject(null, source);
+      // Explicit signed-out JSON responses (e.g. `{ user: null }`) confirm no
+      // session is active and clear cached tokens even before a profile loads.
+      reportMissingSession(source);
     }
 
     return profile;

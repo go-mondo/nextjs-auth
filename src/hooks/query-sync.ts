@@ -179,7 +179,11 @@ function handleAuthStateEvent(
   registry: ClientAuthRegistry,
   event: AuthStateChangeEvent,
 ): void {
-  if (event.reason !== 'logout' && event.reason !== 'identity-change') {
+  if (
+    event.reason !== 'logout' &&
+    event.reason !== 'identity-change' &&
+    event.reason !== 'clear'
+  ) {
     return;
   }
 
@@ -206,6 +210,19 @@ function handleAuthStateEvent(
       const isInitiatingQuery =
         event.source?.queryClient === queryClient &&
         event.source.queryHash === queryHash;
+
+      if (event.reason === 'clear') {
+        // Explicit cache clear: cancel pending work and drop cached data
+        // consistently with AccessTokenProvider without initiating logout.
+        void query.cancel({ silent: true, revert: false });
+        if (kind === 'profile') {
+          query.setData(null);
+          query.setState({ isInvalidated: true });
+        } else {
+          clearTokenQueryState(query);
+        }
+        continue;
+      }
 
       if (event.reason === 'logout') {
         if (isInitiatingQuery) {
@@ -271,7 +288,7 @@ function handleAuthStateEvent(
 
     // Fallback for lightweight mocked QueryClients in unit tests that do not
     // implement `getQueryCache()`.
-    if (event.reason === 'logout') {
+    if (event.reason === 'logout' || event.reason === 'clear') {
       void queryClient.cancelQueries?.({ queryKey, exact: true });
       if (kind === 'profile') {
         queryClient.setQueryData?.(queryKey, null);
