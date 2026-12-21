@@ -139,8 +139,11 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
   it.each([
     'initialData',
     'hydration',
+    'initialData then 403',
+    'hydration then 403',
     'signed-out visit then initialData',
     'signed-out visit then both preloaded',
+    'signed-out visit then both preloaded then 403',
   ])(
     'clears the outgoing token on the first profile change after %s',
     async (source) => {
@@ -151,7 +154,9 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
       }
       const alice = { tnt: 'tenant', sub: 'alice' };
       const key = ['profile', source];
-      if (source === 'hydration') {
+      const hydrated = source.startsWith('hydration');
+      const denied = source.endsWith('403');
+      if (hydrated) {
         const server = new QueryClient();
         server.setQueryData(key, alice);
         hydrate(queryClient, dehydrate(server));
@@ -161,13 +166,15 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
       const next = new Promise<Response>((resolve) => {
         resolveToken = resolve;
       });
-      const preloaded = source.endsWith('both preloaded');
+      const preloaded = source.includes('both preloaded');
       const aliceToken = {
         accessToken: 'alice-token',
         expiresAt: Date.now() / 1000 + 600,
       };
       const fetch = vi.fn();
       if (!preloaded) fetch.mockResolvedValueOnce(Response.json(aliceToken));
+      if (denied)
+        fetch.mockResolvedValueOnce(new Response(null, { status: 403 }));
       fetch
         .mockResolvedValueOnce(Response.json({ user: { sub: 'bob' } }))
         .mockReturnValueOnce(next);
@@ -183,7 +190,7 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
       useUserProfile({
         queryKey: key,
         staleTime: Infinity,
-        initialData: source === 'hydration' ? undefined : alice,
+        initialData: hydrated ? undefined : alice,
         select: (user) => user?.sub,
       });
       const profile = new QueryObserver(
@@ -198,10 +205,19 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
         expect(token.getCurrentResult().data).toMatchObject({
           accessToken: 'alice-token',
         });
+        if (denied) {
+          await profile.refetch();
+          expect(profile.getCurrentResult().data).toBeUndefined();
+          expect(token.getCurrentResult().data).toMatchObject({
+            accessToken: 'alice-token',
+          });
+        }
         await profile.refetch();
         expect(profile.getCurrentResult().data).toBe('bob');
         expect(token.getCurrentResult().data).toBeUndefined();
-        expect(fetch).toHaveBeenCalledTimes(preloaded ? 2 : 3);
+        expect(fetch).toHaveBeenCalledTimes(
+          (preloaded ? 2 : 3) + Number(denied),
+        );
         resolveToken(
           Response.json({
             accessToken: 'bob-token',
@@ -1032,6 +1048,64 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
   });
 
   it.each(['hook', 'defaults'] as const)(
+    'does not reseed %s credentials when an unmounted query returns after an account switch',
+    async (source) => {
+      const queryKey = ['token'];
+      const initialData = vi.fn(() => ({
+        accessToken: 'alice-token',
+        expiresAt: Date.now() / 1000 + 600,
+      }));
+      if (source === 'defaults')
+        queryClient.setQueryDefaults(queryKey, { initialData });
+      const mount = () => {
+        useAccessToken({
+          queryKey,
+          staleTime: Infinity,
+          ...(source === 'hook' && { initialData }),
+        });
+        return new QueryObserver(
+          queryClient,
+          harness.lastQueryOptions as QueryObserverOptions,
+        );
+      };
+      const alice = mount();
+      const stop = alice.subscribe(() => {});
+      expect(alice.getCurrentResult().data).toMatchObject({
+        accessToken: 'alice-token',
+      });
+      stop();
+      unmountHooks();
+      notifyAuthStateChange('identity-change', 'bob');
+      expect(queryClient.getQueryData(queryKey)).toBeUndefined();
+      vi.stubGlobal('fetch', async () =>
+        Response.json({
+          accessToken: 'bob-token',
+          expiresAt: Date.now() / 1000 + 600,
+        }),
+      );
+      const bob = mount();
+      const unsubscribe = bob.subscribe(() => {});
+      try {
+        expect(bob.getCurrentResult().data).toBeUndefined();
+        expect(initialData).toHaveBeenCalledTimes(1);
+        expect(bob.getCurrentResult().isFetching).toBe(true);
+        await bob.refetch({ cancelRefetch: false });
+        expect(bob.getCurrentResult().data).toMatchObject({
+          accessToken: 'bob-token',
+        });
+      } finally {
+        unsubscribe();
+      }
+    },
+  );
+
+  it.each([
+    'hook',
+    'defaults',
+    'hydration',
+    'setQueryData',
+    'observed',
+  ] as const)(
     'does not restore %s initialData on a rerender or query reset after logout',
     async (source) => {
       const token = {
@@ -1039,11 +1113,42 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
         expiresAt: Date.now() / 1000 + 600,
       };
       const profile = { sub: 'alice', tnt: 'tenant' };
-      if (source === 'defaults') {
-        queryClient.setQueryDefaults(['token'], { initialData: token });
-        queryClient.setQueryDefaults(['profile'], { initialData: profile });
+      if (source !== 'hook') {
+        queryClient.setQueryDefaults(['token'], {
+          initialData:
+            source === 'defaults'
+              ? token
+              : { ...token, accessToken: 'older-token' },
+        });
+        queryClient.setQueryDefaults(['profile'], {
+          initialData:
+            source === 'defaults' ? profile : { ...profile, sub: 'older' },
+        });
+      }
+      if (
+        source === 'hydration' ||
+        source === 'setQueryData' ||
+        source === 'observed'
+      ) {
+        const preloaded =
+          source === 'hydration' ? new QueryClient() : queryClient;
+        preloaded.setQueryData(['token'], token);
+        preloaded.setQueryData(['profile'], profile);
+        if (preloaded !== queryClient) {
+          hydrate(queryClient, dehydrate(preloaded));
+          preloaded.clear();
+        }
       }
       const opts = { enabled: false, staleTime: Infinity };
+      const shared =
+        source === 'observed'
+          ? new QueryObserver(queryClient, {
+              ...opts,
+              queryKey: ['token'],
+              initialData: undefined,
+            })
+          : undefined;
+      const stopShared = shared?.subscribe(() => {});
       useAccessToken({
         queryKey: ['token'],
         ...opts,
@@ -1077,7 +1182,9 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
         expect(data()).toEqual([undefined, undefined]);
         await queryClient.resetQueries();
         expect(data()).toEqual([undefined, undefined]);
+        expect(shared?.getCurrentResult().data).toBeUndefined();
       } finally {
+        stopShared?.();
         for (const unsubscribe of unsubs) unsubscribe();
       }
     },

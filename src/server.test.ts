@@ -439,6 +439,35 @@ describe('standalone auth handler', () => {
     },
   );
 
+  it('alternates refresh cookies across a resource grant that writes nothing', async () => {
+    const { visit, path, post, refresh, send, snapshot, newWorker } =
+      await startRefreshTest();
+    for (const access_token of ['first', 'resource']) {
+      refresh.mockResolvedValueOnce({
+        access_token,
+        token_type: 'bearer',
+        expires_in: 600,
+      } as Awaited<ReturnType<typeof oidc.refreshTokenGrant>>);
+    }
+    mockRotations(2);
+    const first = await send(snapshot());
+    const resource = await send(
+      snapshot({ resource: 'https://api.example.com/tenant' }),
+    );
+    const latest = await send(snapshot());
+    expect(await resource.json()).toMatchObject({ accessToken: 'resource' });
+    expect(resource.headers.getSetCookie()).toHaveLength(0);
+    visit.deliver(resource);
+    visit.deliver(latest);
+    visit.deliver(first);
+    newWorker();
+    expect(await (await visit(path)).json()).toMatchObject({
+      accessToken: 'access1',
+    });
+    expect((await visit(path, post)).status).toBe(200);
+    expect(refresh.mock.calls.at(-1)?.[1]).toBe('r1');
+  });
+
   it.each([true, false])(
     'keeps the default grant across a stale resource request (resource delivered first: %s)',
     async (resourceFirst) => {

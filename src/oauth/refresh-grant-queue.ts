@@ -55,7 +55,7 @@ type RefreshTokenLineage = {
   /** Most recent settled refresh token, updated immediately on rotation. */
   currentToken: string;
 
-  /** Monotonic grant order, seeded by the revision in the request cookies. */
+  /** Monotonic write order, seeded by the revision in the request cookies. */
   revision: number;
 
   /** Bounded FIFO list of refresh tokens in this lineage pointing here. */
@@ -73,10 +73,11 @@ type RefreshTokenLineage = {
 
 type RefreshGrantQueue = Map<string, RefreshTokenLineage>;
 
-export type RefreshGrant<Tokens> = {
+export type PendingRefreshGrant<Tokens> = {
   tokens: Tokens;
   refreshToken: string;
-  revision: number;
+  /** Reserve the next cookie revision only when an update will be written. */
+  reserveRevision: () => number;
 };
 
 const queues = new WeakMap<Config, RefreshGrantQueue>();
@@ -110,13 +111,17 @@ export async function queueRefreshGrant<
   refreshToken: string,
   grant: (refreshToken: string) => Promise<Tokens>,
   storedRevision = 0,
-): Promise<RefreshGrant<Tokens>> {
+): Promise<{ tokens: Tokens; refreshToken: string; revision: number }> {
   return queueAndCommitRefreshGrant(
     config,
     refreshToken,
     grant,
     storedRevision,
-    async (result) => result,
+    async ({ tokens, refreshToken, reserveRevision }) => ({
+      tokens,
+      refreshToken,
+      revision: reserveRevision(),
+    }),
   );
 }
 
@@ -134,7 +139,7 @@ export async function queueAndCommitRefreshGrant<
   refreshToken: string,
   grant: (refreshToken: string) => Promise<Tokens>,
   storedRevision: number,
-  commit: (result: RefreshGrant<Tokens>) => Promise<Result>,
+  commit: (result: PendingRefreshGrant<Tokens>) => Promise<Result>,
 ): Promise<Result> {
   const queue = getQueue(config);
   let lineage = queue.get(refreshToken);
@@ -183,12 +188,14 @@ export async function queueAndCommitRefreshGrant<
       activeLineage.currentToken = next;
       addLineageKey(queue, activeLineage, next);
 
-      activeLineage.revision =
-        Math.max(activeLineage.revision, storedRevision) + 1;
+      // Cookie slots alternate by revision. A grant with no write must not
+      // move the next update back onto the preceding response's slot.
+      activeLineage.revision = Math.max(activeLineage.revision, storedRevision);
+      let reserved: number | undefined;
       const committed = await commit({
         tokens,
         refreshToken: next,
-        revision: activeLineage.revision,
+        reserveRevision: () => (reserved ??= ++activeLineage.revision),
       });
       if (activeLineage.invalidated) throw new RefreshGrantInvalidatedError();
       return committed;

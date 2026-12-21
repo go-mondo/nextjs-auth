@@ -5,6 +5,7 @@ import type {
 } from '@tanstack/react-query';
 import {
   type AuthStateChangeEvent,
+  getAuthGeneration,
   isLogoutPending,
   subscribeAuthCache,
 } from './auth-sync';
@@ -26,6 +27,9 @@ type ClientAuthRegistry = {
 };
 
 const registries = new WeakMap<QueryClient, ClientAuthRegistry>();
+// Query defaults and hook props can outlive every cache entry and observer.
+// Treat them as bootstrap data for the client's original auth generation.
+const seedGenerations = new WeakMap<QueryClient, number>();
 const profileReaders = new Set<
   NonNullable<ClientAuthRegistry['readProfile']>
 >();
@@ -46,7 +50,32 @@ export function seedAuthQuery(
   },
 ): void {
   const cache = client.getQueryCache?.();
-  if (!cache || cache.get(queryHash) || isLogoutPending()) return;
+  if (!cache) return;
+  const generation = getAuthGeneration();
+  if (!seedGenerations.has(client)) seedGenerations.set(client, generation);
+
+  const existing = cache.get(queryHash);
+  if (existing) {
+    // Hydration and setQueryData can create a query with its own initialData
+    // before the first hook runs. Keep the current state, but rebuild an idle
+    // preload without its reset snapshot. Never detach a live observer or
+    // interrupt a pending fetch.
+    if (
+      (existing.options.initialData !== undefined ||
+        existing.resetState?.data !== undefined) &&
+      existing.getObserversCount() === 0 &&
+      existing.state.fetchStatus === 'idle'
+    ) {
+      cache.remove(existing);
+      cache.build(
+        client,
+        { ...existing.options, queryKey, queryHash, initialData: undefined },
+        existing.state,
+      );
+    }
+    return;
+  }
+  if (seedGenerations.get(client) !== generation || isLogoutPending()) return;
   const defaults = client.defaultQueryOptions({
     ...options,
     queryKey,
@@ -289,6 +318,17 @@ function handleAuthStateEvent(
         void query.cancel({ silent: true, revert: false });
         cache.remove(query);
         continue;
+      }
+
+      // A preload that was already observed or fetching couldn't be rebuilt
+      // at mount. TanStack v5 exposes its reset snapshot separately from the
+      // live state. Detach the live state first if they still share an object.
+      const snapshot = query.resetState;
+      if (snapshot?.data !== undefined) {
+        if (snapshot === query.state) query.setState({});
+        snapshot.data = undefined;
+        snapshot.dataUpdatedAt = 0;
+        snapshot.status = 'pending';
       }
 
       const isInitiatingQuery =

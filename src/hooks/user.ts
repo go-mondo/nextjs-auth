@@ -13,6 +13,7 @@ import {
   clearLogoutPending,
   getAuthGeneration,
   isLogoutPendingForSubject,
+  rememberRefusedProfile,
   reportMissingSession,
   subscribeAuthStateChange,
   trackUserSubject,
@@ -130,6 +131,7 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
     if (response.status === 403) {
       // A 403 may come from a custom session projection refusal rather than a
       // missing session; return undefined without terminating cached tokens.
+      if (previousSubject) rememberRefusedProfile(previousSubject);
       return undefined;
     }
 

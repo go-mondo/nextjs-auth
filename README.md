@@ -425,9 +425,12 @@ landing on a dedicated signed-out page). Terminal `401` responses
 changes also broadcast invalidation across tabs automatically.
 
 The auth hooks use `initialData` from hook options or query defaults to seed
-a new query once. Calling `resetQueries()` clears that data so a reset after
-logout cannot restore an earlier account. Each tab clears its caches on
-every terminal failure and deduplicates public logout notifications locally.
+queries during a `QueryClient`'s first session. After logout, an account
+switch, or an explicit auth cache clear, remounting a hook on that client
+ignores `initialData`. Enabled queries can fetch fresh data. Calling
+`resetQueries()` after logout also keeps the previous credentials cleared.
+Each tab clears its caches on every terminal failure and deduplicates public
+logout notifications locally.
 
 ```tsx
 'use client';

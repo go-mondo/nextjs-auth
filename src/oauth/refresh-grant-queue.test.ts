@@ -63,7 +63,8 @@ describe('queueRefreshGrant', () => {
       'r1',
       async () => ({ refresh_token: 'r2' }),
       0,
-      async () => {
+      async ({ reserveRevision }) => {
+        expect(reserveRevision()).toBe(1);
         started();
         await pending;
         throw new Error('write failed');

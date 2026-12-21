@@ -8,11 +8,11 @@ import { epoch, isTokenExpired, resolveTokenExpiresAt } from '../session/utils';
 import { discoverOIDC } from './oidc';
 import {
   queueAndCommitRefreshGrant,
-  type RefreshGrant,
+  type PendingRefreshGrant,
   RefreshGrantInvalidatedError,
 } from './refresh-grant-queue';
 
-type ProviderGrant = RefreshGrant<
+type ProviderGrant = PendingRefreshGrant<
   Awaited<ReturnType<typeof import('openid-client').refreshTokenGrant>>
 >;
 
@@ -151,7 +151,7 @@ async function commitRefreshGrant<UserClaims extends Claims>(
   session: Session<UserClaims>,
   authorization: SessionAuthorization,
   options: GetAccessTokenOptions,
-  { tokens, refreshToken, revision }: ProviderGrant,
+  { tokens, refreshToken, reserveRevision }: ProviderGrant,
 ): Promise<AccessTokenResult> {
   if (!tokens.access_token) {
     throw new AccessTokenError(
@@ -159,15 +159,15 @@ async function commitRefreshGrant<UserClaims extends Claims>(
       'The refresh grant did not return an access token.',
     );
   }
-  const state = overlayState(session);
-  state.grantRevision = revision;
+  const persist = (update: SessionAuthorization, rotationOnly = false) => {
+    const state = overlayState(session);
+    state.grantRevision = reserveRevision();
+    state.rotationOnly = rotationOnly;
+    return persistAuthorization(instance, session, update);
+  };
   const persistRotation = async () => {
     if (refreshToken !== authorization.refreshToken) {
-      state.rotationOnly = true;
-      await persistAuthorization(instance, session, {
-        ...authorization,
-        refreshToken,
-      });
+      await persist({ ...authorization, refreshToken }, true);
     }
   };
 
@@ -222,7 +222,7 @@ async function commitRefreshGrant<UserClaims extends Claims>(
     };
   }
 
-  await persistAuthorization(instance, session, refreshedAuthorization);
+  await persist(refreshedAuthorization);
 
   return toAccessTokenResult(refreshedAuthorization);
 }
