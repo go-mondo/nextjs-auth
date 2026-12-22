@@ -143,8 +143,17 @@ async function handler(
     authVerification.max_age = parameters.max_age;
   }
 
+  const clientConfig = await discoverOIDC(config);
+
+  const authorizationUrl = oidc.buildAuthorizationUrl(
+    clientConfig,
+    toAuthorizationUrlParameters(parameters),
+  );
+
   // Cross-site form posts omit SameSite=Lax session cookies. Keep placement
-  // hints inside the sealed transaction, never in the redirect.
+  // hints inside the sealed transaction, never in the redirect. Save only
+  // after OIDC discovery and authorization URL construction succeed so failed
+  // login starts never leave dead transaction cookies or evict other tabs.
   if (
     authVerification.response_mode === 'form_post' ||
     config.session.cookie.sameSite === 'strict'
@@ -155,13 +164,6 @@ async function handler(
     authVerification.previousTag = previous?.previousTag ?? NO_PREVIOUS_LOGIN;
   }
   await transactionStore.save(authVerification);
-
-  const clientConfig = await discoverOIDC(config);
-
-  const authorizationUrl = oidc.buildAuthorizationUrl(
-    clientConfig,
-    toAuthorizationUrlParameters(parameters),
-  );
 
   return redirect(authorizationUrl, 303);
 }

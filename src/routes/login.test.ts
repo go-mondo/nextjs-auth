@@ -201,6 +201,22 @@ describe('loginHandlerFactory', () => {
     expect(response.headers.get('location')).toBe(
       'https://app.example.com/auth/login-problem?error=login_error',
     );
+    expect(transactionStore.save).not.toHaveBeenCalled();
+  });
+
+  it('does not save or evict transaction cookies when building the authorization URL fails', async () => {
+    const transactionStore = { save: vi.fn() };
+    mocks.transactionStoreFactory.mockReturnValue(transactionStore);
+    mocks.buildAuthorizationUrl.mockImplementation(() => {
+      throw new Error('Missing authorization_endpoint');
+    });
+
+    await expect(
+      handler()(new Request('https://app.example.com/auth/login')),
+    ).rejects.toMatchObject({
+      code: 'ERR_LOGIN_HANDLER_FAILURE',
+    });
+    expect(transactionStore.save).not.toHaveBeenCalled();
   });
 });
 

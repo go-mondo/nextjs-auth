@@ -1487,6 +1487,110 @@ describe('overlay headroom', () => {
     expect(warn).toHaveBeenCalledOnce();
     warn.mockRestore();
   });
+
+  it('keeps room for the alternating Refresh slot and a fresh login after caching a refresh grant', async () => {
+    const config = createTestConfig();
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+    // ~10.8 KiB base session leaves room for one full refresh grant right up
+    // to 14 KiB unless Refresh reserves room for its alternating slot and a
+    // minimal login transaction.
+    await store.set(largeSession(3200));
+    await store.touch();
+
+    const first = await store.get();
+    if (!first?.authorization) throw new Error('Expected a session');
+    first.authorization = {
+      ...first.authorization,
+      accessToken: 'j'.repeat(1800),
+      refreshToken: `rt-1-${'r'.repeat(60)}`,
+    };
+    await store.updateAuthorization(first);
+
+    // Refresh #2 writes to the opposite alternating slot while Refresh.0 stays
+    // in the jar, and must still fit even with a 512-char rotated refresh token.
+    const second = await store.get();
+    if (!second?.authorization) throw new Error('Expected a session');
+    const longRefreshToken = `rt-2-${'r'.repeat(507)}`;
+    second.authorization = {
+      ...second.authorization,
+      accessToken: 'k'.repeat(1800),
+      refreshToken: longRefreshToken,
+    };
+    await store.updateAuthorization(second);
+    expect((await store.get())?.authorization?.refreshToken).toBe(
+      longRefreshToken,
+    );
+
+    // Refresh #3 overwrites Refresh.0 and also succeeds cleanly.
+    const third = await store.get();
+    if (!third?.authorization) throw new Error('Expected a session');
+    third.authorization = {
+      ...third.authorization,
+      accessToken: 'm'.repeat(1800),
+      refreshToken: 'rt-3',
+    };
+    await store.updateAuthorization(third);
+    expect((await store.get())?.authorization?.refreshToken).toBe('rt-3');
+
+    // Starting a new login must remain possible while the session is signed in.
+    const transactions = transactionStoreFactory(config, jar);
+    await transactions.save({
+      state: 's'.repeat(43),
+      nonce: 'n'.repeat(43),
+      code_verifier: 'v'.repeat(43),
+      return_to: 'https://app.example.com/dashboard',
+    });
+    expect(await transactions.hasActiveTransactions()).toBe(true);
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
+  });
+
+  it('tops up an undersized opposite Refresh slot reserve so a later rotation still fits', async () => {
+    const config = createTestConfig();
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+    await store.set(largeSession(2600));
+    await store.touch();
+
+    // First refresh writes a small rotation-only Refresh.0 (~490 B).
+    const first = await store.get();
+    if (!first?.authorization) throw new Error('Expected a session');
+    first.authorization = {
+      ...first.authorization,
+      accessToken: 'x'.repeat(3000),
+      refreshToken: 'rt-short-1',
+    };
+    await store.updateAuthorization(first);
+
+    // Second refresh writes Refresh.1 and must keep at least the rotation
+    // reserve for Refresh.0 so Refresh #3 can store a 512-char rotated token.
+    const second = await store.get();
+    if (!second?.authorization) throw new Error('Expected a session');
+    second.authorization = {
+      ...second.authorization,
+      accessToken: 'y'.repeat(1600),
+      refreshToken: 'rt-short-2',
+    };
+    await store.updateAuthorization(second);
+
+    const third = await store.get();
+    if (!third?.authorization) throw new Error('Expected a session');
+    const longRefreshToken = `rt-3-${'r'.repeat(507)}`;
+    third.authorization = {
+      ...third.authorization,
+      accessToken: 'z'.repeat(1600),
+      refreshToken: longRefreshToken,
+    };
+    await store.updateAuthorization(third);
+    expect((await store.get())?.authorization?.refreshToken).toBe(
+      longRefreshToken,
+    );
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
+  });
 });
 
 /** A browser's cookies for one origin: a write with `maxAge: 0` removes one. */

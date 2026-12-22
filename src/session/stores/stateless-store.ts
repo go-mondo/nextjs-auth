@@ -36,6 +36,7 @@ import {
   cookiePairsHeaderBytes,
   MAX_PIECES,
   REFRESH_COOKIE_HEADER_LIMIT_BYTES,
+  REFRESH_ROTATION_RESERVE_BYTES,
   SESSION_COOKIE_HEADER_LIMIT_BYTES,
   SealedCookies,
   type SealedCookieWrites,
@@ -745,15 +746,25 @@ export class NewStatelessSessionStore<
     // A resource grant may rotate credentials while keeping the sign-in token.
     let writes: SealedCookieWrites;
     if ('accessToken' in data && data.refreshToken) {
-      // Hold back room for a Touch overlay that hasn't been written yet, so
-      // caching a full grant can't crowd out every later sliding touch.
+      // Hold back room for a missing Touch overlay, the opposite alternating
+      // Refresh slot (at least a rotation-only seal for this refresh token),
+      // and a minimal login transaction so optional full-token caching cannot
+      // crowd out subsequent touches, refreshes, or a fresh login.
+      const rotationReserve = Math.max(
+        REFRESH_ROTATION_RESERVE_BYTES,
+        name.length +
+          1 +
+          430 +
+          Math.ceil((JSON.stringify(data.refreshToken).length * 4) / 3),
+      );
       const otherBytes = cookiePairsHeaderBytes(
         withOverlayReserves(
           this.otherAuthCookiePairs(cookies, name),
           this.cookieName,
           {
             touch: this.config.session.idleDuration !== false,
-            refresh: false,
+            refresh: rotationReserve,
+            transaction: { name: this.config.transaction.name },
           },
         ),
       );

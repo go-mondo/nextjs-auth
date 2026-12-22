@@ -61,25 +61,34 @@ export const TRANSACTION_COOKIE_HEADER_LIMIT_BYTES = 4 * 1024;
 export const REFRESH_ROTATION_RESERVE_BYTES = 1152;
 
 /**
- * Adds placeholder pairs for overlay cookies a session will need but has not
- * written yet, so budget checks hold their room back.
+ * Cookie header allowance held back for a minimal login transaction cookie so
+ * optional full access-token caching in a `Refresh` overlay cannot lock a
+ * signed-in user out of starting a fresh login.
+ */
+export const LOGIN_TRANSACTION_RESERVE_BYTES = 960;
+
+/**
+ * Adds placeholder pairs for overlay (and optional transaction) cookies a
+ * session will still need, so budget checks hold their room back.
  *
  * @param pairs - Cookies already in the request's `Cookie` header.
  * @param prefix - The session cookie name.
- * @param reserve - Which overlays to hold room for when they are missing.
+ * @param reserve - Which overlays/transactions to hold room for.
  */
 export function withOverlayReserves(
   pairs: ReadonlyArray<{ name: string; value: string }>,
   prefix: string,
-  reserve: { touch: boolean; refresh: boolean },
+  reserve: {
+    touch: boolean;
+    refresh: boolean | number;
+    transaction?: { name: string; bytes?: number };
+  },
 ): Array<{ name: string; value: string }> {
   const result = [...pairs];
+  const isSlot = (type: 'Touch' | 'Refresh', name: string) =>
+    name === `${prefix}.${type}.0` || name === `${prefix}.${type}.1`;
   const missing = (type: 'Touch' | 'Refresh') =>
-    !pairs.some(
-      ({ name, value }) =>
-        value.length > 0 &&
-        (name === `${prefix}.${type}.0` || name === `${prefix}.${type}.1`),
-    );
+    !result.some(({ name, value }) => value.length > 0 && isSlot(type, name));
   const placeholder = (name: string, bytes: number) => ({
     name,
     value: 'x'.repeat(Math.max(1, bytes - name.length - 1)),
@@ -89,10 +98,48 @@ export function withOverlayReserves(
       placeholder(`${prefix}.Touch.0`, TOUCH_COOKIE_HEADER_LIMIT_BYTES),
     );
   }
-  if (reserve.refresh && missing('Refresh')) {
-    result.push(
-      placeholder(`${prefix}.Refresh.0`, REFRESH_ROTATION_RESERVE_BYTES),
+  const refreshReserveBytes =
+    typeof reserve.refresh === 'number'
+      ? reserve.refresh
+      : reserve.refresh
+        ? REFRESH_ROTATION_RESERVE_BYTES
+        : 0;
+  if (refreshReserveBytes > 0) {
+    const existingRefreshIndex = result.findIndex(
+      ({ name, value }) => value.length > 0 && isSlot('Refresh', name),
     );
+    if (existingRefreshIndex === -1) {
+      result.push(placeholder(`${prefix}.Refresh.0`, refreshReserveBytes));
+    } else {
+      const existing = result[existingRefreshIndex] as {
+        name: string;
+        value: string;
+      };
+      if (
+        existing.name.length + 1 + existing.value.length <
+        refreshReserveBytes
+      ) {
+        result[existingRefreshIndex] = placeholder(
+          existing.name,
+          refreshReserveBytes,
+        );
+      }
+    }
+  }
+  if (reserve.transaction) {
+    const txName = reserve.transaction.name;
+    const hasTransaction = result.some(
+      ({ name, value }) =>
+        value.length > 0 && (name === txName || name.startsWith(`${txName}.`)),
+    );
+    if (!hasTransaction) {
+      const txSlotName = `${txName}.0`;
+      const txBytes = Math.max(
+        reserve.transaction.bytes ?? LOGIN_TRANSACTION_RESERVE_BYTES,
+        txSlotName.length + 1 + 740,
+      );
+      result.push(placeholder(txSlotName, txBytes));
+    }
   }
   return result;
 }
