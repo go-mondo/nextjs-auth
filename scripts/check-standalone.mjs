@@ -1,10 +1,10 @@
 // Run from a clean consumer of the packed SDK to verify its published exports.
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
-import { createAuthHandler } from '@go-mondo/nextjs-auth/server';
+import { createAuthHandler } from '@go-mondo/auth-js/server';
 
 const require = createRequire(import.meta.url);
-const sdk = createRequire(require.resolve('@go-mondo/nextjs-auth/server'));
+const sdk = createRequire(require.resolve('@go-mondo/auth-js/server'));
 for (const peer of ['next', 'react', '@tanstack/react-query']) {
   assert.throws(() => sdk.resolve(peer), { code: 'MODULE_NOT_FOUND' });
 }
@@ -19,7 +19,7 @@ globalThis.fetch = async (url) => {
   });
 };
 
-const commonjs = require('@go-mondo/nextjs-auth/server');
+const commonjs = require('@go-mondo/auth-js/server');
 for (const create of [createAuthHandler, commonjs.createAuthHandler]) {
   const origin = 'https://app.example.test';
   const handle = create({

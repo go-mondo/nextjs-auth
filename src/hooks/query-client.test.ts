@@ -1,3 +1,5 @@
+import { createRequire } from 'node:module';
+import { Readable } from 'node:stream';
 import {
   dehydrate,
   hydrate,
@@ -18,6 +20,9 @@ const harness = vi.hoisted(() => ({
 }));
 
 vi.mock('react', () => ({
+  useCallback: (fn: unknown) => fn,
+  useRef: (current: unknown) => ({ current }),
+  useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
   useEffect: (effect: () => undefined | (() => void)) => {
     const cleanup = effect();
     if (typeof cleanup === 'function') {
@@ -30,6 +35,7 @@ vi.mock('@tanstack/react-query', async (load) => {
   const actual = await load<typeof import('@tanstack/react-query')>();
   return {
     ...actual,
+    useQueryErrorResetBoundary: () => ({ isReset: () => false }),
     useQueryClient: () => {
       if (!harness.queryClient) {
         throw new Error('Test QueryClient not initialized');
@@ -97,6 +103,387 @@ describe('real TanStack Query v5 integration for auth hooks', () => {
     accessToken: 'alice-a',
     expiresAt: Math.floor(Date.now() / 1000) + 600,
   };
+
+  it.each(['profile', 'token'] as const)(
+    'ignores a cancelled %s response even if body parsing finishes after the next refetch',
+    async (kind) => {
+      const caller = new AbortController();
+      const request = { signal: caller.signal };
+      useUserProfile({ initialData: alice, enabled: false, request });
+      const profile = observerForLastHook();
+      useAccessToken({ initialData: aliceToken, enabled: false, request });
+      const observer = kind === 'profile' ? profile : observerForLastHook();
+      const stop = observer.subscribe(() => {});
+      const events = vi.fn();
+      const off = subscribeAuthStateChange(events);
+      let release!: (value: unknown) => void;
+      const body = new Promise((resolve) => {
+        release = resolve;
+      });
+      const json = vi.fn(() => body);
+      const fresh =
+        kind === 'profile'
+          ? { ...alice, name: 'new' }
+          : { ...aliceToken, accessToken: 'new' };
+      const fetch = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: kind === 'profile',
+          status: kind === 'profile' ? 200 : 401,
+          json,
+        })
+        .mockResolvedValueOnce(Response.json(fresh));
+      vi.stubGlobal('fetch', fetch);
+      try {
+        const first = observer.refetch();
+        await vi.waitFor(() => expect(json).toHaveBeenCalled());
+        await observer.refetch();
+        const signal = fetch.mock.calls[0]?.[1]?.signal;
+        release(
+          kind === 'profile'
+            ? { user: { sub: 'bob' } }
+            : { error: 'ERR_MISSING_SESSION' },
+        );
+        await first;
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        expect(observer.getCurrentResult().data).toEqual(fresh);
+        expect(events).not.toHaveBeenCalled();
+        expect(signal.aborted).toBe(true);
+        expect(caller.signal.aborted).toBe(false);
+      } finally {
+        off();
+        stop();
+      }
+    },
+  );
+
+  it.each(['profile', 'token'] as const)(
+    'honors caller cancellation before a late %s response can invalidate the session',
+    async (kind) => {
+      const caller = new AbortController();
+      const request = { signal: caller.signal };
+      useUserProfile({ initialData: alice, enabled: false, request });
+      const profile = observerForLastHook();
+      useAccessToken({ initialData: aliceToken, enabled: false, request });
+      const observer = kind === 'profile' ? profile : observerForLastHook();
+      const stop = observer.subscribe(() => {});
+      const events = vi.fn();
+      const off = subscribeAuthStateChange(events);
+      const fetch = vi.fn(async () =>
+        Response.json({ error: 'ERR_MISSING_SESSION' }, { status: 401 }),
+      );
+      vi.stubGlobal('fetch', fetch);
+      try {
+        const first = observer.refetch();
+        caller.abort();
+        const result = await first;
+        expect(events).not.toHaveBeenCalled();
+        expect(result.error).toBe(caller.signal.reason);
+        expect(result.data).toEqual(kind === 'profile' ? alice : aliceToken);
+      } finally {
+        off();
+        stop();
+      }
+    },
+  );
+
+  it.each(['logout', 'clear', 'identity-change'] as const)(
+    'ignores stale profile hydration before identity tracking on first mount after %s',
+    async (reason) => {
+      notifyAuthStateChange(
+        reason,
+        reason === 'identity-change' ? 'bob' : null,
+        undefined,
+        { pending: false, sessionMissing: true },
+      );
+      const key = ['late-profile'];
+      const bob = { sub: 'bob', tnt: 'b' };
+      const fresh = { ...aliceToken, accessToken: 'bob' };
+      useUserProfile({ queryKey: key, enabled: false });
+      const profile = observerForLastHook();
+      useAccessToken({ enabled: false });
+      const token = observerForLastHook();
+      const stopProfile = profile.subscribe(() => {});
+      const stopToken = token.subscribe(() => {});
+      const server = new QueryClient();
+      const listener = vi.fn();
+      const off = subscribeAuthStateChange(listener);
+      let resolve!: (response: Response) => void;
+      const promise = new Promise<Response>((done) => {
+        resolve = done;
+      });
+      let signal: AbortSignal | undefined;
+      try {
+        vi.stubGlobal(
+          'fetch',
+          vi
+            .fn()
+            .mockResolvedValueOnce(Response.json({ user: bob }))
+            .mockResolvedValueOnce(Response.json(fresh))
+            .mockImplementationOnce((_url, init) => {
+              signal = init.signal;
+              return promise;
+            }),
+        );
+        await profile.refetch();
+        await token.refetch();
+        const pending = profile.refetch();
+        server.setQueryData(key, alice, { updatedAt: Date.now() + 1000 });
+        hydrate(queryClient, dehydrate(server));
+        const updated = { ...bob, name: 'Updated' };
+        resolve(Response.json({ user: updated }));
+        await pending;
+        expect(listener).not.toHaveBeenCalled();
+        expect(signal?.aborted).toBe(false);
+        expect(profile.getCurrentResult().data).toEqual(updated);
+        expect(token.getCurrentResult().data).toEqual(fresh);
+      } finally {
+        off();
+        stopProfile();
+        stopToken();
+        server.clear();
+      }
+    },
+  );
+
+  it.each(['logout', 'clear', 'identity-change'] as const)(
+    'suppresses an imperative profile when a switch listener triggers %s',
+    async (reason) => {
+      vi.stubGlobal(
+        'fetch',
+        vi
+          .fn()
+          .mockResolvedValueOnce(Response.json({ user: alice }))
+          .mockResolvedValueOnce(Response.json({ user: { sub: 'bob' } })),
+      );
+      expect(await fetchUserProfile()).toEqual(alice);
+      const off = subscribeAuthStateChange((event) => {
+        if (event.subject === 'bob')
+          notifyAuthStateChange(
+            reason,
+            reason === 'identity-change' ? 'carol' : null,
+          );
+      });
+      try {
+        expect(await fetchUserProfile()).toBeUndefined();
+      } finally {
+        off();
+      }
+    },
+  );
+
+  it.each(['fetch', 'hydrate', 'setQueryData'] as const)(
+    'clears tokens before observers see a tenant switch from %s, including projected roles',
+    async (source) => {
+      const queryKey = ['profile'];
+      const tokenKey = ['token'];
+      const incoming = { ...alice, tnt: 'b', role: 'member' };
+      useUserProfile({
+        queryKey,
+        initialData: { ...alice, role: 'admin' },
+        enabled: false,
+        select: (user) => user && { id: user.sub, role: user.role },
+        structuralSharing: (previous, next) => previous ?? next,
+      });
+      const profile = observerForLastHook();
+      useAccessToken({
+        queryKey: tokenKey,
+        initialData: aliceToken,
+        enabled: false,
+      });
+      const token = observerForLastHook();
+      const stopToken = token.subscribe(() => {});
+      const reads: unknown[] = [];
+      const stop = profile.subscribe(({ data }) => {
+        if ((data as { role?: string } | undefined)?.role === 'member')
+          reads.push(token.getCurrentResult().data);
+      });
+      const cacheReads: unknown[] = [];
+      const off = queryClient.getQueryCache().subscribe(({ query }) => {
+        if (
+          query === profile.getCurrentQuery() &&
+          (query.state.data as typeof alice)?.tnt === 'b'
+        )
+          cacheReads.push(queryClient.getQueryData(tokenKey));
+      });
+      const server = new QueryClient();
+      try {
+        if (source === 'fetch') {
+          vi.stubGlobal('fetch', async () => Response.json({ user: incoming }));
+          await profile.refetch();
+        } else if (source === 'hydrate') {
+          server.setQueryData(queryKey, incoming, {
+            updatedAt: Date.now() + 1000,
+          });
+          hydrate(queryClient, dehydrate(server));
+        } else {
+          queryClient.setQueryData(queryKey, incoming);
+        }
+        expect(profile.getCurrentQuery().state.data).toEqual(incoming);
+        expect(profile.getCurrentResult().data).toEqual({
+          id: alice.sub,
+          role: 'member',
+        });
+        expect(cacheReads.length).toBeGreaterThan(0);
+        expect(cacheReads.every((value) => value === undefined)).toBe(true);
+        expect(reads.length).toBeGreaterThan(0);
+        expect(reads.every((value) => value === undefined)).toBe(true);
+      } finally {
+        off();
+        stop();
+        stopToken();
+        server.clear();
+      }
+    },
+  );
+
+  it.each(['fetch', 'hydrate'] as const)(
+    'honors logout when notified of a %s identity change',
+    async (source) => {
+      const queryKey = ['profile'];
+      useUserProfile({
+        queryKey,
+        enabled: false,
+        initialData: alice,
+        select: (user) => user?.sub,
+      });
+      const profile = observerForLastHook();
+      let cleared = false;
+      const stop = profile.subscribe(({ data }) => {
+        if (data === 'bob' && !cleared) {
+          cleared = true;
+          onLogoutFormSubmit();
+        }
+      });
+      const server = new QueryClient();
+      try {
+        const incoming = { sub: 'bob', tnt: 'b' };
+        if (source === 'fetch') {
+          vi.stubGlobal('fetch', async () => Response.json({ user: incoming }));
+          await profile.refetch();
+        } else {
+          server.setQueryData(queryKey, incoming, {
+            updatedAt: Date.now() + 1000,
+          });
+          hydrate(queryClient, dehydrate(server));
+        }
+        expect(cleared).toBe(true);
+        expect(profile.getCurrentResult().data).toBeUndefined();
+        expect(queryClient.getQueryData(queryKey)).toBeNull();
+      } finally {
+        stop();
+        server.clear();
+      }
+    },
+  );
+
+  it.each(['logout', 'identity-change', 'clear'] as const)(
+    'discards an already resolved production Flight stream after %s',
+    async (reason) => {
+      const queryKey = ['token'];
+      const server = new QueryClient();
+      let release!: (value: AccessTokenResult) => void;
+      const pending = server.prefetchQuery({
+        queryKey,
+        queryFn: () =>
+          new Promise<AccessTokenResult>((resolve) => {
+            release = resolve;
+          }),
+      });
+      const snapshot = dehydrate(server, { shouldDehydrateQuery: () => true });
+      release(aliceToken);
+      await pending;
+      // In production a fulfilled React Flight chunk invokes then synchronously.
+      // TanStack hydrates this path through setState, including fetchStatus.
+      const { createFromNodeStream } = createRequire(import.meta.url)(
+        'next/dist/compiled/react-server-dom-webpack/cjs/react-server-dom-webpack-client.node.production.js',
+      );
+      for (const entry of snapshot.queries) {
+        const chunk = JSON.stringify(await entry.promise);
+        const flight = await createFromNodeStream(
+          Readable.from([Buffer.from(`0:{"token":"$@1"}\n1:${chunk}\n`)]),
+          { moduleMap: {}, serverModuleMap: {}, moduleLoading: null },
+        );
+        await flight.token;
+        const fulfilled = vi.fn();
+        flight.token.then(fulfilled);
+        expect(fulfilled).toHaveBeenCalledWith(aliceToken);
+        entry.promise = flight.token;
+        entry.dehydratedAt = Date.now() + 1000;
+      }
+      useAccessToken({ queryKey, initialData: aliceToken, enabled: false });
+      const token = observerForLastHook();
+      const seen: unknown[] = [];
+      const stop = token.subscribe(({ data }) => seen.push(data));
+      try {
+        notifyAuthStateChange(
+          reason,
+          reason === 'identity-change' ? 'bob' : null,
+        );
+        hydrate(queryClient, snapshot);
+        expect(token.getCurrentResult().data).toBeUndefined();
+        expect(seen).not.toContainEqual(aliceToken);
+        expect(queryClient.getQueryData(queryKey)).toBeUndefined();
+      } finally {
+        stop();
+        server.clear();
+      }
+    },
+  );
+
+  it('clears other keys if an observer throws during logout and never publishes a successful empty token', () => {
+    useAccessToken({ initialData: aliceToken, enabled: false });
+    const token = observerForLastHook();
+    const states: unknown[] = [];
+    const stop = token.subscribe(({ status, data }) => {
+      states.push([status, data]);
+      throw new Error('broken subscriber');
+    });
+    useAccessToken({
+      queryKey: ['reports'],
+      initialData: aliceToken,
+      enabled: false,
+    });
+    const reports = observerForLastHook();
+    const stopReports = reports.subscribe(() => {});
+    try {
+      onLogoutFormSubmit();
+      expect(reports.getCurrentResult().data).toBeUndefined();
+      expect(token.getCurrentResult().data).toBeUndefined();
+      expect(states).toEqual([['pending', undefined]]);
+    } finally {
+      stopReports();
+      stop();
+    }
+  });
+
+  it('does not publish an empty profile or restore outgoing permissions during a tenant switch', async () => {
+    useUserProfile({
+      initialData: { ...alice, role: 'admin' },
+      enabled: false,
+      select: (user) => user && { id: user.sub, role: user.role },
+      structuralSharing: (old, next) => old ?? next,
+    });
+    const profile = observerForLastHook();
+    const seen: unknown[] = [];
+    const stop = profile.subscribe(({ data }) => {
+      seen.push(data);
+      if (!data) void queryClient.cancelQueries();
+    });
+    vi.stubGlobal('fetch', async () =>
+      Response.json({ user: { ...alice, tnt: 'b', role: 'member' } }),
+    );
+    try {
+      await profile.refetch();
+      expect(profile.getCurrentResult().data).toEqual({
+        id: alice.sub,
+        role: 'member',
+      });
+      expect(seen).not.toContain(undefined);
+    } finally {
+      stop();
+    }
+  });
 
   it.each(['identity-change', 'logout', 'clear'] as const)(
     'clears caches before earlier public listeners read tokens during %s',

@@ -1,18 +1,21 @@
-# @go-mondo/nextjs-auth
+# @go-mondo/auth-js
 
-Next.js authentication helpers for Mondo Identity.
+JavaScript and TypeScript authentication SDK for Mondo Identity.
 
-This package provides a small OAuth/OIDC auth layer for modern Next.js apps. It
-is centered around a single auth client that can mount auth routes, protect
-routes from `proxy.ts`, read the current session, and return or refresh access
-tokens.
+This package provides an OAuth/OIDC auth layer for standalone Fetch servers,
+Next.js apps, and React frontends. It ships a framework-agnostic Fetch handler
+(`@go-mondo/auth-js/server`), a Next.js auth client (`@go-mondo/auth-js/next`,
+also re-exported from `@go-mondo/auth-js` and `@go-mondo/auth-js/client`) that
+mounts auth routes, protects routes from `proxy.ts`, reads the current session,
+and returns or refreshes access tokens, plus browser hooks
+(`@go-mondo/auth-js/hooks`).
 
 ## Install
 
 The SDK requires Node.js 24 or later. CI tests Node.js 24 and 26.
 
 ```sh
-pnpm add @go-mondo/nextjs-auth
+pnpm add @go-mondo/auth-js
 ```
 
 ### Peer-version guidance
@@ -23,16 +26,16 @@ pnpm add @go-mondo/nextjs-auth
   dependencies in your application lockfile.
 - **React & TanStack Query**: Optional peer dependencies (`react >= 18`,
   `@tanstack/react-query >= 5`) required only when importing browser hooks from
-  `@go-mondo/nextjs-auth/hooks`.
+  `@go-mondo/auth-js/hooks`.
 
 ## Public Entry Points
 
-This package uses explicit subpath exports for supporting types. Import the
-auth client from `@go-mondo/nextjs-auth` or `@go-mondo/nextjs-auth/client`, and
-import supporting public types from `@go-mondo/nextjs-auth/config`,
-`@go-mondo/nextjs-auth/session`, `@go-mondo/nextjs-auth/oauth`, or
-`@go-mondo/nextjs-auth/errors`. Hooks are exported from
-`@go-mondo/nextjs-auth/hooks`.
+This package uses explicit subpath exports:
+
+- `@go-mondo/auth-js/server` — standalone Fetch auth route handler (`createAuthHandler`).
+- `@go-mondo/auth-js/next` (also `@go-mondo/auth-js` and `@go-mondo/auth-js/client`) — Next.js auth client (`createAuth`).
+- `@go-mondo/auth-js/hooks` — browser hooks, token provider, and cross-tab sync helpers.
+- `@go-mondo/auth-js/config`, `@go-mondo/auth-js/session`, `@go-mondo/auth-js/oauth`, `@go-mondo/auth-js/errors` — supporting public types and errors.
 
 ## Standalone server and React frontend
 
@@ -41,7 +44,7 @@ Node server. Set the environment values below on that server.
 Create the handler once and mount it on the five configured auth routes.
 
 ```ts
-import { createAuthHandler } from '@go-mondo/nextjs-auth/server';
+import { createAuthHandler } from '@go-mondo/auth-js/server';
 
 export const handle = createAuthHandler({
   authorization: { scope: 'openid profile email offline_access' },
@@ -74,7 +77,7 @@ entry point can be installed on its own. Browser routes default to the same-orig
 import {
   createAccessTokenProvider,
   redirectToLogin,
-} from '@go-mondo/nextjs-auth/hooks';
+} from '@go-mondo/auth-js/hooks';
 
 const tokens = createAccessTokenProvider({ route: '/auth/access-token' });
 export const login = () => redirectToLogin({ route: '/auth/login' });
@@ -141,7 +144,7 @@ Create one auth client and reuse it everywhere.
 
 ```ts
 // src/lib/auth.ts
-import { createAuth } from '@go-mondo/nextjs-auth';
+import { createAuth } from '@go-mondo/auth-js';
 
 export const auth = createAuth();
 ```
@@ -173,14 +176,14 @@ export const config = {
 
 Link users to login with a normal anchor. Logging out is a `POST`, from a form:
 a `GET` (a link or image on any site) is refused, so no other site can log a
-user out. Attach `onLogoutFormSubmit` (from `@go-mondo/nextjs-auth/hooks`) on
+user out. Attach `onLogoutFormSubmit` (from `@go-mondo/auth-js/hooks`) on
 client-rendered logout forms so other open tabs clear cached tokens and profiles
 immediately before the browser follows the `303` redirect.
 
 ```tsx
 'use client';
 
-import { onLogoutFormSubmit } from '@go-mondo/nextjs-auth/hooks';
+import { onLogoutFormSubmit } from '@go-mondo/auth-js/hooks';
 
 export function AuthLinks() {
   return (
@@ -341,7 +344,7 @@ export function Providers({ children }: { children: ReactNode }) {
 ```tsx
 'use client';
 
-import { useUserProfile } from '@go-mondo/nextjs-auth/hooks';
+import { useUserProfile } from '@go-mondo/auth-js/hooks';
 
 type MondoClaims = {
   roles?: string[];
@@ -435,18 +438,33 @@ preloads until the page reloads. A server request started under the previous
 login can finish later and carry a newer timestamp. Enabled hooks fetch
 fresh data when needed. Disabled hooks can use `refetch()`.
 
-Both hooks ignore `placeholderData`, including `keepPreviousData`, so a
-pending query cannot display a profile or token from another account.
-Clearing credentials and replacing profiles across accounts or tenants
-bypass custom `structuralSharing` functions, and
-`resetQueries()` after logout keeps the previous credentials cleared.
+Both hooks honor cancellation from TanStack Query and from `request.signal`.
+They ignore `placeholderData`, including `keepPreviousData`, so a pending
+query cannot display a profile or token from another account.
+On an account or tenant switch, the SDK clears cached tokens before notifying
+profile observers. It also rejects late server streams from earlier sessions
+before they can trigger an account switch. If a listener signs out or
+switches accounts during a profile update, `fetchUserProfile()` returns
+`undefined` for the superseded request.
+
+When signed out, `useUserProfile` passes `undefined` to `select`, so
+`select: (user) => user?.name ?? 'Guest'` still returns `'Guest'`.
+`useAccessToken` only calls `select` when it has a token. If a selector
+throws, the hook and its `refetch()` result report the error with
+`data: undefined` so the previous account's data stays hidden. Both hooks
+preserve selector memoization across renders. Session changes trigger a
+fresh read even when `notifyOnChangeProps` excludes `data`.
+
+Clearing credentials and replacing profiles across accounts or tenants bypass
+custom `structuralSharing` functions, and `resetQueries()` after logout keeps
+the previous credentials cleared.
 Each tab clears its caches on every terminal failure and deduplicates public
 logout notifications locally.
 
 ```tsx
 'use client';
 
-import { useAccessToken } from '@go-mondo/nextjs-auth/hooks';
+import { useAccessToken } from '@go-mondo/auth-js/hooks';
 
 export function ReportsClient() {
   const { data: token } = useAccessToken({
@@ -470,7 +488,7 @@ headers:
 
 ```ts
 // src/lib/api.ts
-import { createAccessTokenProvider } from '@go-mondo/nextjs-auth/hooks';
+import { createAccessTokenProvider } from '@go-mondo/auth-js/hooks';
 
 const API_ORIGIN = 'https://api.example.com';
 
@@ -539,7 +557,7 @@ and the app runs on several instances, avoid requesting tokens for several
 resources at the same time.
 
 ```ts
-import { createAccessTokenProvider } from '@go-mondo/nextjs-auth/hooks';
+import { createAccessTokenProvider } from '@go-mondo/auth-js/hooks';
 
 const tokens = createAccessTokenProvider();
 
@@ -574,7 +592,7 @@ import {
   FetchAccessTokenError,
   fetchAccessToken,
   redirectToLogin,
-} from '@go-mondo/nextjs-auth/hooks';
+} from '@go-mondo/auth-js/hooks';
 
 const API_ORIGIN = 'https://api.example.com';
 
@@ -623,7 +641,7 @@ variables.
 
 ```ts
 // src/lib/auth.ts
-import { createAuth } from '@go-mondo/nextjs-auth';
+import { createAuth } from '@go-mondo/auth-js';
 
 export const auth = createAuth({
   baseURL: 'https://app.example.com',
@@ -663,7 +681,7 @@ all draw from the same source of truth.
 Pass your app-specific claims to `createAuth` to type `session.user`.
 
 ```ts
-import { createAuth } from '@go-mondo/nextjs-auth';
+import { createAuth } from '@go-mondo/auth-js';
 
 type MondoClaims = {
   roles?: string[];
@@ -807,7 +825,7 @@ expiration times.
 
 ### How role changes, account disablement, and revocation take effect
 
-Because `@go-mondo/nextjs-auth` uses stateless sealed cookies:
+Because `@go-mondo/auth-js` uses stateless sealed cookies:
 
 - **ID token claims (`session.user`)** are captured at login and remain valid
   in the cookie until the user signs in again, logs out, or the session hits
@@ -824,46 +842,51 @@ Because `@go-mondo/nextjs-auth` uses stateless sealed cookies:
 
 ## Upgrading from 2.x (Security Hardening Migration Notes)
 
-If you are upgrading from `2.0.x`, review these changed defaults and behaviors:
+If you are upgrading from `@go-mondo/nextjs-auth@2.0.x`, review these changed defaults and behaviors:
 
-1. **Safe `/auth/session` default**: `/auth/session` now returns only
+1. **Package rename (`@go-mondo/nextjs-auth` → `@go-mondo/auth-js`)**: Replace
+   `@go-mondo/nextjs-auth` with `@go-mondo/auth-js` in `package.json` and import
+   paths. All existing subpaths (`.`, `./client`, `./server`, `./hooks`,
+   `./config`, `./session`, `./oauth`, `./errors`) continue to work, and
+   `./next` is now available as an explicit alias for the Next.js adapter.
+2. **Safe `/auth/session` default**: `/auth/session` now returns only
    `{ user, issuedAt, updatedAt, expiresAt }` across both Next.js and
    standalone adapters (no `authorization` or `authentication` tokens). Server
    code that needs tokens should call `auth.getSession()` or
    `auth.getAccessToken()` on the server.
-2. **Exact/segment `publicPaths` matching**: `'/'` now matches only the home
+3. **Exact/segment `publicPaths` matching**: `'/'` now matches only the home
    page, and string paths like `'/pricing'` match only `'/pricing'` and
    `'/pricing/...'` (not `'/pricing-admin'`).
-3. **Login redirects and unsafe methods**: `auth.proxy()` now responds with
+4. **Login redirects and unsafe methods**: `auth.proxy()` now responds with
    `303 See Other` for unauthenticated `GET`/`HEAD` requests and
    `401 Unauthorized` for unauthenticated unsafe methods (`POST`, `PUT`,
    `PATCH`, `DELETE`). `/auth/login` accepts `GET` only and redirects with
    `303`.
-4. **Bounded session lifetimes**: `session.absoluteDuration` now defaults to
+5. **Bounded session lifetimes**: `session.absoluteDuration` now defaults to
    7 days (`604800`s) and can no longer be disabled with `false`.
-5. **Bound session cookies**: Existing 2.0.x unbound session cookies are
+6. **Bound session cookies**: Existing 2.0.x unbound session cookies are
    rejected after upgrade; users will seamlessly sign in again to obtain bound
    cookies. Check the [cookie budgets](#session-cookies) with representative
    provider tokens before upgrading. The base session limit drops from 12 KiB
    to 7 KiB, and refreshable sessions must also fit the rotation limit.
-6. **Trusted hosts for previews and multi-host deployments**: Requests to
+7. **Trusted hosts for previews and multi-host deployments**: Requests to
    `/auth/login`, `/auth/callback`, and `/auth/logout` must match `baseURL` or
    configured `trustedHosts` (`MONDO_TRUSTED_HOSTS`). Add preview domains such
    as `*.vercel.app` explicitly.
-7. **Isolated provider extension fields**: Non-standard token endpoint fields
+8. **Isolated provider extension fields**: Non-standard token endpoint fields
    are now placed under `session.extensions` instead of being assigned onto the
    top-level `Session` instance.
-8. **Strict `/auth/access-token` policy and JSON validation**: `POST` requests
+9. **Strict `/auth/access-token` policy and JSON validation**: `POST` requests
    require same-origin headers and `Content-Type: application/json`, static
    `resource`/`scopes` can no longer be escalated by the browser without
    `allowedResources`/`allowedScopes`, and empty `transform` results fail
    closed with `403`.
-9. **Multi-worker refresh rotation note**: In-process refresh-grant queueing
-   coordinates concurrent refreshes within a single worker instance. In
-   multi-worker deployments with strict single-use rotating refresh tokens,
-   avoid firing parallel uncoordinated browser refreshes for multiple resources
-   at the exact same instant, or handle `401` (`ERR_INVALID_REFRESH_TOKEN`) by
-   re-authenticating.
+10. **Multi-worker refresh rotation note**: In-process refresh-grant queueing
+    coordinates concurrent refreshes within a single worker instance. In
+    multi-worker deployments with strict single-use rotating refresh tokens,
+    avoid firing parallel uncoordinated browser refreshes for multiple resources
+    at the exact same instant, or handle `401` (`ERR_INVALID_REFRESH_TOKEN`) by
+    re-authenticating.
 
 ## Development
 

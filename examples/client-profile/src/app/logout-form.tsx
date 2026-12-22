@@ -1,6 +1,6 @@
 'use client';
 
-import { onLogoutFormSubmit } from '@go-mondo/nextjs-auth/hooks';
+import { onLogoutFormSubmit } from '@go-mondo/auth-js/hooks';
 
 export function LogoutForm() {
   return (

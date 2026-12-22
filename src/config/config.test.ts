@@ -292,7 +292,7 @@ describe('getConfig', () => {
   it('throws a readable error when required configuration is missing', () => {
     expect(() => getConfig({ clientId: 'client-id' })).toThrow(ConfigError);
     expect(() => getConfig({ clientId: 'client-id' })).toThrow(
-      'Invalid @go-mondo/nextjs-auth configuration',
+      'Invalid @go-mondo/auth-js configuration',
     );
 
     try {
@@ -431,7 +431,7 @@ describe('getConfig', () => {
 
   it('describes the schema for generated docs and debugging', () => {
     expect(schema.description).toBe(
-      'Validated configuration for @go-mondo/nextjs-auth.',
+      'Validated configuration for @go-mondo/auth-js.',
     );
     expect(schema.shape.authorization.description).toContain(
       'Authorization URL parameters',

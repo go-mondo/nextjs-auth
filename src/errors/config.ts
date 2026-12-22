@@ -32,7 +32,7 @@ export class ConfigError extends AuthError {
   constructor(issues: readonly ConfigIssue[]) {
     super({
       code: ConfigError.code,
-      message: `Invalid @go-mondo/nextjs-auth configuration:\n${formatIssues(
+      message: `Invalid @go-mondo/auth-js configuration:\n${formatIssues(
         issues,
       )}`,
       name: 'ConfigError',

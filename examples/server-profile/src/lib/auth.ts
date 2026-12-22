@@ -1,4 +1,4 @@
-import { createAuth } from '@go-mondo/nextjs-auth';
+import { createAuth } from '@go-mondo/auth-js';
 
 type ExampleClaims = {
   roles?: string[];

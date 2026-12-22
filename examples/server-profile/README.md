@@ -9,7 +9,7 @@ the browser `/auth/access-token` route since tokens are only used server-side.
 cp .env.example .env.local
 # Generate an independent 32+ byte secret for this environment:
 openssl rand -hex 32
-pnpm --filter @go-mondo/nextjs-auth-example-server-profile dev
+pnpm --filter @go-mondo/auth-js-example-server-profile dev
 ```
 
 Fill in `.env.local` with your generated `MONDO_SECRET` and your Mondo Identity

@@ -517,6 +517,6 @@ const Schema = z
       })
       .describe('Short-lived state used to verify authorization callbacks.'),
   })
-  .describe('Validated configuration for @go-mondo/nextjs-auth.');
+  .describe('Validated configuration for @go-mondo/auth-js.');
 
 export default Schema;

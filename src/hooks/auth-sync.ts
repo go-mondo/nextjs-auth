@@ -53,6 +53,7 @@ type LogoutPendingState = {
 
 const listeners = new Set<AuthStateChangeListener>();
 const cacheListeners = new Set<AuthStateChangeListener>();
+const generationListeners = new Set<AuthStateChangeListener>();
 const seenNonces = new Set<string>();
 let channel: BroadcastChannel | undefined;
 let storageListener: ((event: StorageEvent) => void) | undefined;
@@ -84,6 +85,16 @@ function settleExpiredLogoutPending(): void {
 export function getAuthGeneration(): number {
   settleExpiredLogoutPending();
   return authGeneration;
+}
+
+export function isCurrentAuthGeneration(generation: number): boolean {
+  return generation === getAuthGeneration();
+}
+
+// React must re-read the cache even when another observer interrupted
+// TanStack's notification loop or the consumer filters data notifications.
+export function subscribeAuthGeneration(notify: () => void): () => void {
+  return subscribe(generationListeners, notify);
 }
 
 /**
@@ -146,7 +157,11 @@ function subscribe(
 
   return () => {
     targets.delete(listener);
-    if (listeners.size === 0 && cacheListeners.size === 0) {
+    if (
+      listeners.size === 0 &&
+      cacheListeners.size === 0 &&
+      generationListeners.size === 0
+    ) {
       detachCrossTabListeners();
     }
   };
@@ -181,7 +196,7 @@ function publishAuthStateChange(
     sessionMissing?: boolean;
     commitProfile?: () => void;
   },
-): void {
+): number {
   settleExpiredLogoutPending();
   const outgoing = cachedIdentity() ?? lastIdentity;
   authGeneration += 1;
@@ -227,15 +242,19 @@ function publishAuthStateChange(
     timestamp: Date.now(),
   };
 
-  // The new generation is visible to reentrant reads. Commit the profile
-  // before listeners can cancel its query. A failing observer must never
-  // prevent invalidation of the remaining caches or other tabs.
+  const generation = authGeneration;
   try {
-    options?.commitProfile?.();
+    emitLocal(
+      source ? { ...wireEvent, source } : wireEvent,
+      false,
+      options?.commitProfile,
+    );
   } finally {
-    emitLocal(source ? { ...wireEvent, source } : wireEvent);
-    broadcast(wireEvent, options);
+    if (authGeneration === generation) broadcast(wireEvent, options);
   }
+  // Return the generation this transition owns, even if a listener has
+  // already superseded it by the time we return.
+  return generation;
 }
 
 function broadcast(
@@ -359,8 +378,10 @@ function repeatTerminalFailure(
     subject: null,
     timestamp: Date.now(),
   } as const;
+  const generation = authGeneration;
   emitLocal({ ...event, source }, true);
-  broadcast(event, { pending: false, sessionMissing });
+  if (generation === authGeneration)
+    broadcast(event, { pending: false, sessionMissing });
 }
 
 /**
@@ -427,7 +448,7 @@ function switchIdentity(
   lastIdentity = identity;
   // Keep the wire format unchanged. Peers clear credentials and learn their
   // new tenant from their own session endpoint.
-  publishAuthStateChange('identity-change', identity.subject, source, {
+  return publishAuthStateChange('identity-change', identity.subject, source, {
     commitProfile,
   });
 }
@@ -438,18 +459,19 @@ export function rememberCachedIdentity(
   identity: ProfileIdentity,
   source?: AuthStateChangeSource,
   commitProfile?: () => void,
-): void {
+): boolean {
   const generation = getAuthGeneration();
   const previous = cachedIdentity() ?? lastIdentity;
   if (previous && identitiesDiffer(previous, identity)) {
-    if (source && !isLogoutPending())
-      switchIdentity(identity, source, commitProfile);
-    return;
+    if (!source || isLogoutPending()) return false;
+    switchIdentity(identity, source, commitProfile);
+    return true;
   }
   cachedProfile = {
     identity: identity.tenant ? identity : (previous ?? identity),
     generation,
   };
+  return false;
 }
 
 /** Observe a confirmed profile, including tenant-only changes. */
@@ -458,7 +480,7 @@ export function trackUserIdentity(
   source?: AuthStateChangeSource,
   previous?: ProfileIdentity,
   commitProfile?: () => void,
-): void {
+): number {
   const cached = cachedIdentity();
   cachedProfile = undefined;
   if (!identity) {
@@ -467,23 +489,21 @@ export function trackUserIdentity(
     if (refreshFailureLatched || missingSessionLatched) {
       observedSignedOutSinceLatch = true;
     }
-    return;
+    return authGeneration;
   }
 
   if (
     (previous && identitiesDiffer(previous, identity)) ||
     (cached && identitiesDiffer(cached, identity))
   ) {
-    switchIdentity(identity, source, commitProfile);
-    return;
+    return switchIdentity(identity, source, commitProfile);
   }
 
   if (refreshFailureLatched || missingSessionLatched) {
     if (observedSignedOutSinceLatch) {
       resetTerminalFailures();
     } else if (latchedIdentity && identitiesDiffer(latchedIdentity, identity)) {
-      switchIdentity(identity, source, commitProfile);
-      return;
+      return switchIdentity(identity, source, commitProfile);
     } else {
       // A good profile for the same login does not rearm token failures.
       latchedIdentity = identity.tenant
@@ -491,8 +511,7 @@ export function trackUserIdentity(
         : (latchedIdentity ?? identity);
     }
   } else if (lastIdentity && identitiesDiffer(lastIdentity, identity)) {
-    switchIdentity(identity, source, commitProfile);
-    return;
+    return switchIdentity(identity, source, commitProfile);
   }
 
   // A projection can omit tnt while a refresh failure is latched. Keep the
@@ -500,6 +519,7 @@ export function trackUserIdentity(
   lastIdentity = identity.tenant
     ? identity
     : (latchedIdentity ?? cached ?? lastIdentity ?? identity);
+  return authGeneration;
 }
 
 /**
@@ -528,18 +548,33 @@ function recordNonce(nonce: string): boolean {
   return true;
 }
 
-function emitLocal(event: AuthStateChangeEvent, cachesOnly = false): void {
-  // Snapshot both sets before invoking callbacks. Public listeners can read
-  // credentials immediately, regardless of their original subscription order.
-  const targets = cachesOnly
-    ? [...cacheListeners]
-    : [...cacheListeners, ...listeners];
-  for (const listener of targets) {
-    try {
-      listener(event);
-    } catch {
-      // Isolate individual listener failures so all caches still clear.
+// Invalidate across all clients before a profile write can synchronously
+// notify a QueryObserver. Public callbacks run after the new profile is safe
+// to cancel. A nested logout supersedes the remaining work for this event.
+function emitLocal(
+  event: AuthStateChangeEvent,
+  cachesOnly = false,
+  commitProfile?: () => void,
+): void {
+  const generation = authGeneration;
+  const callbacks = cachesOnly ? [] : [...listeners];
+  const notify = (targets: AuthStateChangeListener[]) => {
+    for (const listener of targets) {
+      if (generation !== authGeneration) return;
+      try {
+        listener(event);
+      } catch {
+        // Isolate individual listener failures so all caches still clear.
+      }
     }
+  };
+  notify([...cacheListeners]);
+  if (generation !== authGeneration) return;
+  try {
+    commitProfile?.();
+  } finally {
+    notify([...generationListeners]);
+    notify(callbacks);
   }
 }
 

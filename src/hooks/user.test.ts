@@ -14,6 +14,9 @@ const queryClientMock = vi.hoisted(() => ({
 const effectCleanups = vi.hoisted(() => [] as Array<() => void>);
 
 vi.mock('react', () => ({
+  useCallback: (fn: unknown) => fn,
+  useRef: (current: unknown) => ({ current }),
+  useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
   useEffect: (fn: () => undefined | (() => void)) => {
     const cleanup = fn();
     if (typeof cleanup === 'function') {
@@ -23,6 +26,7 @@ vi.mock('react', () => ({
 }));
 
 vi.mock('@tanstack/react-query', () => ({
+  useQueryErrorResetBoundary: () => ({ isReset: () => false }),
   useQuery: vi.fn((options: unknown) => options),
   useQueryClient: vi.fn(() => queryClientMock),
 }));

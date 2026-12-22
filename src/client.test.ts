@@ -24,7 +24,7 @@ describe('MondoAuthClient', () => {
 
     expect(() => auth.handleAuth()).not.toThrow();
     expect(() => auth.config).toThrow(
-      'Invalid @go-mondo/nextjs-auth configuration',
+      'Invalid @go-mondo/auth-js configuration',
     );
   });
 

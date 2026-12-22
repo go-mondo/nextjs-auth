@@ -5,13 +5,14 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { useEffect } from 'react';
+import { useCallback } from 'react';
 import { getPublicSessionRoute } from '../config/routes';
 import type { Claims, UserProfile } from '../session/types';
 import {
   type AuthStateChangeSource,
   clearLogoutPending,
   getAuthGeneration,
+  isCurrentAuthGeneration,
   isLogoutPendingForSubject,
   type ProfileIdentity,
   profileIdentity,
@@ -21,11 +22,11 @@ import {
   trackUserIdentity,
 } from './auth-sync';
 import {
-  authStructuralSharing,
+  authQueryRequest,
   differentCachedIdentity,
-  registerAuthQuery,
-  resolveQueryHash,
-  seedAuthQuery,
+  useAuthQuerySync,
+  useAuthResult,
+  useAuthSelectionOptions,
 } from './query-sync';
 
 /**
@@ -122,7 +123,8 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
       ...request,
     });
 
-    if (getAuthGeneration() !== startGeneration) {
+    request?.signal?.throwIfAborted();
+    if (!isCurrentAuthGeneration(startGeneration)) {
       return undefined;
     }
 
@@ -145,8 +147,8 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
     const profile = userProfileFromResponse<UserClaims>(
       (await response.json()) as UserProfileEndpointResponse<UserClaims>,
     );
-
-    if (getAuthGeneration() !== startGeneration) {
+    request?.signal?.throwIfAborted();
+    if (!isCurrentAuthGeneration(startGeneration)) {
       return undefined;
     }
 
@@ -158,18 +160,21 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
       return undefined;
     }
 
-    if (getAuthGeneration() !== startGeneration) {
+    if (!isCurrentAuthGeneration(startGeneration)) {
       return undefined;
     }
 
     if (profile) {
       clearLogoutPending();
-      trackUserIdentity(
+      const generation = trackUserIdentity(
         identity,
         source,
         (identity && differentCachedIdentity(identity)) ?? previous,
         () => commitProfile?.(profile),
       );
+      // Only the profile's own transition can authorize its return. A
+      // synchronous listener may have already logged out or switched again.
+      if (!isCurrentAuthGeneration(generation)) return undefined;
     } else {
       // Explicit signed-out JSON responses (e.g. `{ user: null }`) confirm no
       // session is active and clear cached tokens even before a profile loads.
@@ -215,29 +220,27 @@ export function useUserProfile<
     ] satisfies UseUserProfileQueryKey)) as TQueryKey;
 
   const queryClient = useQueryClient();
-  const queryHash = resolveQueryHash(queryClient, resolvedQueryKey, {
-    queryKeyHashFn: queryOptions.queryKeyHashFn,
-    queryHash: queryOptions.queryHash,
-  });
-  seedAuthQuery(queryClient, resolvedQueryKey, queryHash, queryOptions);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: queryHash tracks canonical TanStack Query identity for resolvedQueryKey
-  useEffect(() => {
-    return registerAuthQuery(
-      queryClient,
-      resolvedQueryKey,
-      'profile',
-      queryHash,
-    );
-  }, [queryClient, queryHash]);
-
-  return useQuery({
+  const { queryHash, structuralSharing } = useAuthQuerySync(
+    queryClient,
+    resolvedQueryKey,
+    'profile',
+    queryOptions,
+  );
+  const selectProfile = useCallback(
+    (profile: UserProfile<UserClaims> | null) =>
+      userSelect ? userSelect(profile ?? undefined) : (profile ?? undefined),
+    [userSelect],
+  );
+  const selection = useAuthSelectionOptions(
+    selectProfile,
+    queryOptions.notifyOnChangeProps ??
+      queryClient.defaultQueryOptions?.({ queryKey: resolvedQueryKey })
+        .notifyOnChangeProps,
+  );
+  const result = useQuery({
     queryKey: resolvedQueryKey,
     queryFn: async (context?: { signal?: AbortSignal }) => {
-      const mergedRequest =
-        context?.signal && !request?.signal
-          ? { ...request, signal: context.signal }
-          : request;
+      const mergedRequest = authQueryRequest(request, context?.signal);
       // Hydration and initialData can supply the outgoing profile without a
       // previous network fetch. Read the raw data before any user select().
       const query = queryClient.getQueryCache?.()?.get(queryHash);
@@ -248,21 +251,14 @@ export function useUserProfile<
         },
         { queryClient, queryHash },
         profileIdentity(query?.state.data),
-        // A manual write updates TanStack's cancellation snapshot too.
+        // A manual write also updates TanStack's cancellation snapshot.
         (incoming) => query?.setData(incoming, { manual: true }),
       );
       return profile ?? null;
     },
-    select: (data: UserProfile<UserClaims> | null) => {
-      const normalized = data ?? undefined;
-      return userSelect ? userSelect(normalized) : (normalized as TData);
-    },
     ...queryOptions,
-    structuralSharing: authStructuralSharing(
-      queryClient,
-      resolvedQueryKey,
-      queryOptions.structuralSharing,
-    ),
+    ...selection,
+    structuralSharing,
     initialData: undefined,
     placeholderData: undefined,
   } as unknown as UseQueryOptions<
@@ -271,6 +267,13 @@ export function useUserProfile<
     TData,
     TQueryKey
   >);
+  return useAuthResult(
+    result,
+    Boolean(userSelect),
+    queryClient,
+    queryHash,
+    queryOptions.throwOnError,
+  );
 }
 
 function userProfileFromResponse<UserClaims extends Claims>(

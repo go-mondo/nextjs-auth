@@ -1,7 +1,7 @@
 {
-  "name": "@go-mondo/nextjs-auth",
+  "name": "@go-mondo/auth-js",
   "version": "2.0.1",
-  "description": "Next.js authentication helpers for Mondo Identity.",
+  "description": "JavaScript and TypeScript authentication SDK for Mondo Identity.",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -14,12 +14,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/go-mondo/nextjs-auth.git"
+    "url": "git+https://github.com/go-mondo/auth-js.git"
   },
   "bugs": {
-    "url": "https://github.com/go-mondo/nextjs-auth/issues"
+    "url": "https://github.com/go-mondo/auth-js/issues"
   },
-  "homepage": "https://github.com/go-mondo/nextjs-auth#readme",
+  "homepage": "https://github.com/go-mondo/auth-js#readme",
   "publishConfig": {
     "access": "public"
   },
@@ -38,6 +38,16 @@
       }
     },
     "./client": {
+      "import": {
+        "types": "./dist/client.d.ts",
+        "default": "./dist/client.js"
+      },
+      "require": {
+        "types": "./dist/client.d.cts",
+        "default": "./dist/client.cjs"
+      }
+    },
+    "./next": {
       "import": {
         "types": "./dist/client.d.ts",
         "default": "./dist/client.js"
@@ -113,8 +123,8 @@
     "build": "tsup",
     "check": "pnpm run type-check && pnpm run build && pnpm run type-check:examples && pnpm run lint && pnpm run format:check && pnpm run test",
     "clean": "rimraf dist",
-    "dev:example:client": "pnpm --filter @go-mondo/nextjs-auth-example-client-profile dev",
-    "dev:example:server": "pnpm --filter @go-mondo/nextjs-auth-example-server-profile dev",
+    "dev:example:client": "pnpm --filter @go-mondo/auth-js-example-client-profile dev",
+    "dev:example:server": "pnpm --filter @go-mondo/auth-js-example-server-profile dev",
     "format": "biome format --write .",
     "format:check": "biome format .",
     "lint": "biome lint .",
@@ -125,7 +135,7 @@
     "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
     "type-check": "tsc --noEmit",
-    "type-check:examples": "pnpm --filter @go-mondo/nextjs-auth-example-server-profile type-check && pnpm --filter @go-mondo/nextjs-auth-example-client-profile type-check",
+    "type-check:examples": "pnpm --filter @go-mondo/auth-js-example-server-profile type-check && pnpm --filter @go-mondo/auth-js-example-client-profile type-check",
     "prepack": "pnpm run build"
   },
   "dependencies": {
@@ -146,9 +156,12 @@
     "@tanstack/react-query": "^5.108.9",
     "@types/node": "^24.19.5",
     "@types/react": "^19.3.4",
+    "@types/react-dom": "19.3.0",
     "@vitest/coverage-v8": "^5.1.2",
     "husky": "^9.1.7",
+    "jsdom": "30.1.3",
     "next": "^16.5.3",
+    "react-dom": "19.3.1",
     "rimraf": "^6.1.5",
     "tsup": "^9.0.0",
     "typescript": "^5.9.3",

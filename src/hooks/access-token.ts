@@ -5,7 +5,6 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query';
-import { useEffect } from 'react';
 import { getPublicAccessTokenRoute } from '../config/routes';
 import { FetchAccessTokenError } from '../errors/client';
 import type {
@@ -15,6 +14,7 @@ import type {
 import {
   type AuthStateChangeSource,
   getAuthGeneration,
+  isCurrentAuthGeneration,
   isLogoutPending,
   markTokenAcquired,
   notifySessionTerminated,
@@ -22,10 +22,10 @@ import {
   subscribeAuthStateChange,
 } from './auth-sync';
 import {
-  authStructuralSharing,
-  registerAuthQuery,
-  resolveQueryHash,
-  seedAuthQuery,
+  authQueryRequest,
+  useAuthQuerySync,
+  useAuthResult,
+  useAuthSelectionOptions,
 } from './query-sync';
 
 /**
@@ -164,14 +164,16 @@ async function fetchAccessTokenInternal(
       method: body ? 'POST' : request?.method,
     });
 
-    if (getAuthGeneration() !== startGeneration) {
+    request?.signal?.throwIfAborted();
+    if (!isCurrentAuthGeneration(startGeneration)) {
       throw createSupersededTokenError();
     }
 
     if (!response.ok) {
       const { status, rawError, message } =
         await getFetchAccessTokenErrorDetails(response);
-      if (getAuthGeneration() !== startGeneration) {
+      request?.signal?.throwIfAborted();
+      if (!isCurrentAuthGeneration(startGeneration)) {
         throw createSupersededTokenError();
       }
       if (isTerminalSessionFailure(status, rawError)) {
@@ -186,10 +188,11 @@ async function fetchAccessTokenInternal(
     }
 
     const token = (await response.json()) as AccessTokenResult;
+    request?.signal?.throwIfAborted();
     if (
       startedDuringLogout ||
       isLogoutPending() ||
-      getAuthGeneration() !== startGeneration
+      !isCurrentAuthGeneration(startGeneration)
     ) {
       throw createSupersededTokenError();
     }
@@ -253,7 +256,7 @@ export function createAccessTokenProvider(
         const isCurrentGeneration =
           globalGeneration === startGlobalGeneration &&
           (keyGenerations.get(key) ?? 0) === startKeyGeneration &&
-          getAuthGeneration() === startAuthGeneration &&
+          isCurrentAuthGeneration(startAuthGeneration) &&
           entries.get(key)?.promise === promise;
 
         if (isCurrentGeneration) {
@@ -262,10 +265,8 @@ export function createAccessTokenProvider(
         return token;
       },
       (error) => {
-        const isCurrentAuthGeneration =
-          getAuthGeneration() === startAuthGeneration;
         if (
-          isCurrentAuthGeneration &&
+          isCurrentAuthGeneration(startAuthGeneration) &&
           error instanceof FetchAccessTokenError &&
           isTerminalSessionFailure(error.status, error.rawError)
         ) {
@@ -368,29 +369,26 @@ export function useAccessToken<
     ] satisfies UseAccessTokenQueryKey)) as TQueryKey;
 
   const queryClient = useQueryClient();
-  const queryHash = resolveQueryHash(queryClient, resolvedQueryKey, {
-    queryKeyHashFn: queryOptions.queryKeyHashFn,
-    queryHash: queryOptions.queryHash,
+  const { queryHash, structuralSharing } = useAuthQuerySync(
+    queryClient,
+    resolvedQueryKey,
+    'access-token',
+    queryOptions,
+  );
+  const defaults = queryClient.defaultQueryOptions?.({
+    queryKey: resolvedQueryKey,
   });
-  seedAuthQuery(queryClient, resolvedQueryKey, queryHash, queryOptions);
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: queryHash tracks canonical TanStack Query identity for resolvedQueryKey
-  useEffect(() => {
-    return registerAuthQuery(
-      queryClient,
-      resolvedQueryKey,
-      'access-token',
-      queryHash,
-    );
-  }, [queryClient, queryHash]);
-
-  return useQuery({
+  const select =
+    queryOptions.select ??
+    (defaults?.select as UseAccessTokenOptions<TData, TQueryKey>['select']);
+  const selection = useAuthSelectionOptions(
+    select,
+    queryOptions.notifyOnChangeProps ?? defaults?.notifyOnChangeProps,
+  );
+  const result = useQuery({
     queryKey: resolvedQueryKey,
     queryFn: async (context?: { signal?: AbortSignal }) => {
-      const mergedRequest =
-        context?.signal && !request?.signal
-          ? { ...request, signal: context.signal }
-          : request;
+      const mergedRequest = authQueryRequest(request, context?.signal);
       return fetchAccessTokenInternal(
         {
           refresh,
@@ -404,14 +402,18 @@ export function useAccessToken<
       );
     },
     ...queryOptions,
-    structuralSharing: authStructuralSharing(
-      queryClient,
-      resolvedQueryKey,
-      queryOptions.structuralSharing,
-    ),
+    ...selection,
+    structuralSharing,
     initialData: undefined,
     placeholderData: undefined,
   } as UseQueryOptions<AccessTokenResult, Error, TData, TQueryKey>);
+  return useAuthResult(
+    result,
+    Boolean(select),
+    queryClient,
+    queryHash,
+    queryOptions.throwOnError,
+  );
 }
 
 function isTerminalSessionFailure(
