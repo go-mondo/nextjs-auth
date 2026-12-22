@@ -90,8 +90,18 @@ jobs:
           path: release-artifact/
 
       - name: Verify artifact digest and publish package
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           cd release-artifact
           sha256sum -c SHA256SUMS
           tarball="$(awk '{print $2}' SHA256SUMS)"
-          npm publish "$tarball" --provenance
+          if [ -n "$NPM_TOKEN" ]; then
+            npmrc="$(mktemp)"
+            trap 'rm -f "$npmrc"' EXIT
+            chmod 600 "$npmrc"
+            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$npmrc"
+            NPM_CONFIG_USERCONFIG="$npmrc" npm publish "$tarball" --provenance
+          else
+            npm publish "$tarball" --provenance
+          fi

@@ -14,12 +14,12 @@
   },
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/go-mondo/auth-js.git"
+    "url": "git+https://github.com/go-mondo/nextjs-auth.git"
   },
   "bugs": {
-    "url": "https://github.com/go-mondo/auth-js/issues"
+    "url": "https://github.com/go-mondo/nextjs-auth/issues"
   },
-  "homepage": "https://github.com/go-mondo/auth-js#readme",
+  "homepage": "https://github.com/go-mondo/nextjs-auth#readme",
   "publishConfig": {
     "access": "public"
   },

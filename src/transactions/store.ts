@@ -1,7 +1,7 @@
-import { createHash, timingSafeEqual } from 'node:crypto';
 import { type SerializeOptions, serialize } from 'cookie';
 import { sealData, unsealData } from 'iron-session';
 import type { Config } from '../config/types';
+import { readUint32BE, sha256, timingSafeEqualStrings } from '../crypto/hash';
 import {
   getSecretKeyring,
   type SecretKeyring,
@@ -205,29 +205,8 @@ export class TransactionStore {
    */
   async save(value: AuthVerification): Promise<void> {
     const now = epoch();
-
-    const entry: StoredTransaction = {
-      code_verifier: value.code_verifier,
-      nonce: value.nonce,
-      state: value.state,
-      ...(value.max_age !== undefined ? { max_age: value.max_age } : {}),
-      ...(value.return_to !== undefined ? { return_to: value.return_to } : {}),
-      ...(value.slots === undefined
-        ? { response_mode: value.response_mode }
-        : {
-            s: value.slots,
-            b: value.previousTag,
-            m:
-              value.response_mode === 'form_post'
-                ? 'p'
-                : value.response_mode === 'query'
-                  ? 'q'
-                  : undefined,
-          }),
-      expires_at: value.expires_at ?? now + this.ttl,
-      ms: Date.now(),
-      seq: ++saveSequence,
-    };
+    const createdAtMs = Date.now();
+    const sequence = ++saveSequence;
 
     const writeOptions: SerializeOptions = {
       ...this.cookieOptions,
@@ -235,76 +214,127 @@ export class TransactionStore {
       maxAge: this.ttl,
     };
 
-    const envelope: TransactionEnvelope = {
-      v: 1,
-      purpose: 'Transaction',
-      iss: this.issuer,
-      cid: this.clientId,
-      item: entry,
-    };
-
-    const sealed = await sealData(envelope, {
-      password: this.sealSecrets,
-      ttl: this.ttl,
-    });
-
     const existingSessionPairs = this.getExistingSessionCookies();
     const existingSessionBytes = cookiePairsHeaderBytes(existingSessionPairs);
     const dynamicHeadroom =
       AUTH_COOKIE_HEADER_LIMIT_BYTES -
       (existingSessionBytes > 0 ? existingSessionBytes + 2 : 0);
-    // Cap total transaction cookies by BOTH the static reserved transaction
-    // allowance (protecting against concurrent callbacks writing a new session
-    // that isn't visible in this request yet) AND remaining headroom alongside
-    // any existing session cookies.
+    // Cap total transaction cookies by BOTH the reserved transaction allowance
+    // AND remaining headroom alongside any existing session cookies.
     const effectiveTxBudget = Math.min(
       TRANSACTION_COOKIE_HEADER_LIMIT_BYTES,
       dynamicHeadroom,
     );
+    const dividedSlotBudget = Math.floor(
+      (effectiveTxBudget - (MAX_CONCURRENT_TRANSACTIONS - 1) * 2) /
+        MAX_CONCURRENT_TRANSACTIONS,
+    );
+    // Keep concurrent slots balanced when headroom allows, but when a large
+    // existing session leaves room for fewer than 3 full slots, allow a single
+    // login transaction up to effectiveTxBudget (older slots are evicted below).
     const perSlotBudget = Math.min(
       MAX_TRANSACTION_SLOT_BYTES,
-      Math.floor(
-        (effectiveTxBudget - (MAX_CONCURRENT_TRANSACTIONS - 1) * 2) /
-          MAX_CONCURRENT_TRANSACTIONS,
-      ),
+      dividedSlotBudget >= 900 ? dividedSlotBudget : effectiveTxBudget,
     );
 
-    // Validate against the physical slot name length before touching any cookie.
     const probeSlotName = this.slotCookieName(0);
-    const serializedBytes = serialize(
-      probeSlotName,
-      sealed,
-      writeOptions,
-    ).length;
-    if (serializedBytes > COOKIE_LIMIT_BYTES) {
-      throw Object.assign(
-        new Error(
-          `The login transaction cookie needs ${serializedBytes} bytes, more than the ${COOKIE_LIMIT_BYTES}-byte browser limit.`,
-        ),
-        { status: 400, statusCode: 400 },
-      );
+    const candidates = returnToCandidates(value.return_to);
+    let entry: StoredTransaction | undefined;
+    let sealed: string | undefined;
+    let lastBudgetError: Error | undefined;
+
+    for (const candidateReturnTo of candidates) {
+      const candidateEntry: StoredTransaction = {
+        code_verifier: value.code_verifier,
+        nonce: value.nonce,
+        state: value.state,
+        ...(value.max_age !== undefined ? { max_age: value.max_age } : {}),
+        ...(candidateReturnTo !== undefined
+          ? { return_to: candidateReturnTo }
+          : {}),
+        ...(value.slots === undefined
+          ? { response_mode: value.response_mode }
+          : {
+              s: value.slots,
+              b: value.previousTag,
+              m:
+                value.response_mode === 'form_post'
+                  ? 'p'
+                  : value.response_mode === 'query'
+                    ? 'q'
+                    : undefined,
+            }),
+        expires_at: value.expires_at ?? now + this.ttl,
+        ms: createdAtMs,
+        seq: sequence,
+      };
+
+      const envelope: TransactionEnvelope = {
+        v: 1,
+        purpose: 'Transaction',
+        iss: this.issuer,
+        cid: this.clientId,
+        item: candidateEntry,
+      };
+
+      const candidateSealed = await sealData(envelope, {
+        password: this.sealSecrets,
+        ttl: this.ttl,
+      });
+
+      const serializedBytes = serialize(
+        probeSlotName,
+        candidateSealed,
+        writeOptions,
+      ).length;
+      if (serializedBytes > COOKIE_LIMIT_BYTES) {
+        lastBudgetError = Object.assign(
+          new Error(
+            `The login transaction cookie needs ${serializedBytes} bytes, more than the ${COOKIE_LIMIT_BYTES}-byte browser limit.`,
+          ),
+          { status: 400, statusCode: 400 },
+        );
+        continue;
+      }
+
+      const newTxCookieBytes =
+        probeSlotName.length + 1 + candidateSealed.length;
+      if (perSlotBudget <= 0 || newTxCookieBytes > perSlotBudget) {
+        lastBudgetError = Object.assign(
+          new Error(
+            `The login transaction cookie needs ${newTxCookieBytes} bytes, more than the ${Math.max(0, perSlotBudget)}-byte concurrent login allowance.`,
+          ),
+          { status: 400, statusCode: 400 },
+        );
+        continue;
+      }
+
+      const minCombinedBytes = cookiePairsHeaderBytes([
+        ...existingSessionPairs,
+        { name: probeSlotName, value: candidateSealed },
+      ]);
+      if (minCombinedBytes > AUTH_COOKIE_HEADER_LIMIT_BYTES) {
+        lastBudgetError = Object.assign(
+          new Error(
+            `The login transaction cookie combined with existing session cookies needs ${minCombinedBytes} bytes of a request's Cookie header, more than ${AUTH_COOKIE_HEADER_LIMIT_BYTES}.`,
+          ),
+          { status: 400, statusCode: 400 },
+        );
+        continue;
+      }
+
+      entry = candidateEntry;
+      sealed = candidateSealed;
+      break;
     }
 
-    const newTxCookieBytes = probeSlotName.length + 1 + sealed.length;
-    if (perSlotBudget <= 0 || newTxCookieBytes > perSlotBudget) {
-      throw Object.assign(
-        new Error(
-          `The login transaction cookie needs ${newTxCookieBytes} bytes, more than the ${Math.max(0, perSlotBudget)}-byte concurrent login allowance.`,
-        ),
-        { status: 400, statusCode: 400 },
-      );
-    }
-
-    const minCombinedBytes = cookiePairsHeaderBytes([
-      ...existingSessionPairs,
-      { name: probeSlotName, value: sealed },
-    ]);
-    if (minCombinedBytes > AUTH_COOKIE_HEADER_LIMIT_BYTES) {
-      throw Object.assign(
-        new Error(
-          `The login transaction cookie combined with existing session cookies needs ${minCombinedBytes} bytes of a request's Cookie header, more than ${AUTH_COOKIE_HEADER_LIMIT_BYTES}.`,
-        ),
-        { status: 400, statusCode: 400 },
+    if (!entry || !sealed) {
+      throw (
+        lastBudgetError ??
+        Object.assign(
+          new Error('The login transaction cookie exceeds the allowed size.'),
+          { status: 400, statusCode: 400 },
+        )
       );
     }
 
@@ -405,7 +435,7 @@ export class TransactionStore {
     }
 
     const matches = active.filter((entry) =>
-      safeEqual(entry.item.state, state),
+      timingSafeEqualStrings(entry.item.state, state),
     );
     if (matches.length > 0) {
       for (const match of matches) {
@@ -605,9 +635,7 @@ export class TransactionStore {
 }
 
 function stateSlotBucket(state: string, bucketCount: number): number {
-  return (
-    createHash('sha256').update(state).digest().readUInt32BE(0) % bucketCount
-  );
+  return readUint32BE(sha256(state)) % bucketCount;
 }
 
 function compareTransactionAge(
@@ -641,13 +669,35 @@ function toAuthVerification(item: StoredTransaction): AuthVerification {
   };
 }
 
-function safeEqual(a: string, b: string): boolean {
-  const bufA = Buffer.from(a);
-  const bufB = Buffer.from(b);
-  if (bufA.length !== bufB.length) {
-    return false;
+function returnToCandidates(
+  returnTo: string | undefined,
+): Array<string | undefined> {
+  if (!returnTo) {
+    return [returnTo];
   }
-  return timingSafeEqual(bufA, bufB);
+
+  const candidates: Array<string | undefined> = [returnTo];
+  const pathOnly = stripQueryAndHash(returnTo);
+  if (pathOnly && pathOnly !== returnTo) {
+    candidates.push(pathOnly);
+  }
+  candidates.push(undefined);
+  return candidates;
+}
+
+function stripQueryAndHash(target: string): string | undefined {
+  const queryIndex = target.indexOf('?');
+  const hashIndex = target.indexOf('#');
+  const cutIndex =
+    queryIndex === -1
+      ? hashIndex
+      : hashIndex === -1
+        ? queryIndex
+        : Math.min(queryIndex, hashIndex);
+  if (cutIndex === -1) {
+    return target;
+  }
+  return target.slice(0, cutIndex) || '/';
 }
 
 function isKeyring(value: Secrets | SecretKeyring): value is SecretKeyring {

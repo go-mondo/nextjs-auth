@@ -166,8 +166,20 @@ export const accessTokenHandlerFactory =
         let token = await getAccessToken(resolvedOptions);
 
         if (explicitAllowedScopeSet) {
-          let returnedScopes = parseScopeList(token.scope);
-          let hasDisallowed = returnedScopes.some(
+          const resolveEffectiveScopes = (scope: string | undefined) => {
+            const parsed = parseScopeList(scope);
+            if (parsed.length > 0) {
+              return parsed;
+            }
+            // RFC 6749 §5.1 allows the IdP to omit `scope` when the granted
+            // scope matches what was requested.
+            return parseScopeList(
+              resolvedOptions.scopes ?? instance.config.authorization.scope,
+            );
+          };
+
+          let effectiveScopes = resolveEffectiveScopes(token.scope);
+          let hasDisallowed = effectiveScopes.some(
             (scope) => !explicitAllowedScopeSet.has(scope),
           );
           if (
@@ -179,16 +191,12 @@ export const accessTokenHandlerFactory =
               ...resolvedOptions,
               refresh: true,
             });
-            returnedScopes = parseScopeList(token.scope);
-            hasDisallowed = returnedScopes.some(
+            effectiveScopes = resolveEffectiveScopes(token.scope);
+            hasDisallowed = effectiveScopes.some(
               (scope) => !explicitAllowedScopeSet.has(scope),
             );
           }
-          if (
-            hasDisallowed ||
-            (resolvedOptions.scopes === undefined &&
-              returnedScopes.length === 0)
-          ) {
+          if (hasDisallowed || effectiveScopes.length === 0) {
             throw new AccessTokenError(
               AccessTokenErrorCode.INSUFFICIENT_SCOPE,
               'The access token includes scopes not permitted by this application.',

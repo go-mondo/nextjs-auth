@@ -389,18 +389,33 @@ describe('TransactionStore', () => {
       transaction: { state: `state-3-${'s'.repeat(43)}` },
     });
 
-    // A single transaction whose return_to exceeds the per-slot allowance fails cleanly with 400.
+    // A long return_to with query params degrades gracefully to pathname-only instead of failing login with 400.
     const singleJar = new MemoryCookieStore();
     const singleStore = transactionStoreFactory(createTestConfig(), singleJar);
+    await singleStore.save({
+      code_verifier: 'v'.repeat(64),
+      nonce: 'n'.repeat(64),
+      state: 'long-return-to-state',
+      return_to: `https://app.example.com/search?q=${'z'.repeat(1850)}`,
+    });
     await expect(
-      singleStore.save({
-        code_verifier: 'v'.repeat(64),
+      singleStore.consume('long-return-to-state'),
+    ).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { return_to: 'https://app.example.com/search' },
+    });
+
+    // A transaction that cannot fit even without return_to still fails cleanly with 400.
+    const hugeJar = new MemoryCookieStore();
+    const hugeStore = transactionStoreFactory(createTestConfig(), hugeJar);
+    await expect(
+      hugeStore.save({
+        code_verifier: 'v'.repeat(1850),
         nonce: 'n'.repeat(64),
         state: 's'.repeat(64),
-        return_to: `https://app.example.com/search?q=${'z'.repeat(1850)}`,
       }),
     ).rejects.toMatchObject({ status: 400 });
-    expect(singleJar.writes).toEqual([]);
+    expect(hugeJar.writes).toEqual([]);
   });
 
   it('rejects transactions bound to a different issuer or client', async () => {
@@ -473,14 +488,30 @@ describe('TransactionStore', () => {
     });
     expect(jar.get('__Host-Mondo.Session')?.value).toHaveLength(3370);
 
-    // A login exceeding the per-slot concurrent allowance is declined with 400 before redirecting.
+    // An oversized return_to query degrades gracefully to path-only while keeping Cookie header <= 14 KiB.
+    await store.save({
+      code_verifier: 'v'.repeat(43),
+      nonce: 'n'.repeat(43),
+      state: 'oversized-combined-state',
+      return_to: `https://app.example.com/search?filter=${'q'.repeat(1800)}`,
+    });
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
+    await expect(
+      store.consume('oversized-combined-state'),
+    ).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { return_to: 'https://app.example.com/search' },
+    });
+
+    // A non-return_to payload exceeding the slot budget still fails cleanly with 400 without writing.
     const writesBefore = jar.writes.length;
     await expect(
       store.save({
-        code_verifier: 'v'.repeat(43),
+        code_verifier: 'v'.repeat(1800),
         nonce: 'n'.repeat(43),
-        state: 'oversized-combined-state',
-        return_to: `https://app.example.com/search?filter=${'q'.repeat(1800)}`,
+        state: 'oversized-verifier-state',
       }),
     ).rejects.toMatchObject({ status: 400 });
     expect(jar.writes.length).toBe(writesBefore);
@@ -564,13 +595,12 @@ describe('TransactionStore', () => {
       ),
     );
 
-    // Oversized 1,200-char return_to is declined with 400 before redirecting.
+    // An oversized non-return_to payload is declined with 400 before redirecting.
     await expect(
       store1.save({
-        code_verifier: `verifier-big-${'v'.repeat(43)}`,
+        code_verifier: `verifier-big-${'v'.repeat(1200)}`,
         nonce: `nonce-big-${'n'.repeat(43)}`,
         state: 'concurrent-oversized-state',
-        return_to: `https://app.example.com/search?filter=${'x'.repeat(1200)}`,
       }),
     ).rejects.toMatchObject({ status: 400 });
     expect(res1.headers.getSetCookie()).toEqual([]);
@@ -668,10 +698,9 @@ describe('TransactionStore', () => {
 
     await expect(
       storeBig.save({
-        code_verifier: `v3-${'v'.repeat(43)}`,
+        code_verifier: `v3-${'v'.repeat(1200)}`,
         nonce: `n3-${'n'.repeat(43)}`,
         state: 'mixed-oversized-state',
-        return_to: `https://app.example.com/search?filter=${'c'.repeat(450)}`,
       }),
     ).rejects.toMatchObject({ status: 400 });
     expect(resBig.headers.getSetCookie()).toEqual([]);
@@ -871,7 +900,7 @@ describe('TransactionStore', () => {
       maxValidSession,
     );
 
-    // An oversized base session (> 7 KiB) is rejected before writing.
+    // An oversized base session (> 12 KiB) is rejected before writing.
     const oversizedSessionRes = new Response();
     const oversizedSessionStore = new HttpCookieStore(
       new Request('https://app.example.com/auth/callback', {
@@ -887,11 +916,11 @@ describe('TransactionStore', () => {
           updatedAt: now,
           expiresAt: now + 3600,
           authorization: {
-            accessToken: 'a'.repeat(3700),
+            accessToken: 'a'.repeat(5500),
             expiresAt: now + 600,
             refreshToken: 'r'.repeat(200),
           },
-          authentication: { idToken: 'i'.repeat(3700) },
+          authentication: { idToken: 'i'.repeat(5500) },
         }),
       ),
     ).rejects.toThrow(
@@ -978,6 +1007,39 @@ describe('TransactionStore', () => {
     await expect(store.consume('dup-state')).resolves.toEqual({
       status: 'missing',
     });
+  });
+
+  it('preserves 350-char return_to deep links verbatim and degrades huge path-only return_to cleanly to undefined', async () => {
+    const config = createTestConfig();
+    const jar = new MemoryCookieStore();
+    const store = transactionStoreFactory(config, jar);
+
+    const deepLink = `https://app.example.com/reports?tab=overview&utm_source=email&filter=${'a'.repeat(280)}`;
+    expect(deepLink.length).toBeGreaterThan(340);
+
+    await store.save({
+      code_verifier: 'v'.repeat(43),
+      nonce: 'n'.repeat(43),
+      state: 'deep-link-state',
+      return_to: deepLink,
+    });
+    await expect(store.consume('deep-link-state')).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { return_to: deepLink },
+    });
+
+    // Huge path-only return_to without query params degrades cleanly to omitting return_to (redirects to /).
+    await store.save({
+      code_verifier: 'v'.repeat(43),
+      nonce: 'n'.repeat(43),
+      state: 'huge-path-state',
+      return_to: `https://app.example.com/${'p'.repeat(2000)}`,
+    });
+    const consumed = await store.consume('huge-path-state');
+    expect(consumed.status).toBe('ok');
+    if (consumed.status === 'ok') {
+      expect(consumed.transaction.return_to).toBeUndefined();
+    }
   });
 });
 

@@ -34,8 +34,8 @@ import { redirectToErrorRoute } from './error-route';
 /** Maximum body size accepted for `form_post` OIDC callbacks (64 KB). */
 const MAX_CALLBACK_BODY_BYTES = 64 * 1024;
 
-/** Clock tolerance (in seconds) applied when validating `auth_time` against `max_age`. */
-const AUTH_TIME_CLOCK_TOLERANCE_SECONDS = 5;
+/** Clock tolerance (in seconds) matching openid-client's 30s default when validating `auth_time` against `max_age`. */
+const AUTH_TIME_CLOCK_TOLERANCE_SECONDS = 30;
 
 export interface CallbackOptions {
   /**

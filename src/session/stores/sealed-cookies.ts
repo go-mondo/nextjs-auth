@@ -26,12 +26,11 @@ export const AUTH_COOKIE_HEADER_LIMIT_BYTES = 14 * 1024;
 /**
  * The most bytes a base login's cookies (`Session`, `Authorization`,
  * `Authentication`, including any split pieces) may take in a request's
- * `Cookie` header. Statically partitioned inside
- * {@link AUTH_COOKIE_HEADER_LIMIT_BYTES} alongside the touch overlay, refresh
- * overlay, and pending login transactions so overlapping callback, touch,
- * refresh, and login responses can never combine past 14 KiB.
+ * `Cookie` header. Matches the 12 KiB base session limit from v2.x so larger
+ * OIDC token sets (such as 2 KB+ access and ID tokens) continue to succeed
+ * while remaining safely under {@link AUTH_COOKIE_HEADER_LIMIT_BYTES}.
  */
-export const SESSION_COOKIE_HEADER_LIMIT_BYTES = 7 * 1024;
+export const SESSION_COOKIE_HEADER_LIMIT_BYTES = 12 * 1024;
 
 /**
  * Fixed byte allowance reserved for the `sid`-bound `Touch` overlay cookie
@@ -40,21 +39,19 @@ export const SESSION_COOKIE_HEADER_LIMIT_BYTES = 7 * 1024;
 export const TOUCH_COOKIE_HEADER_LIMIT_BYTES = 448;
 
 /**
- * Fixed byte allowance reserved for the `sid`-bound `Refresh` overlay cookie
- * written by partial token refreshes (`updateAuthorization`).
+ * Maximum single-cookie byte allowance for the `sid`-bound `Refresh` overlay
+ * cookie written by partial token refreshes (`updateAuthorization`). Sized to
+ * cache typical JWT access tokens (up to ~2.4 KB) when combined cookie
+ * headroom allows, degrading to rotation-only storage when headroom is tight.
  */
-export const REFRESH_COOKIE_HEADER_LIMIT_BYTES = 1406;
+export const REFRESH_COOKIE_HEADER_LIMIT_BYTES = 3800;
 
 /**
- * Fixed combined byte allowance reserved for pending login transaction cookies
- * inside {@link AUTH_COOKIE_HEADER_LIMIT_BYTES}.
+ * Combined byte allowance for pending login transaction cookies inside
+ * {@link AUTH_COOKIE_HEADER_LIMIT_BYTES}. Dynamic headroom against existing
+ * session cookies further bounds active transactions on every save.
  */
-export const TRANSACTION_COOKIE_HEADER_LIMIT_BYTES =
-  AUTH_COOKIE_HEADER_LIMIT_BYTES -
-  SESSION_COOKIE_HEADER_LIMIT_BYTES -
-  // Two fixed slots per type plus the separators between cookie groups.
-  2 * (TOUCH_COOKIE_HEADER_LIMIT_BYTES + REFRESH_COOKIE_HEADER_LIMIT_BYTES) -
-  10;
+export const TRANSACTION_COOKIE_HEADER_LIMIT_BYTES = 4 * 1024;
 
 /** Include the previous per-login format for cleanup during upgrades. */
 export function sessionOverlays(cookies: CookieStore, prefix: string) {

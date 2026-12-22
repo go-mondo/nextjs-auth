@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID } from '../crypto/hash';
 import type { TokenEndpointResponse } from '../oauth/types';
 import type {
   Claims,

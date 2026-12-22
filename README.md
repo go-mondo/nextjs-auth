@@ -104,7 +104,7 @@ Common optional values:
 MONDO_AUDIENCE="https://api.example.com"
 MONDO_SCOPE="openid profile email offline_access"
 # Additional trusted hosts or wildcard preview domains for login/callback/logout:
-MONDO_TRUSTED_HOSTS="preview.example.com,*.vercel.app"
+MONDO_TRUSTED_HOSTS="preview.example.com,*.previews.example.com"
 
 NEXT_PUBLIC_LOGIN_ROUTE="/auth/login"
 NEXT_PUBLIC_SESSION_ROUTE="/auth/session"
@@ -790,24 +790,25 @@ default 16 KiB request header limit. This includes both slots for each type
 of session update.
 
 - **Base session (`Session` + `Authorization` + `Authentication`)**: up to
-  **7 KiB (7,168 bytes)** of the `Cookie` header. Larger sessions are refused
-  without modifying existing cookies.
-- **Refreshed authorization (`Refresh`)** uses up to **1,406 bytes per slot**,
-  including sealing overhead. If the full grant is too large, the caller still
-  receives the access token and the SDK persists the rotated refresh token.
-  The next call to `getAccessToken()` obtains a fresh grant when the access
-  token was too large to cache. An unchanged sign-in token remains available
-  after a resource grant. Login checks that the refresh token itself fits
-  before replacing an existing session. If a later rotation exceeds this limit
-  even on its own, the session update fails and the user may need to sign in again.
+  **12 KiB (12,288 bytes)** of the `Cookie` header (matching v2.x). Larger
+  sessions are refused without modifying existing cookies.
+- **Refreshed authorization (`Refresh`)** uses up to **3,800 bytes per slot**
+  (capped by the remaining 14 KiB combined headroom), including sealing
+  overhead—enough to cache typical JWT access tokens (up to ~2.4 KB) in full.
+  If the full grant does not fit, the caller still receives the access token
+  and the SDK persists the rotated refresh token. The next call to
+  `getAccessToken()` obtains a fresh grant when the access token was too large
+  to cache. An unchanged sign-in token remains available after a resource grant.
+  Login checks that the refresh token itself fits before replacing an existing
+  session. If a later rotation exceeds this limit even on its own, the session
+  update fails and the user may need to sign in again.
 - **Sliding expiry (`Touch`)** uses up to **448 bytes per slot**.
-- **Pending login transactions (`Verification.0`..`.2`)**: up to **3,450 bytes**
-  combined (**1,148 bytes** per slot, including sealing overhead and PKCE/nonce/
-  state claims — roughly ~250–300 characters of `returnTo` URL per slot with
-  default names). Because `auth.proxy()` forwards the full pathname and query
-  string as `returnTo` by default, apps with long search/filter query strings
-  should configure a shorter `returnTo` callback in `auth.proxy({ returnTo })`
-  (for example, stripping verbose query parameters or redirecting to a base path).
+- **Pending login transactions (`Verification.0`..`.2`)**: up to **4 KiB
+  (4,096 bytes)** combined (**1,364 bytes** per slot, including sealing overhead
+  and PKCE/nonce/state claims—roughly ~450 characters of `returnTo` URL per slot
+  with default names). When a longer `returnTo` URL exceeds the slot budget, the
+  SDK gracefully falls back to the pathname without query/fragment (or `/` if
+  the path alone is too long) instead of failing login.
 - **Stateless concurrent logins**: Sequential concurrent logins up to 3 occupy
   distinct physical slots cleanly. Simultaneous empty-jar starts hash `state`
   across the 3 slots without shared server state, so two simultaneous empty-jar
@@ -884,12 +885,12 @@ If you are upgrading from `@go-mondo/nextjs-auth@2.0.x`, review these changed de
 6. **Bound session cookies**: Existing 2.0.x unbound session cookies are
    rejected after upgrade; users will seamlessly sign in again to obtain bound
    cookies. Check the [cookie budgets](#session-cookies) with representative
-   provider tokens before upgrading. The base session limit drops from 12 KiB
-   to 7 KiB, and refreshable sessions must also fit the rotation limit.
+   provider tokens before upgrading; base sessions keep the 12 KiB limit from
+   2.x while combined auth cookies stay within 14 KiB.
 7. **Trusted hosts for previews and multi-host deployments**: Requests to
    `/auth/login`, `/auth/callback`, and `/auth/logout` must match `baseURL` or
-   configured `trustedHosts` (`MONDO_TRUSTED_HOSTS`). Add preview domains such
-   as `*.vercel.app` explicitly.
+   configured `trustedHosts` (`MONDO_TRUSTED_HOSTS`). Add any preview domains
+   explicitly, such as `*.previews.example.com`.
 8. **Isolated provider extension fields**: Non-standard token endpoint fields
    are now placed under `session.extensions` instead of being assigned onto the
    top-level `Session` instance.

@@ -460,7 +460,7 @@ const Schema = z
       .optional()
       .default([])
       .describe(
-        'Additional trusted hosts, wildcard hosts (e.g. "*.vercel.app"), or origins allowed for multi-host and preview deployments.',
+        'Additional trusted hosts, wildcard hosts (e.g. "*.previews.example.com"), or origins allowed for multi-host and preview deployments.',
       ),
     clientId: z
       .string()

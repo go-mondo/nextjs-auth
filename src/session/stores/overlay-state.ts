@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
 import type { Config } from '../../config/types';
+import { sha256, toBase64Url } from '../../crypto/hash';
 import { MAX_KEYS_PER_LINEAGE } from '../../oauth/refresh-grant-queue';
 import type { Session } from '../model';
 import { epoch } from '../utils';
@@ -8,12 +8,11 @@ import { epoch } from '../utils';
 export const NO_PREVIOUS_LOGIN = '............';
 
 export function computeLoginTag(config: Config, sid: string): string {
-  return createHash('sha256')
-    .update(
+  return toBase64Url(
+    sha256(
       JSON.stringify([config.issuerBaseURL, config.clientId, 'Login', sid]),
-    )
-    .digest('base64url')
-    .slice(0, NO_PREVIOUS_LOGIN.length);
+    ),
+  ).slice(0, NO_PREVIOUS_LOGIN.length);
 }
 
 export function computeOverlayBinding(
@@ -22,10 +21,9 @@ export function computeOverlayBinding(
   sid: string,
 ): string {
   const tag = computeLoginTag(config, sid);
-  const typeHash = createHash('sha256')
-    .update(JSON.stringify([config.issuerBaseURL, config.clientId, type, sid]))
-    .digest('base64url')
-    .slice(0, 43 - NO_PREVIOUS_LOGIN.length);
+  const typeHash = toBase64Url(
+    sha256(JSON.stringify([config.issuerBaseURL, config.clientId, type, sid])),
+  ).slice(0, 43 - NO_PREVIOUS_LOGIN.length);
   return `${tag}${typeHash}`;
 }
 

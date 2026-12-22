@@ -25,7 +25,7 @@ import { bool, num } from './utils';
  * ### Optional
  *
  * - `MONDO_TRUSTED_HOSTS`: Comma-separated list of additional trusted hosts or
- *   origins (e.g. `*.vercel.app`). See {@link Config.trustedHosts}.
+ *   origins (e.g. `*.previews.example.com`). See {@link Config.trustedHosts}.
  * - `NEXT_PUBLIC_LOGIN_ROUTE`: See {@link Config.routes}.
  * - `NEXT_PUBLIC_SESSION_ROUTE`: See {@link Config.routes}.
  * - `NEXT_PUBLIC_ACCESS_TOKEN_ROUTE`: See {@link Config.routes}.

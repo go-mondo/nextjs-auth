@@ -98,22 +98,26 @@ describe('url helpers', () => {
       baseURL: 'https://app.example.com',
       trustedHosts: [
         'preview.example.dev',
-        '*.vercel.app',
+        '*.previews.example.com',
         'https://staging.example.com:8443',
       ],
     });
 
     expect(isTrustedOrigin(config, 'https://app.example.com')).toBe(true);
     expect(isTrustedOrigin(config, 'https://preview.example.dev')).toBe(true);
-    expect(isTrustedOrigin(config, 'https://pr-42.vercel.app')).toBe(true);
+    expect(isTrustedOrigin(config, 'https://pr-42.previews.example.com')).toBe(
+      true,
+    );
     expect(isTrustedOrigin(config, 'https://staging.example.com:8443')).toBe(
       true,
     );
 
     // Untrusted hosts, suffix attacks, wrong ports, and insecure HTTP rejected
     expect(isTrustedOrigin(config, 'https://evil.example.com')).toBe(false);
-    expect(isTrustedOrigin(config, 'https://vercel.app')).toBe(false);
-    expect(isTrustedOrigin(config, 'https://evilvercel.app')).toBe(false);
+    expect(isTrustedOrigin(config, 'https://previews.example.com')).toBe(false);
+    expect(isTrustedOrigin(config, 'https://evilpreviews.example.com')).toBe(
+      false,
+    );
     expect(isTrustedOrigin(config, 'http://preview.example.dev')).toBe(false);
     expect(isTrustedOrigin(config, 'https://staging.example.com')).toBe(false);
     expect(

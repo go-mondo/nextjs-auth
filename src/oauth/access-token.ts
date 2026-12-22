@@ -295,7 +295,11 @@ async function runRefreshGrant(
             getRefreshParameters(options),
           );
         } catch (error) {
+          const isDefaultRefresh =
+            options.resource === undefined &&
+            normalizeScopes(options.scopes) === undefined;
           if (
+            isDefaultRefresh &&
             error instanceof oidc.ResponseBodyError &&
             error.error === 'invalid_grant'
           ) {

@@ -174,14 +174,14 @@ describe('getConfig', () => {
 
   it('reads MONDO_TRUSTED_HOSTS and MONDO_TRANSACTION_TTL from environment', () => {
     process.env.MONDO_TRUSTED_HOSTS =
-      'preview.example.dev, *.vercel.app, https://staging.example.com:8443';
+      'preview.example.dev, *.previews.example.com, https://staging.example.com:8443';
     process.env.MONDO_TRANSACTION_TTL = '300';
 
     const config = getConfig(validConfig);
 
     expect(config.trustedHosts).toEqual([
       'preview.example.dev',
-      '*.vercel.app',
+      '*.previews.example.com',
       'https://staging.example.com:8443',
     ]);
     expect(config.transaction.ttl).toBe(300);
@@ -577,13 +577,14 @@ describe('getConfig', () => {
     ).toBe('https://app.example.com');
 
     // Explicit `{ trustedHosts: undefined }` falls back to MONDO_TRUSTED_HOSTS.
-    process.env.MONDO_TRUSTED_HOSTS = 'preview.example.com, *.vercel.app';
+    process.env.MONDO_TRUSTED_HOSTS =
+      'preview.example.com, *.previews.example.com';
     expect(
       getConfig({
         ...validConfig,
         trustedHosts: undefined,
       }).trustedHosts,
-    ).toEqual(['preview.example.com', '*.vercel.app']);
+    ).toEqual(['preview.example.com', '*.previews.example.com']);
 
     // Explicit `undefined` overrides across top-level and nested sections preserve env vars.
     process.env.MONDO_SECRET = validConfig.secret;

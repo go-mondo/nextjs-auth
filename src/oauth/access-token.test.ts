@@ -648,6 +648,50 @@ describe('getAccessTokenFactory', () => {
     }
     expect(mocks.refreshTokenGrant).toHaveBeenCalledTimes(1);
   });
+
+  it('does not invalidate the session refresh lineage when invalid_grant occurs on a resource- or scope-specific refresh', async () => {
+    const config = createTestConfig();
+    const session = createSession({
+      authorization: {
+        accessToken: 'expired-token',
+        expiresAt: epoch() - 10,
+        scope: 'openid email',
+        refreshToken: 'rt-healthy-default',
+      },
+    });
+    mockStore(session);
+
+    const getAccessToken = getAccessTokenFactory({ config, cookies: vi.fn() });
+
+    // 1. Resource-specific invalid_grant fails that call without poisoning the default lineage.
+    mocks.refreshTokenGrant.mockRejectedValueOnce(
+      new mocks.ResponseBodyError('invalid_grant'),
+    );
+    await expect(getAccessToken({ resource: RESOURCE })).rejects.toMatchObject({
+      code: AccessTokenErrorCode.INVALID_REFRESH_TOKEN,
+    });
+
+    // 2. Scope-specific invalid_grant also does not poison the default lineage.
+    mocks.refreshTokenGrant.mockRejectedValueOnce(
+      new mocks.ResponseBodyError('invalid_grant'),
+    );
+    await expect(
+      getAccessToken({ scopes: 'admin:write' }),
+    ).rejects.toMatchObject({
+      code: AccessTokenErrorCode.INVALID_REFRESH_TOKEN,
+    });
+
+    // 3. Subsequent default refresh on the exact same config and refresh token succeeds!
+    mocks.refreshTokenGrant.mockResolvedValueOnce({
+      access_token: 'healthy-default-token',
+      expires_in: 3600,
+      scope: 'openid email',
+      refresh_token: 'rt-healthy-default-2',
+    });
+    await expect(getAccessToken()).resolves.toMatchObject({
+      accessToken: 'healthy-default-token',
+    });
+  });
 });
 
 const RESOURCE = 'https://api.example.com/workspaces/tenant_123';

@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
 import type { Config } from '../../config/types';
+import { randomUUID } from '../../crypto/hash';
 import { getSecretKeyring } from '../../crypto/secrets';
 import type { CookieProvider, CookieStore } from '../../http/cookies';
 import {
@@ -739,13 +739,24 @@ export class NewStatelessSessionStore<
         ([cookieName, value]) => value && cookieName !== planned[0]?.[0],
       );
 
-    // Skip sealing a full grant that is already larger than the budget.
+    // Skip sealing a full grant that is already larger than either the
+    // single-cookie refresh cap or the remaining combined Cookie header budget.
     // A resource grant may rotate credentials while keeping the sign-in token.
     let writes: SealedCookieWrites;
     if ('accessToken' in data && data.refreshToken) {
-      if (JSON.stringify(data).length <= limit) {
+      const otherBytes = cookiePairsHeaderBytes(
+        this.otherAuthCookiePairs(cookies, name),
+      );
+      const availableForFull = Math.min(
+        limit,
+        AUTH_COOKIE_HEADER_LIMIT_BYTES - otherBytes - (otherBytes > 0 ? 2 : 0),
+      );
+      if (JSON.stringify(data).length <= availableForFull) {
         const full = await plan(data);
-        if (isSingleCookie(full) && cookieHeaderBytes(full) <= limit) {
+        if (
+          isSingleCookie(full) &&
+          cookieHeaderBytes(full) <= availableForFull
+        ) {
           return full;
         }
       }
@@ -913,28 +924,7 @@ export class NewStatelessSessionStore<
       .filter(([, value]) => value !== '')
       .map(([name, value]) => ({ name, value }));
 
-    allPairs.push(
-      ...sessionOverlays(cookies, this.cookieName).filter(
-        ({ name }) => name !== replacedName,
-      ),
-    );
-    for (const type of BASE_COOKIE_TYPES) {
-      const base = this.name(type);
-      const whole = cookies.get(base)?.value;
-      if (whole) {
-        allPairs.push({ name: base, value: whole });
-        continue;
-      }
-      for (let i = 0; i < MAX_PIECES; i++) {
-        const chunkName = `${base}.${i}`;
-        const chunkValue = cookies.get(chunkName)?.value;
-        if (chunkValue) {
-          allPairs.push({ name: chunkName, value: chunkValue });
-        }
-      }
-    }
-
-    allPairs.push(...this.getRemainingTransactionCookies(cookies));
+    allPairs.push(...this.otherAuthCookiePairs(cookies, replacedName));
 
     const combinedBytes = cookiePairsHeaderBytes(allPairs);
     if (combinedBytes > AUTH_COOKIE_HEADER_LIMIT_BYTES) {
@@ -942,6 +932,34 @@ export class NewStatelessSessionStore<
         `The session's cookies combined with pending login cookies need ${combinedBytes} bytes of a request's Cookie header, more than ${AUTH_COOKIE_HEADER_LIMIT_BYTES}.`,
       );
     }
+  }
+
+  private otherAuthCookiePairs(
+    cookies: CookieStore,
+    replacedName: string,
+  ): Array<{ name: string; value: string }> {
+    const pairs: Array<{ name: string; value: string }> = sessionOverlays(
+      cookies,
+      this.cookieName,
+    ).filter(({ name }) => name !== replacedName);
+    for (const type of BASE_COOKIE_TYPES) {
+      const base = this.name(type);
+      const whole = cookies.get(base)?.value;
+      if (whole) {
+        pairs.push({ name: base, value: whole });
+        continue;
+      }
+      for (let i = 0; i < MAX_PIECES; i++) {
+        const chunkName = `${base}.${i}`;
+        const chunkValue = cookies.get(chunkName)?.value;
+        if (chunkValue) {
+          pairs.push({ name: chunkName, value: chunkValue });
+        }
+      }
+    }
+
+    pairs.push(...this.getRemainingTransactionCookies(cookies));
+    return pairs;
   }
 
   private getRemainingTransactionCookies(

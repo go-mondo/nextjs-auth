@@ -366,14 +366,24 @@ describe('accessTokenHandlerFactory', () => {
     ).toBe(403);
     expect((await scopedRoute(post({}))).status).toBe(403);
 
-    // Unscoped token with no requested scopes fails closed under allowedScopes.
+    // Unscoped token with no requested scopes checks config.authorization.scope (RFC 6749 §5.1).
     mocks.getAccessToken.mockResolvedValue({
-      accessToken: 'unknown-scope-token',
+      accessToken: 'omitted-scope-token',
       expiresAt: 123,
     });
+    // Default config scope is 'openid profile email', which exceeds allowedScopes: ['profile'] -> 403.
     expect(
       (await scopedRoute(new Request('https://app.example.com'))).status,
     ).toBe(403);
+
+    // When allowedScopes permits config.authorization.scope, an omitted token.scope succeeds with 200.
+    const defaultAllowedRoute = handler({
+      allowedScopes: ['openid', 'profile', 'email'],
+    });
+    expect(
+      (await defaultAllowedRoute(new Request('https://app.example.com')))
+        .status,
+    ).toBe(200);
 
     // Token strictly within allowedScopes succeeds.
     mocks.getAccessToken.mockResolvedValue({

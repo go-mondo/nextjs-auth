@@ -502,10 +502,10 @@ describe('NewStatelessSessionStore', () => {
     );
     expect(oversizedRefreshJar.writes).toEqual([]);
 
-    // Oversized replacement base session (> 7 KiB) is rejected atomically without writing.
+    // Oversized replacement base session (> 12 KiB) is rejected atomically without writing.
     const oversizedBaseJar = new Jar();
     const oversizedBase = createSession();
-    oversizedBase.authentication = { idToken: 'i'.repeat(5850) };
+    oversizedBase.authentication = { idToken: 'i'.repeat(9500) };
     await expect(
       new NewStatelessSessionStore(config, () => oversizedBaseJar).set(
         oversizedBase,
@@ -1289,6 +1289,79 @@ describe('NewStatelessSessionStore', () => {
     expect(finalSession?.sid).toBe(s2.sid);
     expect(finalSession?.authorization?.accessToken).toBe('tok-new-rev1');
     expect(finalSession?.authorization?.refreshToken).toBe('rt-new-rev1');
+  });
+
+  it('admits 2 KB access + 2 KB ID token base sessions and caches 1.5–2 KB refreshed JWT access tokens in Refresh overlays', async () => {
+    const config = createTestConfig();
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+
+    // Base login with 2,000-byte access token, 2,000-byte ID token, and rich claims (~7.7 KiB <= 12 KiB).
+    const now = epoch();
+    const initial = new Session({
+      user: {
+        tnt: 'tenant-123',
+        sub: 'auth0|user_1234567890',
+        email: 'alice@example.com',
+        name: 'Alice Example',
+        picture: 'https://cdn.example.com/avatars/alice.png',
+        roles: ['admin', 'billing', 'member'],
+      },
+      issuedAt: now,
+      updatedAt: now,
+      expiresAt: now + 3600,
+      authorization: {
+        accessToken: 'a'.repeat(2000),
+        expiresAt: now + 600,
+        refreshToken: 'rt-initial',
+      },
+      authentication: { idToken: 'i'.repeat(2000) },
+    });
+
+    await store.set(initial);
+    const loaded = await store.get();
+    expect(loaded?.authorization?.accessToken).toBe('a'.repeat(2000));
+    expect(loaded?.authentication?.idToken).toBe('i'.repeat(2000));
+    if (!loaded?.authorization) throw new Error('Expected loaded session.');
+
+    // Refresh returning a 1,500-byte JWT access token must be cached in full (not dropped to empty accessToken).
+    loaded.authorization = {
+      ...loaded.authorization,
+      accessToken: 'j'.repeat(1500),
+      refreshToken: 'rt-rotated-1',
+    };
+    await store.updateAuthorization(loaded);
+
+    const afterFirstRefresh = await store.get();
+    expect(afterFirstRefresh?.authorization?.accessToken).toBe(
+      'j'.repeat(1500),
+    );
+    expect(afterFirstRefresh?.authorization?.refreshToken).toBe('rt-rotated-1');
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
+
+    // Second refresh returning a 2,000-byte JWT access token also fits within 14 KiB and is cached in full.
+    if (!afterFirstRefresh?.authorization) {
+      throw new Error('Expected session after first refresh.');
+    }
+    afterFirstRefresh.authorization = {
+      ...afterFirstRefresh.authorization,
+      accessToken: 'k'.repeat(2000),
+      refreshToken: 'rt-rotated-2',
+    };
+    await store.updateAuthorization(afterFirstRefresh);
+
+    const afterSecondRefresh = await store.get();
+    expect(afterSecondRefresh?.authorization?.accessToken).toBe(
+      'k'.repeat(2000),
+    );
+    expect(afterSecondRefresh?.authorization?.refreshToken).toBe(
+      'rt-rotated-2',
+    );
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
   });
 });
 

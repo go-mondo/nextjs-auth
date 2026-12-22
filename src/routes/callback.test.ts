@@ -580,6 +580,58 @@ describe('callbackHandlerFactory', () => {
     });
     expect(setMock).not.toHaveBeenCalled();
   });
+
+  it('allows up to 30 seconds of IdP clock skew on max_age while rejecting auth_time older than max_age + 30s', async () => {
+    const now = epoch();
+    const setMock = vi.fn();
+    mocks.sessionStoreFactory.mockReturnValue({ set: setMock });
+
+    // 10s skew on max_age: 0 is within openid-client's 30s clock tolerance and succeeds.
+    mocks.transactionStoreFactory.mockReturnValue(
+      mockTx({
+        code_verifier: 'verifier',
+        max_age: 0,
+        nonce: 'nonce',
+        response_mode: 'query',
+        state: 'skew-ok',
+      }),
+    );
+    mocks.authorizationCodeGrant.mockResolvedValueOnce({
+      id_token: createIdToken({ auth_time: now - 10 }),
+    });
+    const okRes = await handler()(
+      new Request(
+        'https://app.example.com/auth/callback?code=abc&state=skew-ok',
+      ),
+    );
+    expect(okRes.status).toBe(303);
+
+    // 35s skew on max_age: 0 exceeds the 30s clock tolerance and is rejected.
+    mocks.transactionStoreFactory.mockReturnValue(
+      mockTx({
+        code_verifier: 'verifier',
+        max_age: 0,
+        nonce: 'nonce',
+        response_mode: 'query',
+        state: 'skew-stale',
+      }),
+    );
+    mocks.authorizationCodeGrant.mockResolvedValueOnce({
+      id_token: createIdToken({ auth_time: now - 35 }),
+    });
+    await expect(
+      handler()(
+        new Request(
+          'https://app.example.com/auth/callback?code=abc&state=skew-stale',
+        ),
+      ),
+    ).rejects.toMatchObject({
+      code: 'ERR_CALLBACK_HANDLER_FAILURE',
+      cause: expect.objectContaining({
+        status: 400,
+      }),
+    });
+  });
 });
 
 function handler(

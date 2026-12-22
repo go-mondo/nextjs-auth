@@ -1,5 +1,5 @@
-import { createHash } from 'node:crypto';
 import type { Config } from '../config/types';
+import { readUint32BE, sha256 } from './hash';
 
 /**
  * Password map format expected by `iron-session`.
@@ -39,9 +39,8 @@ const POSITIVE_INTEGER_KEY_REGEX = /^[1-9]\d*$/;
  * that are still active.
  */
 export function deriveSecretId(secret: string): number {
-  const digest = createHash('sha256').update(secret).digest();
   // Read an unsigned 32-bit integer and offset it into a safe positive range.
-  return digest.readUInt32BE(0) + DERIVED_ID_OFFSET;
+  return readUint32BE(sha256(secret)) + DERIVED_ID_OFFSET;
 }
 
 /**

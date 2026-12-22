@@ -58,18 +58,17 @@ function browser(handle: (request: Request) => Promise<Response>) {
 describe('standalone auth handler', () => {
   it('keeps error redirects on a validated preview origin and falls back for untrusted hosts', async () => {
     const preview = 'https://preview.example.com';
-    const visit = browser(
-      createAuthHandler(
-        createTestConfig({
-          trustedHosts: [`${preview}:443`],
-          routes: {
-            authorizationError: '/denied',
-            callbackError: '/failed',
-            loginError: '/login-failed',
-          },
-        }),
-      ),
+    const handle = createAuthHandler(
+      createTestConfig({
+        trustedHosts: [`${preview}:443`],
+        routes: {
+          authorizationError: '/denied',
+          callbackError: '/failed',
+          loginError: '/login-failed',
+        },
+      }),
     );
+    const visit = browser(handle);
     const login = await visit(`${preview}/auth/login`);
     const location = login.headers.get('location');
     assert(location);
@@ -84,10 +83,13 @@ describe('standalone auth handler', () => {
     expect(missing.headers.get('location')).toBe(
       `${preview}/failed?error=callback_error`,
     );
-    const tooLong = await visit(
-      `${preview}/auth/login?returnTo=/${'x'.repeat(2000)}`,
+    // When existing session cookies exhaust header headroom, login fails cleanly to loginError on preview origin.
+    const noHeadroom = await handle(
+      new Request(`${preview}/auth/login`, {
+        headers: { cookie: `__Host-Mondo.Session=${'s'.repeat(14_200)}` },
+      }),
     );
-    expect(tooLong.headers.get('location')).toBe(
+    expect(noHeadroom.headers.get('location')).toBe(
       `${preview}/login-failed?error=login_error`,
     );
     const untrusted = await visit('https://other.example.com/auth/callback');
@@ -442,7 +444,7 @@ describe('standalone auth handler', () => {
   it('alternates successful writes even when an intervening rotation cannot fit in a cookie', async () => {
     const { visit, path, post, refresh, send, snapshot, newWorker } =
       await startRefreshTest();
-    const large = 'r'.repeat(2000);
+    const large = 'r'.repeat(3000);
     for (const refresh_token of ['r1', large, 'r3', 'r4']) {
       refresh.mockResolvedValueOnce({
         access_token: `access-${refresh_token.slice(0, 2)}`,
@@ -546,7 +548,7 @@ describe('standalone auth handler', () => {
     );
     const refresh = vi.mocked(oidc.refreshTokenGrant);
     for (const [credential, size] of [
-      ['rotated', 2000],
+      ['rotated', 3000],
       ['next', 5000],
       ['last', 100],
     ] as const) {
@@ -562,7 +564,7 @@ describe('standalone auth handler', () => {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ refresh: true }),
     });
-    expect(await first.json()).toMatchObject({ accessToken: 'b'.repeat(2000) });
+    expect(await first.json()).toMatchObject({ accessToken: 'b'.repeat(3000) });
     for (const size of [5000, 100, 100]) {
       const result = await visit('/auth/access-token');
       expect(await result.json()).toMatchObject({

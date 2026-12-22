@@ -248,7 +248,7 @@ function matchesTrustedHost(candidate: URL, entry: string): boolean {
     return false;
   }
 
-  // Exact or wildcard origin with explicit scheme, e.g. `https://*.vercel.app`
+  // Exact or wildcard origin with explicit scheme, e.g. `https://*.previews.example.com`
   if (normalized.includes('://')) {
     const schemeEnd = normalized.indexOf('://');
     const scheme = normalized.slice(0, schemeEnd + 1);
