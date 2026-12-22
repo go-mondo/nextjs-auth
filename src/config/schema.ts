@@ -335,6 +335,10 @@ const SessionSchema = z
     name: z
       .string()
       .min(1)
+      .max(
+        64,
+        'Session cookie name must be at most 64 characters to fit within overlay cookie budgets.',
+      )
       .optional()
       .default('__Host-Mondo')
       .describe('Cookie name prefix used for the session cookie set.'),

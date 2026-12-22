@@ -238,13 +238,17 @@ export class TransactionStore {
 
     const probeSlotName = this.slotCookieName(0);
     const candidates = returnToCandidates(value.return_to);
-    const sealedCandidates: Array<{
-      entry: StoredTransaction;
-      sealed: string;
-    }> = [];
-    let lastBudgetError: Error | undefined;
+    const sealedCache = new Map<
+      number,
+      { entry: StoredTransaction; sealed: string } | { error: Error }
+    >();
+    const getSealedCandidate = async (index: number) => {
+      const cached = sealedCache.get(index);
+      if (cached) {
+        return cached;
+      }
 
-    for (const candidateReturnTo of candidates) {
+      const candidateReturnTo = candidates[index];
       const candidateEntry: StoredTransaction = {
         code_verifier: value.code_verifier,
         nonce: value.nonce,
@@ -288,18 +292,22 @@ export class TransactionStore {
         candidateSealed,
         writeOptions,
       ).length;
-      if (serializedBytes > COOKIE_LIMIT_BYTES) {
-        lastBudgetError = Object.assign(
-          new Error(
-            `The login transaction cookie needs ${serializedBytes} bytes, more than the ${COOKIE_LIMIT_BYTES}-byte browser limit.`,
-          ),
-          { status: 400, statusCode: 400 },
-        );
-        continue;
-      }
-      sealedCandidates.push({ entry: candidateEntry, sealed: candidateSealed });
-    }
+      const outcome =
+        serializedBytes > COOKIE_LIMIT_BYTES
+          ? {
+              error: Object.assign(
+                new Error(
+                  `The login transaction cookie needs ${serializedBytes} bytes, more than the ${COOKIE_LIMIT_BYTES}-byte browser limit.`,
+                ),
+                { status: 400, statusCode: 400 },
+              ),
+            }
+          : { entry: candidateEntry, sealed: candidateSealed };
+      sealedCache.set(index, outcome);
+      return outcome;
+    };
 
+    let lastBudgetError: Error | undefined;
     let entry: StoredTransaction | undefined;
     let sealed: string | undefined;
     let sessionPairs = existingSessionPairs;
@@ -326,7 +334,12 @@ export class TransactionStore {
         dividedSlotBudget >= 900 ? dividedSlotBudget : effectiveTxBudget,
       );
 
-      for (const candidate of sealedCandidates) {
+      for (let index = 0; index < candidates.length; index++) {
+        const candidate = await getSealedCandidate(index);
+        if ('error' in candidate) {
+          lastBudgetError = candidate.error;
+          continue;
+        }
         const newTxCookieBytes =
           probeSlotName.length + 1 + candidate.sealed.length;
         if (perSlotBudget <= 0 || newTxCookieBytes > perSlotBudget) {

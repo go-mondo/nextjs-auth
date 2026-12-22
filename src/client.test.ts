@@ -221,7 +221,7 @@ describe('MondoAuthClient', () => {
 
     expect(response?.status).toBe(200);
     expect(response?.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
-    expect(store.get).toHaveBeenCalledTimes(1);
+    expect(store.get).not.toHaveBeenCalled();
     expect(store.touch).toHaveBeenCalledTimes(1);
   });
 

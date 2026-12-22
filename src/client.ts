@@ -178,7 +178,7 @@ export class MondoAuthClient<UserClaims extends Claims = Claims> {
       this.config,
       () => new HttpCookieStore(request, response),
     );
-    const session = await sessionStore.get();
+    const session = await sessionStore.touch();
 
     if (!session?.user) {
       const method = request.method.toUpperCase();
@@ -219,7 +219,6 @@ export class MondoAuthClient<UserClaims extends Claims = Claims> {
       return redirectResponse;
     }
 
-    await sessionStore.touch();
     response.headers.set('cache-control', NO_STORE_CACHE_CONTROL);
     return response;
   };

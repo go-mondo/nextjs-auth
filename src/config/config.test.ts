@@ -654,6 +654,20 @@ describe('getConfig', () => {
         }),
       ).toThrow(ConfigError);
     }
+
+    // Session cookie names exceeding the 64-character overlay budget limit are rejected up front.
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        session: { name: `__Host-${'a'.repeat(58)}` },
+      }),
+    ).toThrow(ConfigError);
+    expect(
+      getConfig({
+        ...validConfig,
+        session: { name: `__Host-${'a'.repeat(57)}` },
+      }).session.name,
+    ).toHaveLength(64);
   });
 });
 

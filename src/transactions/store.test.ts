@@ -1041,6 +1041,26 @@ describe('TransactionStore', () => {
       expect(consumed.transaction.return_to).toBeUndefined();
     }
   });
+
+  it('seals return_to fallback candidates lazily so normal logins perform a single seal', async () => {
+    const config = createTestConfig();
+    const jar = new MemoryCookieStore();
+    const store = transactionStoreFactory(config, jar);
+    const encryptSpy = vi.spyOn(globalThis.crypto.subtle, 'encrypt');
+    try {
+      await store.save({
+        code_verifier: 'v'.repeat(43),
+        nonce: 'n'.repeat(43),
+        state: 'single-seal-state',
+        return_to: 'https://app.example.com/reports?tab=overview&page=2',
+      });
+      // Even though return_to has 3 candidates ([full, pathOnly, undefined]),
+      // only the first candidate should be sealed when it already fits.
+      expect(encryptSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      encryptSpy.mockRestore();
+    }
+  });
 });
 
 class MemoryCookieStore implements CookieStore {
