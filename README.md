@@ -421,12 +421,22 @@ with `403`):
 ```ts
 export const GET = auth.handleAuth({
   accessToken: {
+    resource: 'https://api.example.com/workspaces/default',
     allowedResources: ['https://api.example.com/workspaces/default'],
+    scopes: ['reports:read'],
     allowedScopes: ['reports:read'],
   },
 });
 export const POST = GET;
 ```
+
+`allowedResources` requires every request to resolve to a listed resource
+(either via static `resource` or in the `POST` body). `allowedScopes` restricts
+the **granted** scopes on tokens delivered to the browser: if a request omits
+`scopes` and no static `scopes` are set, `allowedScopes` must also include the
+login scopes (for example `openid`, `profile`, `email`) so default requests
+succeed; otherwise set static `scopes` (as shown above) or pass `scopes` from
+`useAccessToken` so the route downscopes via refresh.
 
 Client components can request a current or refreshed access token with
 `useAccessToken`. The server still owns the refresh token; browser code only
@@ -484,8 +494,8 @@ import { useAccessToken } from '@go-mondo/auth-js/hooks';
 
 export function ReportsClient() {
   const { data: token } = useAccessToken({
+    resource: 'https://api.example.com/workspaces/default',
     scopes: ['reports:read'],
-    refresh: true,
   });
 
   return <button disabled={!token}>Load reports</button>;

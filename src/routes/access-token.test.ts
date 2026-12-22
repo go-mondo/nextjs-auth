@@ -385,6 +385,36 @@ describe('accessTokenHandlerFactory', () => {
         .status,
     ).toBe(200);
 
+    // Static scopes + allowedScopes downscopes default GET requests automatically via refresh.
+    mocks.getAccessToken
+      .mockReset()
+      .mockResolvedValueOnce({
+        accessToken: 'broad-login-token',
+        expiresAt: 123,
+        scope: 'openid profile email reports:read',
+      })
+      .mockResolvedValueOnce({
+        accessToken: 'narrowed-reports-token',
+        expiresAt: 456,
+        scope: 'reports:read',
+      });
+    const staticDownscopedRoute = handler({
+      scopes: ['reports:read'],
+      allowedScopes: ['reports:read'],
+    });
+    const downscopedRes = await staticDownscopedRoute(
+      new Request('https://app.example.com/auth/access-token'),
+    );
+    expect(downscopedRes.status).toBe(200);
+    await expect(downscopedRes.json()).resolves.toMatchObject({
+      accessToken: 'narrowed-reports-token',
+      scope: 'reports:read',
+    });
+    expect(mocks.getAccessToken).toHaveBeenNthCalledWith(2, {
+      scopes: ['reports:read'],
+      refresh: true,
+    });
+
     // Token strictly within allowedScopes succeeds.
     mocks.getAccessToken.mockResolvedValue({
       accessToken: 'narrow-token',

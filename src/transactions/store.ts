@@ -466,13 +466,14 @@ export class TransactionStore {
     const matches = active.filter((entry) =>
       timingSafeEqualStrings(entry.item.state, state),
     );
-    if (matches.length > 0) {
+    const firstMatch = matches[0];
+    if (firstMatch) {
       for (const match of matches) {
         this.clearCookie(match.name);
       }
       return {
         status: 'ok',
-        transaction: toAuthVerification(matches[0]!.item),
+        transaction: toAuthVerification(firstMatch.item),
       };
     }
 

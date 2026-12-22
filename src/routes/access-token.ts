@@ -33,17 +33,21 @@ export interface AccessTokenOptions extends GetAccessTokenOptions {
   /**
    * Optional allowlist of RFC 8707 resources that browser requests may ask for.
    *
-   * When set, any requested resource must match an entry in this list. When
-   * omitted and `resource` is set, browser requests cannot override `resource`
-   * to a different value.
+   * When set, every request must resolve to a resource in this list (either via
+   * static `resource` or in the `POST` body). When omitted and `resource` is
+   * set, browser requests cannot override `resource` to a different value.
    */
   allowedResources?: Array<string>;
 
   /**
-   * Optional allowlist of OAuth scopes that browser requests may ask for.
+   * Optional allowlist of OAuth scopes permitted on tokens returned by this
+   * route.
    *
-   * When set, every scope requested by the browser must be in this list. When
-   * omitted and `scopes` is set, browser requests cannot widen beyond `scopes`.
+   * When set, every scope requested by the browser and every granted scope on
+   * the returned token must be in this list. For default requests without
+   * explicit `scopes`, either include your login scopes in `allowedScopes` or
+   * set static `scopes` so the route downscopes via refresh. When omitted and
+   * `scopes` is set, browser requests cannot widen beyond `scopes`.
    */
   allowedScopes?: Array<string>;
 
