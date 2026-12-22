@@ -793,7 +793,8 @@ of session update.
   **12 KiB (12,288 bytes)** of the `Cookie` header (matching v2.x). Larger
   sessions are refused without modifying existing cookies.
 - **Refreshed authorization (`Refresh`)** uses up to **3,800 bytes per slot**
-  (capped by the remaining 14 KiB combined headroom), including sealing
+  (capped by the remaining 14 KiB combined headroom, less room held back for a
+  `Touch` overlay that hasn't been written yet), including sealing
   overhead—enough to cache typical JWT access tokens (up to ~2.4 KB) in full.
   If the full grant does not fit, the caller still receives the access token
   and the SDK persists the rotated refresh token. The next call to
@@ -808,7 +809,13 @@ of session update.
   and PKCE/nonce/state claims—roughly ~450 characters of `returnTo` URL per slot
   with default names). When a longer `returnTo` URL exceeds the slot budget, the
   SDK gracefully falls back to the pathname without query/fragment (or `/` if
-  the path alone is too long) instead of failing login.
+  the path alone is too long) instead of failing login. While a session is
+  signed in, pending logins also leave room for the session's `Touch` overlay
+  and a rotation-only `Refresh` overlay (refresh tokens up to about 512
+  characters) that it hasn't written yet. If that leaves no room for the new
+  login, the login is still saved without the reserve.
+- **Failed sliding-expiry writes** don't fail the request: `touch()` returns the
+  current session unchanged and logs a warning.
 - **Stateless concurrent logins**: Sequential concurrent logins up to 3 occupy
   distinct physical slots cleanly. Simultaneous empty-jar starts hash `state`
   across the 3 slots without shared server state, so two simultaneous empty-jar

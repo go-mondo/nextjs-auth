@@ -98,6 +98,11 @@ export abstract class AbstractSessionStore<UserClaims extends Claims = Claims>
    *
    * When idle sessions are disabled, this returns the current session
    * without modifying cookies.
+   *
+   * Sliding expiry is best effort: if the write fails (for example because
+   * the cookies no longer fit the request header budget), the session is
+   * still returned with its previous timestamps instead of failing the
+   * request, so protected pages and the session route keep working.
    */
   async touch(): Promise<Session<UserClaims> | undefined> {
     const session = await this.get();
@@ -109,6 +114,10 @@ export abstract class AbstractSessionStore<UserClaims extends Claims = Claims>
       return session;
     }
 
+    const previous = {
+      updatedAt: session.updatedAt,
+      expiresAt: session.expiresAt,
+    };
     const updatedAt = epoch();
     const expiresAt = calculateExp(updatedAt, this.config, {
       issuedAt: session.issuedAt,
@@ -117,7 +126,21 @@ export abstract class AbstractSessionStore<UserClaims extends Claims = Claims>
     session.updatedAt = updatedAt;
     session.expiresAt = expiresAt;
 
-    await this._touch(session);
+    try {
+      await this._touch(session);
+    } catch (error) {
+      session.updatedAt = previous.updatedAt;
+      session.expiresAt = previous.expiresAt;
+      if (
+        typeof console !== 'undefined' &&
+        typeof console.warn === 'function'
+      ) {
+        console.warn(
+          '[@go-mondo/auth-js] Could not extend the session idle expiry; continuing with the current session.',
+          error,
+        );
+      }
+    }
 
     return session;
   }

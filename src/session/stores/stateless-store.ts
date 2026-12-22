@@ -41,6 +41,7 @@ import {
   type SealedCookieWrites,
   sessionOverlays,
   TOUCH_COOKIE_HEADER_LIMIT_BYTES,
+  withOverlayReserves,
 } from './sealed-cookies';
 import type { SessionStoreInterface } from './types';
 
@@ -744,8 +745,17 @@ export class NewStatelessSessionStore<
     // A resource grant may rotate credentials while keeping the sign-in token.
     let writes: SealedCookieWrites;
     if ('accessToken' in data && data.refreshToken) {
+      // Hold back room for a Touch overlay that hasn't been written yet, so
+      // caching a full grant can't crowd out every later sliding touch.
       const otherBytes = cookiePairsHeaderBytes(
-        this.otherAuthCookiePairs(cookies, name),
+        withOverlayReserves(
+          this.otherAuthCookiePairs(cookies, name),
+          this.cookieName,
+          {
+            touch: this.config.session.idleDuration !== false,
+            refresh: false,
+          },
+        ),
       );
       const availableForFull = Math.min(
         limit,

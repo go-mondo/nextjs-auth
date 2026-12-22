@@ -15,6 +15,7 @@ import {
   cookiePairsHeaderBytes,
   MAX_PIECES,
   sessionOverlays,
+  withOverlayReserves,
   TRANSACTION_COOKIE_HEADER_LIMIT_BYTES,
 } from '../session/stores/sealed-cookies';
 import { epoch } from '../session/utils';
@@ -138,6 +139,7 @@ export function transactionStoreFactory(
       issuer: config.issuerBaseURL,
       clientId: config.clientId,
       sessionCookieName: config.session.name,
+      reserveTouchOverlay: config.session.idleDuration !== false,
     },
   );
 }
@@ -147,6 +149,11 @@ export type TransactionStoreBinding = {
   issuer?: string;
   clientId?: string;
   sessionCookieName?: string;
+  /**
+   * Hold back room for the session's sliding-expiry `Touch` overlay. Set
+   * `false` when idle expiry is disabled and touches are never written.
+   */
+  reserveTouchOverlay?: boolean;
 };
 
 /**
@@ -173,6 +180,7 @@ export class TransactionStore {
   private readonly issuer: string;
   private readonly clientId: string;
   private readonly sessionCookieName?: string;
+  private readonly reserveTouchOverlay: boolean;
 
   constructor(
     secrets: Secrets | SecretKeyring,
@@ -193,6 +201,7 @@ export class TransactionStore {
     this.issuer = binding.issuer ?? '';
     this.clientId = binding.clientId ?? '';
     this.sessionCookieName = binding.sessionCookieName;
+    this.reserveTouchOverlay = binding.reserveTouchOverlay ?? true;
   }
 
   /**
@@ -215,32 +224,24 @@ export class TransactionStore {
     };
 
     const existingSessionPairs = this.getExistingSessionCookies();
-    const existingSessionBytes = cookiePairsHeaderBytes(existingSessionPairs);
-    const dynamicHeadroom =
-      AUTH_COOKIE_HEADER_LIMIT_BYTES -
-      (existingSessionBytes > 0 ? existingSessionBytes + 2 : 0);
-    // Cap total transaction cookies by BOTH the reserved transaction allowance
-    // AND remaining headroom alongside any existing session cookies.
-    const effectiveTxBudget = Math.min(
-      TRANSACTION_COOKIE_HEADER_LIMIT_BYTES,
-      dynamicHeadroom,
-    );
-    const dividedSlotBudget = Math.floor(
-      (effectiveTxBudget - (MAX_CONCURRENT_TRANSACTIONS - 1) * 2) /
-        MAX_CONCURRENT_TRANSACTIONS,
-    );
-    // Keep concurrent slots balanced when headroom allows, but when a large
-    // existing session leaves room for fewer than 3 full slots, allow a single
-    // login transaction up to effectiveTxBudget (older slots are evicted below).
-    const perSlotBudget = Math.min(
-      MAX_TRANSACTION_SLOT_BYTES,
-      dividedSlotBudget >= 900 ? dividedSlotBudget : effectiveTxBudget,
-    );
+    // Keep room for the session's overlays that are not written yet, so
+    // pending logins can't crowd out later touches or refresh rotations.
+    // When that leaves no room for this login, fall back to the unreserved
+    // budget: signing in replaces the session, and failing it locks the
+    // user out.
+    const reservedSessionPairs =
+      this.withSessionOverlayReserves(existingSessionPairs);
+    const budgets =
+      reservedSessionPairs.length > existingSessionPairs.length
+        ? [reservedSessionPairs, existingSessionPairs]
+        : [existingSessionPairs];
 
     const probeSlotName = this.slotCookieName(0);
     const candidates = returnToCandidates(value.return_to);
-    let entry: StoredTransaction | undefined;
-    let sealed: string | undefined;
+    const sealedCandidates: Array<{
+      entry: StoredTransaction;
+      sealed: string;
+    }> = [];
     let lastBudgetError: Error | undefined;
 
     for (const candidateReturnTo of candidates) {
@@ -296,36 +297,67 @@ export class TransactionStore {
         );
         continue;
       }
+      sealedCandidates.push({ entry: candidateEntry, sealed: candidateSealed });
+    }
 
-      const newTxCookieBytes =
-        probeSlotName.length + 1 + candidateSealed.length;
-      if (perSlotBudget <= 0 || newTxCookieBytes > perSlotBudget) {
-        lastBudgetError = Object.assign(
-          new Error(
-            `The login transaction cookie needs ${newTxCookieBytes} bytes, more than the ${Math.max(0, perSlotBudget)}-byte concurrent login allowance.`,
-          ),
-          { status: 400, statusCode: 400 },
-        );
-        continue;
+    let entry: StoredTransaction | undefined;
+    let sealed: string | undefined;
+    let sessionPairs = existingSessionPairs;
+    budget: for (const pairs of budgets) {
+      const sessionBytes = cookiePairsHeaderBytes(pairs);
+      const dynamicHeadroom =
+        AUTH_COOKIE_HEADER_LIMIT_BYTES -
+        (sessionBytes > 0 ? sessionBytes + 2 : 0);
+      // Cap total transaction cookies by BOTH the reserved transaction
+      // allowance AND remaining headroom alongside any session cookies.
+      const effectiveTxBudget = Math.min(
+        TRANSACTION_COOKIE_HEADER_LIMIT_BYTES,
+        dynamicHeadroom,
+      );
+      const dividedSlotBudget = Math.floor(
+        (effectiveTxBudget - (MAX_CONCURRENT_TRANSACTIONS - 1) * 2) /
+          MAX_CONCURRENT_TRANSACTIONS,
+      );
+      // Keep concurrent slots balanced when headroom allows, but when a large
+      // session leaves room for fewer than 3 full slots, allow a single login
+      // transaction up to effectiveTxBudget (older slots are evicted below).
+      const perSlotBudget = Math.min(
+        MAX_TRANSACTION_SLOT_BYTES,
+        dividedSlotBudget >= 900 ? dividedSlotBudget : effectiveTxBudget,
+      );
+
+      for (const candidate of sealedCandidates) {
+        const newTxCookieBytes =
+          probeSlotName.length + 1 + candidate.sealed.length;
+        if (perSlotBudget <= 0 || newTxCookieBytes > perSlotBudget) {
+          lastBudgetError = Object.assign(
+            new Error(
+              `The login transaction cookie needs ${newTxCookieBytes} bytes, more than the ${Math.max(0, perSlotBudget)}-byte concurrent login allowance.`,
+            ),
+            { status: 400, statusCode: 400 },
+          );
+          continue;
+        }
+
+        const minCombinedBytes = cookiePairsHeaderBytes([
+          ...pairs,
+          { name: probeSlotName, value: candidate.sealed },
+        ]);
+        if (minCombinedBytes > AUTH_COOKIE_HEADER_LIMIT_BYTES) {
+          lastBudgetError = Object.assign(
+            new Error(
+              `The login transaction cookie combined with existing session cookies needs ${minCombinedBytes} bytes of a request's Cookie header, more than ${AUTH_COOKIE_HEADER_LIMIT_BYTES}.`,
+            ),
+            { status: 400, statusCode: 400 },
+          );
+          continue;
+        }
+
+        entry = candidate.entry;
+        sealed = candidate.sealed;
+        sessionPairs = pairs;
+        break budget;
       }
-
-      const minCombinedBytes = cookiePairsHeaderBytes([
-        ...existingSessionPairs,
-        { name: probeSlotName, value: candidateSealed },
-      ]);
-      if (minCombinedBytes > AUTH_COOKIE_HEADER_LIMIT_BYTES) {
-        lastBudgetError = Object.assign(
-          new Error(
-            `The login transaction cookie combined with existing session cookies needs ${minCombinedBytes} bytes of a request's Cookie header, more than ${AUTH_COOKIE_HEADER_LIMIT_BYTES}.`,
-          ),
-          { status: 400, statusCode: 400 },
-        );
-        continue;
-      }
-
-      entry = candidateEntry;
-      sealed = candidateSealed;
-      break;
     }
 
     if (!entry || !sealed) {
@@ -392,11 +424,8 @@ export class TransactionStore {
       otherActive.length > 0 &&
       (cookiePairsHeaderBytes([...otherActive, newTxPair]) >
         TRANSACTION_COOKIE_HEADER_LIMIT_BYTES ||
-        cookiePairsHeaderBytes([
-          ...existingSessionPairs,
-          ...otherActive,
-          newTxPair,
-        ]) > AUTH_COOKIE_HEADER_LIMIT_BYTES)
+        cookiePairsHeaderBytes([...sessionPairs, ...otherActive, newTxPair]) >
+          AUTH_COOKIE_HEADER_LIMIT_BYTES)
     ) {
       const oldest = otherActive.shift();
       if (oldest) {
@@ -509,6 +538,29 @@ export class TransactionStore {
       return undefined;
     }
     return Number(suffix);
+  }
+
+  /**
+   * Adds the room a signed-in session still needs for overlays it has not
+   * written yet: a `Touch` overlay, and a rotation-only `Refresh` overlay when
+   * the session holds authorization cookies.
+   */
+  private withSessionOverlayReserves(
+    pairs: Array<{ name: string; value: string }>,
+  ): Array<{ name: string; value: string }> {
+    const prefix = this.sessionCookieName;
+    if (!prefix || pairs.length === 0) {
+      return pairs;
+    }
+    const isPart = (name: string, part: string) =>
+      name === `${prefix}.${part}` || name.startsWith(`${prefix}.${part}.`);
+    if (!pairs.some(({ name }) => isPart(name, 'Session'))) {
+      return pairs;
+    }
+    return withOverlayReserves(pairs, prefix, {
+      touch: this.reserveTouchOverlay,
+      refresh: pairs.some(({ name }) => isPart(name, 'Authorization')),
+    });
   }
 
   private getExistingSessionCookies(): Array<{ name: string; value: string }> {

@@ -53,6 +53,50 @@ export const REFRESH_COOKIE_HEADER_LIMIT_BYTES = 3800;
  */
 export const TRANSACTION_COOKIE_HEADER_LIMIT_BYTES = 4 * 1024;
 
+/**
+ * Cookie header allowance held back for a rotation-only `Refresh` overlay
+ * (a rotated refresh token without its access token) that a session has not
+ * written yet. Fits refresh tokens up to about 512 characters once sealed.
+ */
+export const REFRESH_ROTATION_RESERVE_BYTES = 1152;
+
+/**
+ * Adds placeholder pairs for overlay cookies a session will need but has not
+ * written yet, so budget checks hold their room back.
+ *
+ * @param pairs - Cookies already in the request's `Cookie` header.
+ * @param prefix - The session cookie name.
+ * @param reserve - Which overlays to hold room for when they are missing.
+ */
+export function withOverlayReserves(
+  pairs: ReadonlyArray<{ name: string; value: string }>,
+  prefix: string,
+  reserve: { touch: boolean; refresh: boolean },
+): Array<{ name: string; value: string }> {
+  const result = [...pairs];
+  const missing = (type: 'Touch' | 'Refresh') =>
+    !pairs.some(
+      ({ name, value }) =>
+        value.length > 0 &&
+        (name === `${prefix}.${type}.0` || name === `${prefix}.${type}.1`),
+    );
+  const placeholder = (name: string, bytes: number) => ({
+    name,
+    value: 'x'.repeat(Math.max(1, bytes - name.length - 1)),
+  });
+  if (reserve.touch && missing('Touch')) {
+    result.push(
+      placeholder(`${prefix}.Touch.0`, TOUCH_COOKIE_HEADER_LIMIT_BYTES),
+    );
+  }
+  if (reserve.refresh && missing('Refresh')) {
+    result.push(
+      placeholder(`${prefix}.Refresh.0`, REFRESH_ROTATION_RESERVE_BYTES),
+    );
+  }
+  return result;
+}
+
 /** Include the previous per-login format for cleanup during upgrades. */
 export function sessionOverlays(cookies: CookieStore, prefix: string) {
   const root = `${prefix}.`;

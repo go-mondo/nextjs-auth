@@ -1365,6 +1365,130 @@ describe('NewStatelessSessionStore', () => {
   });
 });
 
+describe('overlay headroom', () => {
+  function largeSession(accessTokenBytes = 4000) {
+    const session = createSession({
+      accessToken: 'a'.repeat(accessTokenBytes),
+    });
+    session.authentication = { idToken: 'i'.repeat(3600) };
+    return session;
+  }
+
+  it('keeps room for the first touch after caching a full refresh grant', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const jar = new Jar();
+    const store = createStore(jar);
+    // About 10.8 KB of base cookies leaves room for a 2.2 KB refreshed access
+    // token, but not for that token plus a later Touch overlay.
+    await store.set(largeSession(3200));
+    const baseBytes = cookiePairsHeaderBytes(jar.getAll());
+    expect(baseBytes).toBeGreaterThan(10_500);
+    expect(baseBytes).toBeLessThanOrEqual(SESSION_COOKIE_HEADER_LIMIT_BYTES);
+    expect(jar.names().some((name) => name.startsWith(NAMES.touch))).toBe(
+      false,
+    );
+
+    const loaded = await store.get();
+    if (!loaded?.authorization) throw new Error('Expected a session');
+    loaded.authorization = {
+      ...loaded.authorization,
+      accessToken: 'j'.repeat(2200),
+      refreshToken: 'rt-rotated',
+    };
+    await store.updateAuthorization(loaded);
+
+    for (let i = 0; i < 3; i++) {
+      await expect(store.touch()).resolves.toBeDefined();
+    }
+    expect(warn).not.toHaveBeenCalled();
+    expect(jar.names().some((name) => name.startsWith(NAMES.touch))).toBe(true);
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
+    expect((await store.get())?.authorization?.refreshToken).toBe('rt-rotated');
+    warn.mockRestore();
+  });
+
+  it('keeps room for touches and refresh rotations alongside pending logins', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const config = createTestConfig();
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+    await store.set(largeSession());
+
+    const transactions = transactionStoreFactory(config, jar);
+    for (const state of ['a', 'b', 'c']) {
+      await transactions.save({
+        state: state.repeat(43),
+        nonce: 'n'.repeat(43),
+        code_verifier: 'v'.repeat(43),
+        return_to: `https://app.example.com/reports?filters=${'f'.repeat(300)}`,
+      });
+    }
+    expect(await transactions.hasActiveTransactions()).toBe(true);
+
+    await expect(store.touch()).resolves.toBeDefined();
+    const loaded = await store.get();
+    if (!loaded?.authorization) throw new Error('Expected a session');
+    loaded.authorization = {
+      ...loaded.authorization,
+      refreshToken: 'r'.repeat(400),
+    };
+    await store.updateAuthorization(loaded);
+
+    expect(warn).not.toHaveBeenCalled();
+    expect(jar.names().some((name) => name.startsWith(NAMES.touch))).toBe(true);
+    expect((await store.get())?.authorization?.refreshToken).toBe(
+      'r'.repeat(400),
+    );
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
+    warn.mockRestore();
+  });
+
+  it('still starts a login when reserving overlay room would leave none', async () => {
+    const config = createTestConfig();
+    const jar = new Jar();
+    await new NewStatelessSessionStore(config, () => jar).set(largeSession());
+    const transactions = transactionStoreFactory(config, jar);
+
+    await transactions.save({
+      state: 's'.repeat(43),
+      nonce: 'n'.repeat(43),
+      code_verifier: 'v'.repeat(43),
+      return_to: 'https://app.example.com/dashboard',
+    });
+
+    expect(await transactions.hasActiveTransactions()).toBe(true);
+    expect(cookiePairsHeaderBytes(jar.getAll())).toBeLessThanOrEqual(
+      AUTH_COOKIE_HEADER_LIMIT_BYTES,
+    );
+  });
+
+  it('returns the current session when a touch cannot be written', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const jar = new Jar();
+    const store = createStore(jar);
+    const session = createSession();
+    session.updatedAt -= 60;
+    await store.set(session);
+    const before = await store.get();
+    if (!before) throw new Error('Expected a session');
+
+    vi.spyOn(jar, 'set').mockImplementation(() => {
+      throw new Error('Cookie header too large');
+    });
+    const touched = await store.touch();
+
+    expect(touched?.user.sub).toBe('user_123');
+    expect(touched?.updatedAt).toBe(before.updatedAt);
+    expect(touched?.expiresAt).toBe(before.expiresAt);
+    expect(warn).toHaveBeenCalledOnce();
+    warn.mockRestore();
+  });
+});
+
 /** A browser's cookies for one origin: a write with `maxAge: 0` removes one. */
 class Jar implements CookieStore {
   readonly writes: Array<{
