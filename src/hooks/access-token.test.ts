@@ -743,6 +743,38 @@ describe('createAccessTokenProvider', () => {
 
     provider.dispose();
   });
+
+  it('isolates per-caller AbortSignal so one caller aborting does not abort concurrent waiters', async () => {
+    let resolveToken!: (value: unknown) => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveToken = resolve;
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const provider = createAccessTokenProvider();
+    const acA = new AbortController();
+    const acB = new AbortController();
+
+    const callerA = provider.getAccessToken({
+      request: { signal: acA.signal },
+    });
+    const callerB = provider.getAccessToken({
+      request: { signal: acB.signal },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    acA.abort(new Error('caller-a-cancelled'));
+    await expect(callerA).rejects.toThrow('caller-a-cancelled');
+
+    resolveToken(tokenResponse('shared-token-for-b'));
+    await expect(callerB).resolves.toMatchObject({
+      accessToken: 'shared-token-for-b',
+    });
+    provider.dispose();
+  });
 });
 
 const RESOURCE_A = 'https://api.example.com/workspaces/tenant_a';

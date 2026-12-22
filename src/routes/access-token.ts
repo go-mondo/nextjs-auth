@@ -4,6 +4,7 @@ import { ConfigError } from '../errors/config';
 import {
   isLoopbackHost,
   NO_STORE_CACHE_CONTROL,
+  resolveTrustedRequestOrigin,
   verifySameOriginRequest,
 } from '../http/url';
 import {
@@ -91,12 +92,37 @@ export const accessTokenHandlerFactory =
     const allowedResourceSet = allowedResources
       ? new Set(allowedResources)
       : undefined;
+    if (
+      allowedResourceSet &&
+      staticOptions.resource !== undefined &&
+      !allowedResourceSet.has(staticOptions.resource)
+    ) {
+      throw new ConfigError([
+        {
+          path: ['resource'],
+          message: 'Configured resource must be included in allowedResources.',
+        },
+      ]);
+    }
+
     const staticScopeList = parseScopeList(staticOptions.scopes);
-    const permittedScopeSet = allowedScopes
+    const explicitAllowedScopeSet = allowedScopes
       ? new Set(parseScopeList(allowedScopes))
-      : staticScopeList.length > 0
-        ? new Set(staticScopeList)
-        : undefined;
+      : undefined;
+    if (
+      explicitAllowedScopeSet &&
+      staticScopeList.some((scope) => !explicitAllowedScopeSet.has(scope))
+    ) {
+      throw new ConfigError([
+        {
+          path: ['scopes'],
+          message: 'Configured scopes must be included in allowedScopes.',
+        },
+      ]);
+    }
+    const permittedScopeSet =
+      explicitAllowedScopeSet ??
+      (staticScopeList.length > 0 ? new Set(staticScopeList) : undefined);
 
     return async (req: Request): Promise<Response> => {
       if (req.method !== 'GET' && req.method !== 'POST') {
@@ -110,8 +136,11 @@ export const accessTokenHandlerFactory =
       }
 
       if (
-        req.method === 'POST' &&
-        !verifySameOriginRequest(instance.config, req)
+        (req.method === 'POST' &&
+          !verifySameOriginRequest(instance.config, req)) ||
+        (req.method === 'GET' &&
+          (!resolveTrustedRequestOrigin(instance.config, req.url) ||
+            req.headers.get('sec-fetch-site')?.toLowerCase() === 'cross-site'))
       ) {
         return Response.json(
           {
@@ -136,6 +165,23 @@ export const accessTokenHandlerFactory =
 
         const token =
           await getAccessTokenFactory<UserClaims>(instance)(resolvedOptions);
+
+        if (explicitAllowedScopeSet) {
+          const returnedScopes = parseScopeList(token.scope);
+          const hasDisallowed = returnedScopes.some(
+            (scope) => !explicitAllowedScopeSet.has(scope),
+          );
+          if (
+            hasDisallowed ||
+            (resolvedOptions.scopes === undefined &&
+              returnedScopes.length === 0)
+          ) {
+            throw new AccessTokenError(
+              AccessTokenErrorCode.INSUFFICIENT_SCOPE,
+              'The access token includes scopes not permitted by this application.',
+            );
+          }
+        }
 
         if (transform) {
           const projected = transform(token);
@@ -190,6 +236,20 @@ function enforcePolicy(
     ...(requestOptions ?? {}),
   };
 
+  // Prevent browser requests from weakening server-enforced freshness options.
+  if (staticOptions.refresh === true) {
+    merged.refresh = true;
+  }
+  if (
+    staticOptions.refreshBeforeExpiresIn !== undefined &&
+    requestOptions?.refreshBeforeExpiresIn !== undefined
+  ) {
+    merged.refreshBeforeExpiresIn = Math.max(
+      staticOptions.refreshBeforeExpiresIn,
+      requestOptions.refreshBeforeExpiresIn,
+    );
+  }
+
   // Enforce resource policy independently of request defaults.
   if (allowedResourceSet) {
     if (
@@ -222,16 +282,19 @@ function enforcePolicy(
   }
 
   // Enforce scope policy independently of request defaults.
-  if (permittedScopeSet && requestOptions?.scopes !== undefined) {
-    const requestedScopes = parseScopeList(requestOptions.scopes);
-    const disallowed = requestedScopes.some(
-      (scope) => !permittedScopeSet.has(scope),
-    );
-    if (disallowed) {
-      throw new AccessTokenError(
-        AccessTokenErrorCode.INSUFFICIENT_SCOPE,
-        'One or more requested scopes are not permitted by this application.',
+  if (permittedScopeSet) {
+    for (const candidateScopes of [requestOptions?.scopes, merged.scopes]) {
+      if (candidateScopes === undefined) continue;
+      const requestedScopes = parseScopeList(candidateScopes);
+      const disallowed = requestedScopes.some(
+        (scope) => !permittedScopeSet.has(scope),
       );
+      if (disallowed) {
+        throw new AccessTokenError(
+          AccessTokenErrorCode.INSUFFICIENT_SCOPE,
+          'One or more requested scopes are not permitted by this application.',
+        );
+      }
     }
   }
 

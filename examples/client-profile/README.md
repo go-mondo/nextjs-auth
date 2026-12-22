@@ -5,8 +5,17 @@ component.
 
 ## Setup
 
+From the repository root, install dependencies and build the SDK first:
+
 ```sh
-cp .env.example .env.local
+pnpm install
+pnpm run build
+```
+
+Then configure the example environment and start the dev server:
+
+```sh
+cp examples/client-profile/.env.example examples/client-profile/.env.local
 # Generate an independent 32+ byte secret for this environment:
 openssl rand -hex 32
 pnpm --filter @go-mondo/auth-js-example-client-profile dev

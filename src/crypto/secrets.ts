@@ -57,20 +57,28 @@ export function deriveSecretId(secret: string): number {
  */
 export function getSecretKeyring(config: Config): SecretKeyring {
   if (isSecretMap(config.secret)) {
-    const all: Secrets = {};
+    const all: Secrets = Object.create(null);
     let activeId = -1;
 
     for (const [rawId, secret] of Object.entries(config.secret)) {
       const id = Number(rawId);
+      if (!Number.isSafeInteger(id) || id <= 0) {
+        throw new Error(
+          `Invalid secret identifier "${rawId}": must be a positive safe integer.`,
+        );
+      }
       all[id] = secret;
       if (id > activeId) {
         activeId = id;
       }
     }
 
+    const active: Secrets = Object.create(null);
+    active[activeId] = all[activeId] as string;
+
     return {
       activeId,
-      active: { [activeId]: all[activeId] as string },
+      active,
       all,
     };
   }
@@ -79,7 +87,7 @@ export function getSecretKeyring(config: Config): SecretKeyring {
     ? config.secret
     : [config.secret];
 
-  const all: Secrets = {};
+  const all: Secrets = Object.create(null);
   let activeId = -1;
 
   for (const [index, secret] of secretsArray.entries()) {
@@ -90,9 +98,12 @@ export function getSecretKeyring(config: Config): SecretKeyring {
     }
   }
 
+  const active: Secrets = Object.create(null);
+  active[activeId] = secretsArray[0] as string;
+
   return {
     activeId,
-    active: { [activeId]: secretsArray[0] as string },
+    active,
     all,
   };
 }

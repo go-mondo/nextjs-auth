@@ -306,6 +306,39 @@ describe('fetchUserProfile', () => {
     expect(queryClientMock.invalidateQueries).not.toHaveBeenCalled();
     provider.dispose();
   });
+
+  it('does not trigger logout when a valid 200 profile projection omits sub after a signed-in user', async () => {
+    const events: string[] = [];
+    const { subscribeAuthStateChange } = await import('./auth-sync');
+    const unsub = subscribeAuthStateChange((e) => events.push(e.reason));
+    try {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ user: { sub: 'alice', tnt: 'tenant' } }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ user: { tnt: 'tenant', name: 'Alice' } }),
+        });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await expect(fetchUserProfile()).resolves.toEqual({
+        sub: 'alice',
+        tnt: 'tenant',
+      });
+      await expect(fetchUserProfile({ route: '/api/me' })).resolves.toEqual({
+        tnt: 'tenant',
+        name: 'Alice',
+      });
+      expect(events).toEqual([]);
+    } finally {
+      unsub();
+    }
+  });
 });
 
 function mockFetch(response: Partial<Response> & { json: () => Promise<any> }) {

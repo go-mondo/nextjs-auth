@@ -131,18 +131,24 @@ export async function redirectToLogin(
 
   isRedirectingToLogin = true;
 
-  if (replace) {
-    window.location.replace(url);
-  } else {
-    window.location.assign(url);
+  try {
+    if (replace) {
+      window.location.replace(url);
+    } else {
+      window.location.assign(url);
+    }
+  } catch (error) {
+    isRedirectingToLogin = false;
+    throw error;
   }
 
-  // Clear the guard when the new page loads (the login page).
-  window.addEventListener(
-    'load',
-    () => {
+  // Clear the guard on load, pagehide, or bfcache restore (pageshow).
+  if (typeof window.addEventListener === 'function') {
+    const reset = () => {
       isRedirectingToLogin = false;
-    },
-    { once: true },
-  );
+    };
+    window.addEventListener('pageshow', reset, { once: true });
+    window.addEventListener('pagehide', reset, { once: true });
+    window.addEventListener('load', reset, { once: true });
+  }
 }

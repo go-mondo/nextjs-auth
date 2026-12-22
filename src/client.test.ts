@@ -232,6 +232,30 @@ describe('MondoAuthClient', () => {
 
     await expect(auth.getSession()).resolves.toBe(session);
   });
+
+  it('blocks percent-encoded path traversal and empty publicPaths entries in proxy', async () => {
+    mockStore(undefined);
+    const auth = createConfiguredAuth();
+
+    for (const traversal of [
+      '/pricing/%2e%2e/admin',
+      '/pricing/..%2fadmin',
+      '/pricing/%5c..%5cadmin',
+      '/pricing/%E0%A4%A',
+    ]) {
+      const response = await auth.proxy(
+        new Request(`https://app.example.com${traversal}`),
+        { publicPaths: ['/pricing'] },
+      );
+      expect(response?.status).toBe(303);
+    }
+
+    const rootWithEmptyPublicPath = await auth.proxy(
+      new Request('https://app.example.com/'),
+      { publicPaths: ['', '///'] },
+    );
+    expect(rootWithEmptyPublicPath?.status).toBe(303);
+  });
 });
 
 function createConfiguredAuth() {

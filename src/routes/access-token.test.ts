@@ -338,6 +338,83 @@ describe('accessTokenHandlerFactory', () => {
       handler()(new Request('https://app.example.com')),
     ).rejects.toThrow('boom');
   });
+
+  it('enforces allowedScopes on GET and empty POST, validates static policy, preserves monotonic freshness, and blocks cross-site GET', async () => {
+    // Factory rejects static scopes/resource outside allowlists.
+    expect(() =>
+      handler({
+        scopes: ['admin:write'],
+        allowedScopes: ['profile'],
+      }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      handler({
+        resource: 'https://evil.example.com/api',
+        allowedResources: [RESOURCE],
+      }),
+    ).toThrow(ConfigError);
+
+    // Over-scoped cached token is rejected on GET and POST {} when allowedScopes is set.
+    mocks.getAccessToken.mockResolvedValue({
+      accessToken: 'broad-token',
+      expiresAt: 123,
+      scope: 'openid profile admin:write',
+    });
+    const scopedRoute = handler({ allowedScopes: ['profile'] });
+    expect(
+      (await scopedRoute(new Request('https://app.example.com'))).status,
+    ).toBe(403);
+    expect((await scopedRoute(post({}))).status).toBe(403);
+
+    // Unscoped token with no requested scopes fails closed under allowedScopes.
+    mocks.getAccessToken.mockResolvedValue({
+      accessToken: 'unknown-scope-token',
+      expiresAt: 123,
+    });
+    expect(
+      (await scopedRoute(new Request('https://app.example.com'))).status,
+    ).toBe(403);
+
+    // Token strictly within allowedScopes succeeds.
+    mocks.getAccessToken.mockResolvedValue({
+      accessToken: 'narrow-token',
+      expiresAt: 123,
+      scope: 'profile',
+    });
+    expect(
+      (await scopedRoute(new Request('https://app.example.com'))).status,
+    ).toBe(200);
+
+    // Browser POST cannot weaken static freshness options.
+    mocks.getAccessToken.mockClear();
+    const freshRoute = handler({
+      refresh: true,
+      refreshBeforeExpiresIn: 300,
+    });
+    await freshRoute(post({ refresh: false, refreshBeforeExpiresIn: 0 }));
+    expect(mocks.getAccessToken).toHaveBeenCalledWith({
+      refresh: true,
+      refreshBeforeExpiresIn: 300,
+    });
+
+    // GET rejects untrusted hosts and cross-site Fetch Metadata.
+    expect(
+      (
+        await handler()(
+          new Request('https://evil.example.com/auth/access-token'),
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await handler()(
+          new Request('https://app.example.com/auth/access-token', {
+            headers: { 'sec-fetch-site': 'cross-site' },
+          }),
+        )
+      ).status,
+    ).toBe(403);
+  });
 });
 
 const RESOURCE = 'https://api.example.com/workspaces/tenant_123';

@@ -59,14 +59,32 @@ export const TRANSACTION_COOKIE_HEADER_LIMIT_BYTES =
 /** Include the previous per-login format for cleanup during upgrades. */
 export function sessionOverlays(cookies: CookieStore, prefix: string) {
   const root = `${prefix}.`;
-  return (cookies.getAll?.() ?? []).filter(
-    ({ name, value }) =>
-      value &&
-      name.startsWith(root) &&
+  const seen = new Map<string, { name: string; value: string }>();
+
+  // Always probe the 4 fixed overlay slot names so stores without getAll()
+  // still clean up and budget active overlays accurately.
+  for (const suffix of ['Touch.0', 'Touch.1', 'Refresh.0', 'Refresh.1']) {
+    const name = `${root}${suffix}`;
+    const value = cookies.get(name)?.value;
+    if (value) {
+      seen.set(name, { name, value });
+    }
+  }
+
+  for (const entry of cookies.getAll?.() ?? []) {
+    if (
+      entry.value &&
+      entry.name.startsWith(root) &&
       /^(Touch|Refresh)\.(?:[01]|[A-Za-z0-9_-]{22})$/.test(
-        name.slice(root.length),
-      ),
-  );
+        entry.name.slice(root.length),
+      ) &&
+      !seen.has(entry.name)
+    ) {
+      seen.set(entry.name, entry);
+    }
+  }
+
+  return [...seen.values()];
 }
 
 /** The first piece leads with the last piece's index and a `.`: one digit, since there are at most 10 pieces. */
@@ -106,7 +124,7 @@ export class SealedCookies {
     this.ttl = ttl;
     // `iron-session`'s own expiry, a minute short of the seal's, unless the caller set one.
     this.options = {
-      maxAge: Math.max(0, ttl - 60),
+      maxAge: Math.floor(Math.max(0, ttl - 60)),
       ...options,
       httpOnly: true,
     };
@@ -130,11 +148,15 @@ export class SealedCookies {
   }
 
   async unseal<T>(seal: string): Promise<T | undefined> {
-    const { data } = await unsealData<{ data?: T }>(seal, {
-      password: this.unsealSecrets,
-      ttl: this.ttl,
-    });
-    return data ?? undefined;
+    try {
+      const { data } = await unsealData<{ data?: T }>(seal, {
+        password: this.unsealSecrets,
+        ttl: this.ttl,
+      });
+      return data ?? undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**

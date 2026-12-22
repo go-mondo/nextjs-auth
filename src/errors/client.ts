@@ -17,6 +17,7 @@ export enum FetchAccessTokenErrorCode {
  * parsing the message text.
  */
 export class FetchAccessTokenError extends AuthError {
+  protected static override readonly brandName = 'FetchAccessTokenError';
   /**
    * The HTTP status code returned by the access-token route.
    */

@@ -10,6 +10,8 @@ import type {
 } from './types';
 import { epoch, resolveTokenExpiresAt, sanitizeRecord } from './utils';
 
+const SESSION_BRAND = Symbol.for('@go-mondo/auth-js/Session');
+
 const RESERVED_SESSION_PROPERTIES = new Set([
   'user',
   'issuedAt',
@@ -128,6 +130,20 @@ export class Session<UserClaims extends Claims = Claims>
       this.extensions = props.extensions;
     }
     this.sid = props.sid;
+    Object.defineProperty(this, SESSION_BRAND, {
+      value: true,
+      enumerable: false,
+    });
+  }
+
+  static [Symbol.hasInstance](instance: unknown): boolean {
+    if (typeof instance !== 'object' || instance === null) {
+      return false;
+    }
+    return (
+      Object.prototype.isPrototypeOf.call(Session.prototype, instance) ||
+      (instance as Record<symbol, unknown>)[SESSION_BRAND] === true
+    );
   }
 }
 

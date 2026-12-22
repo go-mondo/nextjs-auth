@@ -440,6 +440,91 @@ describe('getConfig', () => {
       'Application routes mounted by the auth client.',
     );
   });
+
+  it('rejects backslash paths, malformed trusted hosts, case-insensitive __host- violations, fractional durations, unsafe secret IDs, and route collisions', () => {
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        routes: { loginError: '/\\evil.com' },
+      }),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        session: { cookie: { path: '/;SameSite=None' } },
+      }),
+    ).toThrow(ConfigError);
+
+    for (const badHost of [
+      'user:pass@example.com',
+      'example.com\\',
+      '*.com.',
+    ]) {
+      expect(() =>
+        getConfig({ ...validConfig, trustedHosts: [badHost] }),
+      ).toThrow(ConfigError);
+    }
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        session: { name: '__host-app', cookie: { secure: false } },
+      }),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        session: { absoluteDuration: 60.5 },
+      }),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        secret: { '202612220447530001': validConfig.secret },
+      }),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        baseURL: 'https://app.example.com/subpath',
+      }),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        baseURL: 'https://app.example.com?foo=bar',
+      }),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        routes: { login: '/auth/same', callback: '/auth/same' },
+      }),
+    ).toThrow(ConfigError);
+
+    expect(() =>
+      getConfig({
+        ...validConfig,
+        routes: { login: '' },
+      }),
+    ).toThrow(ConfigError);
+
+    process.env.APP_BASE_URL = 'HTTPS://app.example.com';
+    expect(
+      getConfig({
+        secret: validConfig.secret,
+        issuerBaseURL: validConfig.issuerBaseURL,
+        clientId: validConfig.clientId,
+        clientSecret: validConfig.clientSecret,
+      }).baseURL,
+    ).toBe('HTTPS://app.example.com');
+  });
 });
 
 function clearEnv() {

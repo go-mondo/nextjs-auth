@@ -967,6 +967,140 @@ describe('NewStatelessSessionStore', () => {
     await expect(store.set(largeSession)).resolves.toBeUndefined();
     expect(response.headers.getSetCookie().length).toBeGreaterThan(1);
   });
+
+  it('refuses cross-session overlay backup recovery when an unrelated session supplies its own overlay cookies', async () => {
+    const config = createTestConfig();
+
+    // Victim logs in and rotates tokens twice so worker memory holds Victim's latest backup.
+    const victimJar = new Jar();
+    const victimStore = new NewStatelessSessionStore(config, () => victimJar);
+    const victimBase = createSession({
+      accessToken: 'victim-at-0',
+      refreshToken: 'victim-rt-0',
+    });
+    victimBase.user = { tnt: 'tenant', sub: 'victim' };
+    await victimStore.set(victimBase);
+    const staleVictimBaseJar = victimJar.clone();
+
+    const v1 = await victimStore.get();
+    if (!v1?.authorization) throw new Error('Expected victim session.');
+    v1.authorization = {
+      ...v1.authorization,
+      accessToken: 'victim-at-1',
+      refreshToken: 'victim-rt-1',
+    };
+    await victimStore.updateAuthorization(v1);
+
+    // Attacker logs in separately (NOT a predecessor of Victim) and rotates twice to get Refresh.0 & Refresh.1.
+    const attackerJar = new Jar();
+    const attackerStore = new NewStatelessSessionStore(
+      config,
+      () => attackerJar,
+    );
+    const attackerSession = createSession({
+      accessToken: 'attacker-at-0',
+      refreshToken: 'attacker-rt-0',
+    });
+    attackerSession.user = { tnt: 'tenant', sub: 'attacker' };
+    await attackerStore.set(attackerSession);
+    for (let i = 1; i <= 2; i++) {
+      const a = await attackerStore.get();
+      if (!a?.authorization) throw new Error('Expected attacker session.');
+      a.authorization = {
+        ...a.authorization,
+        accessToken: `attacker-at-${i}`,
+        refreshToken: `attacker-rt-${i}`,
+      };
+      await attackerStore.updateAuthorization(a);
+    }
+
+    // Attacker pairs Victim's stale base cookies with Attacker's own valid Refresh.0 and Refresh.1.
+    const forgedJar = staleVictimBaseJar.clone();
+    for (const slot of ['0', '1']) {
+      const val = attackerJar.get(`${NAMES.refresh}.${slot}`)?.value;
+      if (val) forgedJar.set(`${NAMES.refresh}.${slot}`, val);
+    }
+
+    const resolved = await new NewStatelessSessionStore(
+      config,
+      () => forgedJar,
+    ).get();
+    // Must NOT recover Victim's newest rotated credentials from worker memory!
+    expect(resolved?.authorization?.accessToken).toBe('victim-at-0');
+    expect(resolved?.authorization?.refreshToken).toBe('victim-rt-0');
+  });
+
+  it('ignores malformed overlay cookies (including bad mac prefix and Object.prototype passwordId) without breaking a valid session', async () => {
+    const jar = new Jar();
+    const store = createStore(jar);
+    await store.set(createSession({ refreshToken: 'r-ok' }));
+
+    jar.set(`${NAMES.refresh}.0`, 'BAD*1*2*3*4*5*6*7~2');
+    jar.set(`${NAMES.refresh}.1`, 'Fe26.2*toString*a*b*c**d*e~2');
+    jar.set(`${NAMES.touch}.0`, 'Fe26.2*1*2*3*4*abc*6*7~2');
+
+    await expect(store.get()).resolves.toMatchObject({
+      authorization: { refreshToken: 'r-ok' },
+    });
+  });
+
+  it('clears fixed overlay cookies on delete even when CookieStore omits optional getAll()', async () => {
+    const backing = new Jar();
+    const minimalStore: CookieStore = {
+      get: (name) => backing.get(name),
+      set: (...args: unknown[]) =>
+        (backing.set as (...params: unknown[]) => void)(...args),
+    };
+    const config = createTestConfig();
+    const store = new NewStatelessSessionStore(config, () => minimalStore);
+    const session = createSession({ refreshToken: 'r1' });
+    await store.set(session);
+    await store.touch();
+    const loaded = await store.get();
+    if (!loaded?.authorization) throw new Error('Expected session.');
+    loaded.authorization = { ...loaded.authorization, refreshToken: 'r2' };
+    await store.updateAuthorization(loaded);
+
+    expect(backing.has(`${NAMES.touch}.0`)).toBe(true);
+    expect(backing.has(`${NAMES.refresh}.0`)).toBe(true);
+
+    await store.delete();
+    expect(backing.names()).toEqual([]);
+  });
+
+  it('blocks post-logout overlay writes so in-flight refresh or touch cannot emit Set-Cookie or resurrect backups', async () => {
+    const config = createTestConfig();
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+    await store.set(createSession({ refreshToken: 'r1' }));
+    const inFlightJar = jar.clone();
+    const inFlightSession = await new NewStatelessSessionStore(
+      config,
+      () => inFlightJar,
+    ).get();
+    if (!inFlightSession?.authorization) throw new Error('Expected session.');
+
+    // Logout deletes session and records overlay tombstones.
+    await store.delete();
+
+    // Delayed refresh write from the logged-out session must throw and emit zero Set-Cookie writes.
+    inFlightJar.writes.length = 0;
+    inFlightSession.authorization = {
+      ...inFlightSession.authorization,
+      refreshToken: 'r2-post-logout',
+    };
+    await expect(
+      new NewStatelessSessionStore(
+        config,
+        () => inFlightJar,
+      ).updateAuthorization(inFlightSession),
+    ).rejects.toThrow(/logged out/i);
+    expect(inFlightJar.writes).toEqual([]);
+
+    // Delayed touch write from the logged-out session is silently skipped with zero writes.
+    await new NewStatelessSessionStore(config, () => inFlightJar).touch();
+    expect(inFlightJar.writes).toEqual([]);
+  });
 });
 
 /** A browser's cookies for one origin: a write with `maxAge: 0` removes one. */

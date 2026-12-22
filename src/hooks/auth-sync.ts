@@ -66,14 +66,41 @@ let missingSessionLatched = false;
 let latchedIdentity: ProfileIdentity | null | undefined;
 let observedSignedOutSinceLatch = false;
 let logoutPending: LogoutPendingState | undefined;
+let lastExpiredPendingLogout:
+  | { generation: number; subject: string | null }
+  | undefined;
 let authGeneration = 0;
 let eventCounter = 0;
 
 function settleExpiredLogoutPending(): void {
   if (logoutPending && Date.now() >= logoutPending.expiresAt) {
+    const expiredSubject = logoutPending.subject;
     logoutPending = undefined;
     authGeneration += 1;
+    lastExpiredPendingLogout = {
+      generation: authGeneration,
+      subject: expiredSubject,
+    };
   }
+}
+
+/**
+ * Returns the expired pending-logout subject when `authGeneration` moved since
+ * `startGeneration` solely because a pending-logout window timed out (with no
+ * intervening logout, identity change, or clear event).
+ */
+export function getExpiredPendingLogoutSince(
+  startGeneration: number,
+): { subject: string | null } | undefined {
+  const current = getAuthGeneration();
+  if (
+    lastExpiredPendingLogout &&
+    current === startGeneration + 1 &&
+    lastExpiredPendingLogout.generation === current
+  ) {
+    return { subject: lastExpiredPendingLogout.subject };
+  }
+  return undefined;
 }
 
 /**
@@ -195,18 +222,21 @@ function publishAuthStateChange(
     pending?: boolean;
     sessionMissing?: boolean;
     commitProfile?: () => void;
+    identity?: ProfileIdentity;
   },
 ): number {
   settleExpiredLogoutPending();
   const outgoing = cachedIdentity() ?? lastIdentity;
   authGeneration += 1;
+  lastExpiredPendingLogout = undefined;
 
   const isPendingLogout = reason === 'logout' && options?.pending !== false;
 
   if (reason === 'logout') {
-    const outgoingSubject = outgoing?.subject ?? null;
+    const outgoingSubject = outgoing?.subject ?? subject ?? null;
     if (!refreshFailureLatched && !missingSessionLatched) {
-      latchedIdentity = outgoing;
+      latchedIdentity =
+        outgoing ?? (outgoingSubject ? { subject: outgoingSubject } : outgoing);
       observedSignedOutSinceLatch = false;
     }
     if (isPendingLogout) {
@@ -231,9 +261,7 @@ function publishAuthStateChange(
   } else if (reason === 'identity-change') {
     resetTerminalFailures();
     logoutPending = undefined;
-    if (lastIdentity?.subject !== subject) {
-      lastIdentity = subject ? { subject } : null;
-    }
+    lastIdentity = options?.identity ?? (subject ? { subject } : null);
   }
 
   const wireEvent: AuthStateChangeEvent = {
@@ -450,6 +478,7 @@ function switchIdentity(
   // new tenant from their own session endpoint.
   return publishAuthStateChange('identity-change', identity.subject, source, {
     commitProfile,
+    identity,
   });
 }
 
@@ -531,6 +560,7 @@ export function resetTrackedUserSubject(): void {
   cachedProfile = undefined;
   resetTerminalFailures();
   logoutPending = undefined;
+  lastExpiredPendingLogout = undefined;
   seenNonces.clear();
 }
 
@@ -590,14 +620,16 @@ function handleRemotePayload(raw: unknown): void {
 
   // Deduplicate at the receiver. The sender cannot know whether this tab
   // acquired new credentials since its previous terminal failure.
+  const wasPendingLogout = isLogoutPending();
   const repeated =
     parsed.event.reason === 'logout' &&
     parsed.pending === false &&
     (parsed.sessionMissing === true
-      ? missingSessionLatched
+      ? missingSessionLatched || wasPendingLogout
       : parsed.sessionMissing === false && refreshFailureLatched);
   applyRemoteSubject(parsed.event, parsed.pending, parsed.sessionMissing);
   authGeneration += 1;
+  lastExpiredPendingLogout = undefined;
   emitLocal(parsed.event, repeated);
 }
 
@@ -663,9 +695,10 @@ function applyRemoteSubject(
 ): void {
   if (event.reason === 'logout') {
     const outgoing = cachedIdentity() ?? lastIdentity;
-    const outgoingSubject = outgoing?.subject ?? null;
+    const outgoingSubject = outgoing?.subject ?? event.subject ?? null;
     if (!refreshFailureLatched && !missingSessionLatched) {
-      latchedIdentity = outgoing;
+      latchedIdentity =
+        outgoing ?? (outgoingSubject ? { subject: outgoingSubject } : outgoing);
       observedSignedOutSinceLatch = false;
     }
     if (pending !== false) {

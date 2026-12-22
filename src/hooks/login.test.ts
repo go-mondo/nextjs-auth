@@ -171,4 +171,31 @@ describe('redirectToLogin', () => {
       '/auth/login?returnTo=%2Fcustom-redirect',
     );
   });
+
+  it('resets the redirect guard on pageshow (bfcache restore) and when location.assign throws', async () => {
+    const { redirectToLogin } = await import('./login');
+    const listeners = new Map<string, () => void>();
+    const assign = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        throw new Error('navigation blocked');
+      })
+      .mockImplementation(() => {});
+    vi.stubGlobal('window', {
+      location: { pathname: '/app', search: '', assign },
+      addEventListener: vi.fn((type: string, fn: () => void) => {
+        listeners.set(type, fn);
+      }),
+    });
+
+    // Throwing assign resets the guard so a retry succeeds.
+    await expect(redirectToLogin()).rejects.toThrow('navigation blocked');
+    await redirectToLogin();
+    expect(assign).toHaveBeenCalledTimes(2);
+
+    // Restoring page from bfcache dispatches pageshow, re-arming redirectToLogin.
+    listeners.get('pageshow')?.();
+    await redirectToLogin();
+    expect(assign).toHaveBeenCalledTimes(3);
+  });
 });

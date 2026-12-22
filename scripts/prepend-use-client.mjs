@@ -11,4 +11,15 @@ for (const file of files) {
   }
 
   await writeFile(file, `${directive}\n${source}`);
+
+  const mapFile = `${file}.map`;
+  try {
+    const map = JSON.parse(await readFile(mapFile, 'utf8'));
+    if (typeof map.mappings === 'string') {
+      map.mappings = `;${map.mappings}`;
+      await writeFile(mapFile, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore when no sourcemap is emitted.
+  }
 }

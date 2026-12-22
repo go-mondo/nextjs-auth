@@ -1,5 +1,9 @@
 import type { Config } from '../config/types';
-import { redirect, resolveTrustedRequestOrigin } from '../http/url';
+import {
+  redirect,
+  resolveTrustedRequestOrigin,
+  toSafeRedirect,
+} from '../http/url';
 
 export function redirectToErrorRoute(
   config: Config,
@@ -9,7 +13,9 @@ export function redirectToErrorRoute(
 ): Response {
   const origin =
     resolveTrustedRequestOrigin(config, requestUrl) ?? config.baseURL;
-  const redirectUrl = new URL(route, origin);
+  const safeBaseUrl = new URL(origin);
+  const safeTarget = toSafeRedirect(route, safeBaseUrl) ?? safeBaseUrl.href;
+  const redirectUrl = new URL(safeTarget);
   redirectUrl.searchParams.set('error', error);
 
   return redirect(redirectUrl, 303);

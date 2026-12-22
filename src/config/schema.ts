@@ -34,9 +34,22 @@ const RelativePathSchema = z
   .startsWith('/', 'Must start with "/".')
   .refine((value) => !value.includes('//'), 'Must not contain "//".')
   .refine(
-    (value) => !hasControlCharacters(value),
-    'Must not contain control characters.',
+    (value) => !hasControlCharacters(value) && !/[\\?#;\s]/.test(value),
+    'Must not contain control characters, backslashes, query, fragment, semicolons, or whitespace.',
   )
+  .refine((value) => {
+    try {
+      const parsed = new URL(value, 'https://example.invalid');
+      return (
+        parsed.origin === 'https://example.invalid' &&
+        parsed.pathname === value &&
+        parsed.search === '' &&
+        parsed.hash === ''
+      );
+    } catch {
+      return false;
+    }
+  }, 'Must be a valid application-relative path.')
   .describe(
     'An application-relative path, such as "/auth/login". Double slashes are not allowed.',
   );
@@ -46,15 +59,28 @@ const HttpsOrLoopbackUrlSchema = z
   .url()
   .refine((value) => {
     try {
-      return isHttpsOrLoopbackUrl(new URL(value));
+      const parsed = new URL(value);
+      return (
+        isHttpsOrLoopbackUrl(parsed) &&
+        parsed.search === '' &&
+        parsed.hash === ''
+      );
     } catch {
       return false;
     }
-  }, 'Must use https:// (http:// is allowed only for localhost, 127.0.0.1, or [::1]) and must not include credentials.')
+  }, 'Must use https:// (http:// is allowed only for localhost, 127.0.0.1, or [::1]) and must not include credentials, query strings, or fragments.')
   .transform((value) => value.replace(/\/+$/, ''))
   .describe(
     'An absolute HTTPS URL (or HTTP on loopback for local development). Trailing slashes are removed after parsing.',
   );
+
+const BaseUrlSchema = HttpsOrLoopbackUrlSchema.refine((value) => {
+  try {
+    return new URL(value).pathname === '/';
+  } catch {
+    return false;
+  }
+}, 'baseURL must be an origin without a path component.');
 
 const TrustedHostSchema = z
   .string()
@@ -62,8 +88,8 @@ const TrustedHostSchema = z
   .min(1, 'Trusted host must not be empty.')
   .refine((value) => {
     const stripped = value.replace(/^https?:\/\//i, '');
-    return !hasControlCharacters(stripped) && !/[\s/?#]/.test(stripped);
-  }, 'Trusted host must be a host, wildcard host, or origin without path, query, or whitespace.')
+    return !hasControlCharacters(stripped) && !/[\s/?#@\\]/.test(stripped);
+  }, 'Trusted host must be a host, wildcard host, or origin without path, query, credentials, backslashes, or whitespace.')
   .refine((value) => {
     const normalized = value.toLowerCase();
     const hasScheme = normalized.includes('://');
@@ -78,9 +104,14 @@ const TrustedHostSchema = z
       }
       if (scheme === 'http:') {
         // Only allow http:// for explicit loopback hosts, never wildcards.
-        return (
-          !hostPart.startsWith('*.') && isLoopbackHost(stripPort(hostPart))
-        );
+        if (hostPart.startsWith('*.')) {
+          return false;
+        }
+        try {
+          return isLoopbackHost(new URL(`http://${hostPart}`).hostname);
+        } catch {
+          return false;
+        }
       }
       return true;
     }
@@ -89,16 +120,39 @@ const TrustedHostSchema = z
   }, 'Trusted host must be a valid host, "*.domain" pattern, or https:// origin (http:// only for loopback).');
 
 function isValidHostPattern(hostPart: string): boolean {
-  if (!hostPart) {
+  if (!hostPart || hostPart.includes('@') || hostPart.includes('\\')) {
     return false;
   }
 
   if (hostPart.startsWith('*.')) {
     const suffix = hostPart.slice(2);
-    if (!suffix || suffix.includes('*') || !suffix.includes('.')) {
+    if (
+      !suffix ||
+      suffix.includes('*') ||
+      suffix.startsWith('.') ||
+      suffix.endsWith('.')
+    ) {
       return false;
     }
-    return isValidHostWithOptionalPort(suffix);
+    try {
+      const parsed = new URL(`https://${suffix}`);
+      const hostname = parsed.hostname;
+      if (
+        !hostname ||
+        hostname.endsWith('.') ||
+        !hostname.includes('.') ||
+        parsed.username !== '' ||
+        parsed.password !== '' ||
+        parsed.pathname !== '/' ||
+        parsed.search !== '' ||
+        parsed.hash !== ''
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   if (hostPart.includes('*')) {
@@ -111,19 +165,17 @@ function isValidHostPattern(hostPart: string): boolean {
 function isValidHostWithOptionalPort(value: string): boolean {
   try {
     const parsed = new URL(`https://${value}`);
-    return Boolean(parsed.hostname) && parsed.pathname === '/';
+    return (
+      Boolean(parsed.hostname) &&
+      parsed.username === '' &&
+      parsed.password === '' &&
+      parsed.pathname === '/' &&
+      parsed.search === '' &&
+      parsed.hash === ''
+    );
   } catch {
     return false;
   }
-}
-
-function stripPort(hostPart: string): string {
-  if (hostPart.startsWith('[')) {
-    const end = hostPart.indexOf(']');
-    return end === -1 ? hostPart : hostPart.slice(0, end + 1);
-  }
-  const colon = hostPart.indexOf(':');
-  return colon === -1 ? hostPart : hostPart.slice(0, colon);
 }
 
 const SecretRecordSchema = z
@@ -139,11 +191,14 @@ const SecretRecordSchema = z
     }
 
     for (const key of keys) {
-      if (!POSITIVE_INTEGER_KEY_REGEX.test(key)) {
+      if (
+        !POSITIVE_INTEGER_KEY_REGEX.test(key) ||
+        !Number.isSafeInteger(Number(key))
+      ) {
         ctx.addIssue({
           code: 'custom',
           path: [key],
-          message: 'Secret identifiers must be positive integer strings.',
+          message: 'Secret identifiers must be positive safe integer strings.',
         });
       }
     }
@@ -186,7 +241,13 @@ function validateCookieConfig(
     });
   }
 
-  if (name.startsWith(HOST_COOKIE_PREFIX)) {
+  const lowerName = name.toLowerCase();
+  const isHostPrefix = lowerName.startsWith(HOST_COOKIE_PREFIX.toLowerCase());
+  const isSecurePrefix = lowerName.startsWith(
+    SECURE_COOKIE_PREFIX.toLowerCase(),
+  );
+
+  if (isHostPrefix) {
     if (cookie.domain !== undefined) {
       context.addIssue({
         code: 'custom',
@@ -204,10 +265,7 @@ function validateCookieConfig(
     }
   }
 
-  if (
-    name.startsWith(HOST_COOKIE_PREFIX) ||
-    name.startsWith(SECURE_COOKIE_PREFIX)
-  ) {
+  if (isHostPrefix || isSecurePrefix) {
     if (cookie.secure !== true) {
       context.addIssue({
         code: 'custom',
@@ -230,14 +288,24 @@ function validateCookieConfig(
     (cookie.domain === undefined || COOKIE_DOMAIN_REGEX.test(cookie.domain))
   ) {
     const sampleCookieName = `${name}${sampleNameSuffix}`;
-    const overhead = serialize(sampleCookieName, '', {
-      domain: cookie.domain,
-      path: cookie.path ?? '/',
-      secure: cookie.secure,
-      sameSite: cookie.sameSite,
-      httpOnly: true,
-      maxAge: MAX_SESSION_ABSOLUTE_DURATION,
-    }).length;
+    let overhead: number;
+    try {
+      overhead = serialize(sampleCookieName, '', {
+        domain: cookie.domain,
+        path: cookie.path ?? '/',
+        secure: cookie.secure,
+        sameSite: cookie.sameSite,
+        httpOnly: true,
+        maxAge: MAX_SESSION_ABSOLUTE_DURATION,
+      }).length;
+    } catch {
+      context.addIssue({
+        code: 'custom',
+        path: ['cookie'],
+        message: 'Cookie attributes could not be serialized.',
+      });
+      return;
+    }
 
     if (COOKIE_LIMIT_BYTES - overhead - 2 < MIN_COOKIE_VALUE_ROOM_BYTES) {
       context.addIssue({
@@ -259,14 +327,14 @@ const SessionSchema = z
       .default('__Host-Mondo')
       .describe('Cookie name prefix used for the session cookie set.'),
     idleDuration: z
-      .union([z.number().finite().positive(), z.literal(false)])
+      .union([z.number().int().positive(), z.literal(false)])
       .default(DEFAULT_SESSION_IDLE_DURATION)
       .describe(
         'Idle session duration in seconds. Set to false to disable activity-based session extension.',
       ),
     absoluteDuration: z
       .number()
-      .finite()
+      .int()
       .positive()
       .max(MAX_SESSION_ABSOLUTE_DURATION)
       .default(DEFAULT_SESSION_ABSOLUTE_DURATION)
@@ -372,7 +440,7 @@ const Schema = z
       .describe(
         'Authorization URL parameters. Unknown string, number, and boolean values are preserved for provider-specific options.',
       ),
-    baseURL: HttpsOrLoopbackUrlSchema.describe(
+    baseURL: BaseUrlSchema.describe(
       'Public application origin used to construct default redirect URLs.',
     ),
     trustedHosts: z
@@ -385,7 +453,7 @@ const Schema = z
     clientId: z
       .string()
       .min(1)
-      .describe('OIDC client identifier for this Next.js application.'),
+      .describe('OIDC client identifier for this application.'),
     clientSecret: z
       .string()
       .min(1)
@@ -437,15 +505,33 @@ const Schema = z
         ),
       })
       .superRefine((routes, ctx) => {
-        const authRoutes = new Set(
+        const builtInRoutes: Array<
           [
-            routes.login,
-            routes.callback,
-            routes.logout,
-            routes.session,
-            routes.accessToken,
-          ].filter((route): route is string => typeof route === 'string'),
-        );
+            'login' | 'callback' | 'logout' | 'session' | 'accessToken',
+            string | false,
+          ]
+        > = [
+          ['login', routes.login],
+          ['callback', routes.callback],
+          ['logout', routes.logout],
+          ['session', routes.session],
+          ['accessToken', routes.accessToken],
+        ];
+        const seenBuiltIn = new Map<string, string>();
+        for (const [routeName, routePath] of builtInRoutes) {
+          if (typeof routePath !== 'string') continue;
+          if (seenBuiltIn.has(routePath)) {
+            ctx.addIssue({
+              code: 'custom',
+              message: `Must not collide with routes.${seenBuiltIn.get(routePath)}.`,
+              path: [routeName],
+            });
+          } else {
+            seenBuiltIn.set(routePath, routeName);
+          }
+        }
+
+        const authRoutes = new Set(seenBuiltIn.keys());
 
         for (const routeName of [
           'authorizationError',
@@ -516,6 +602,23 @@ const Schema = z
         );
       })
       .describe('Short-lived state used to verify authorization callbacks.'),
+  })
+  .superRefine((config, ctx) => {
+    const sessionReserved = new Set([
+      `${config.session.name}.Session`,
+      `${config.session.name}.Authorization`,
+      `${config.session.name}.Authentication`,
+      `${config.session.name}.Touch`,
+      `${config.session.name}.Refresh`,
+    ]);
+    if (sessionReserved.has(config.transaction.name)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['transaction', 'name'],
+        message:
+          'Transaction cookie name must not collide with session cookies.',
+      });
+    }
   })
   .describe('Validated configuration for @go-mondo/auth-js.');
 

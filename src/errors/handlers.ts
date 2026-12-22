@@ -36,6 +36,7 @@ class HandlerError extends AuthError {
  * Error thrown when callback handling fails.
  */
 export class CallbackHandlerError extends HandlerError {
+  protected static override readonly brandName = 'CallbackHandlerError';
   public static readonly code: string = 'ERR_CALLBACK_HANDLER_FAILURE';
 
   constructor(cause: HandlerErrorCause) {
@@ -53,6 +54,7 @@ export class CallbackHandlerError extends HandlerError {
  * Error thrown when login handling fails.
  */
 export class LoginHandlerError extends HandlerError {
+  protected static override readonly brandName = 'LoginHandlerError';
   public static readonly code: string = 'ERR_LOGIN_HANDLER_FAILURE';
 
   constructor(cause: HandlerErrorCause) {
@@ -70,6 +72,7 @@ export class LoginHandlerError extends HandlerError {
  * Error thrown when logout handling fails.
  */
 export class LogoutHandlerError extends HandlerError {
+  protected static override readonly brandName = 'LogoutHandlerError';
   public static readonly code: string = 'ERR_LOGOUT_HANDLER_FAILURE';
 
   constructor(cause: HandlerErrorCause) {

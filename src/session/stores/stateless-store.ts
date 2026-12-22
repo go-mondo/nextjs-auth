@@ -2,6 +2,10 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Config } from '../../config/types';
 import { getSecretKeyring } from '../../crypto/secrets';
 import type { CookieProvider, CookieStore } from '../../http/cookies';
+import {
+  isRefreshLineageInvalidated,
+  RefreshGrantInvalidatedError,
+} from '../../oauth/refresh-grant-queue';
 import { MAX_CONCURRENT_TRANSACTIONS } from '../../transactions/store';
 import { Session } from '../model';
 import type {
@@ -14,9 +18,14 @@ import { AbstractSessionStore } from './abstract-store';
 import {
   forgetOverlay,
   getBackup,
+  isOverlayForgotten,
+  isPredecessorBinding,
+  linkTagPredecessors,
   NO_PREVIOUS_LOGIN,
   overlayState,
   rememberOverlay,
+  rememberPredecessor,
+  rememberTagPredecessor,
 } from './overlay-state';
 import {
   AUTH_COOKIE_HEADER_LIMIT_BYTES,
@@ -213,7 +222,9 @@ export class NewStatelessSessionStore<
     }
 
     const [touchOverlay, refreshOverlay] = await Promise.all([
-      this.readOverlay<StoredTouchOverlay>(cookies, 'Touch', sid),
+      this.readOverlay<StoredTouchOverlay>(cookies, 'Touch', sid, {
+        previousTag: sessionEnv.prev,
+      }),
       this.readOverlay<StoredRefreshOverlay>(cookies, 'Refresh', sid, {
         recheck: Boolean((sessionEnv.s ?? 0) & RECHECK_REFRESH_SLOT),
         previousTag: sessionEnv.prev,
@@ -269,12 +280,22 @@ export class NewStatelessSessionStore<
     const { slot, refreshSlot } = decodeSlots(previous);
     const first = visible?.firstRefreshSlot ?? refreshSlot;
     const nextRefresh = (first + (visible?.value?.revision ?? 0) + 1) % 2;
+    const previousRefreshBinding = this.overlayBinding('Refresh', previous.sid);
+    const previousTouchBinding = this.overlayBinding('Touch', previous.sid);
+    const previousTag = previousRefreshBinding.slice(
+      0,
+      NO_PREVIOUS_LOGIN.length,
+    );
+    rememberTagPredecessor(
+      this.config,
+      previousTag,
+      previousTouchBinding,
+      previousRefreshBinding,
+    );
     return {
       slots: 1 - slot + 2 * nextRefresh,
-      previousTag: this.overlayBinding('Refresh', previous.sid).slice(
-        0,
-        NO_PREVIOUS_LOGIN.length,
-      ),
+      previousTag,
+      previousSid: previous.sid,
     };
   }
 
@@ -388,6 +409,24 @@ export class NewStatelessSessionStore<
       );
     }
     this.write(cookies, [...baseWrites, ...this.clearOverlays(cookies)]);
+    if (current?.previousSid) {
+      for (const type of OVERLAY_COOKIE_TYPES) {
+        rememberPredecessor(
+          this.config,
+          this.overlayBinding(type, sid),
+          this.overlayBinding(type, current.previousSid),
+        );
+      }
+    } else if (state.previousTag && state.previousTag !== NO_PREVIOUS_LOGIN) {
+      for (const type of OVERLAY_COOKIE_TYPES) {
+        linkTagPredecessors(
+          this.config,
+          state.previousTag,
+          type,
+          this.overlayBinding(type, sid),
+        );
+      }
+    }
   }
 
   protected override async _touch(payload: Session<UserClaims>): Promise<void> {
@@ -466,6 +505,7 @@ export class NewStatelessSessionStore<
       revision,
       payload.issuedAt,
       state.visibleRevision ?? state.revision,
+      payload.authorization.refreshToken,
     );
     state.revision = revision;
     state.visibleRevision = undefined;
@@ -581,13 +621,18 @@ export class NewStatelessSessionStore<
             : [];
         }),
       );
-      if (
-        occupied &&
-        (occupied.b !== binding ||
-          type === 'Touch' ||
+      const isPredecessor =
+        occupied !== undefined &&
+        occupied.b !== binding &&
+        isPredecessorBinding(this.config, binding, occupied.b, previousTag);
+      const isSameLoginOverlap =
+        occupied !== undefined &&
+        occupied.b === binding &&
+        (type === 'Touch' ||
           revisions.size >= 2 ||
-          (latest && this.overlayRevision(latest) === backup.revision - 1))
-      ) {
+          (latest !== undefined &&
+            this.overlayRevision(latest) === backup.revision - 1));
+      if (isPredecessor || isSameLoginOverlap) {
         const saved = await this.sealed.unseal<Overlay<T>>(backup.seal);
         if (saved?.b === binding) {
           latest = saved;
@@ -647,13 +692,21 @@ export class NewStatelessSessionStore<
         : REFRESH_COOKIE_HEADER_LIMIT_BYTES;
     const plan = (value: typeof data) =>
       this.sealed.plan(cookies, name, { b: binding, d: value, revision });
+    const isSingleCookie = (planned: SealedCookieWrites) =>
+      Boolean(planned[0]?.[1]) &&
+      !planned.some(
+        ([cookieName, value]) => value && cookieName !== planned[0]?.[0],
+      );
+
     // Skip sealing a full grant that is already larger than the budget.
     // A resource grant may rotate credentials while keeping the sign-in token.
     let writes: SealedCookieWrites;
     if ('accessToken' in data && data.refreshToken) {
       if (JSON.stringify(data).length <= limit) {
         const full = await plan(data);
-        if (cookieHeaderBytes(full) <= limit) return full;
+        if (isSingleCookie(full) && cookieHeaderBytes(full) <= limit) {
+          return full;
+        }
       }
       const base = await this.sealed.read<
         SealedPartEnvelope<SessionAuthorization>
@@ -678,6 +731,9 @@ export class NewStatelessSessionStore<
         `The session's ${type} cookie needs ${bytes} bytes of a request's Cookie header, more than ${limit}.`,
       );
     }
+    if (!isSingleCookie(writes)) {
+      throw new Error('Session updates must fit in one cookie.');
+    }
     return writes;
   }
 
@@ -695,7 +751,21 @@ export class NewStatelessSessionStore<
     revision: number,
     issuedAt: number,
     fromRevision?: number,
+    refreshToken?: string,
   ) {
+    const binding = this.overlayBinding(type, sid);
+    if (
+      isOverlayForgotten(this.config, binding) ||
+      (type === 'Refresh' &&
+        refreshToken !== undefined &&
+        isRefreshLineageInvalidated(this.config, refreshToken))
+    ) {
+      if (type === 'Refresh') {
+        throw new RefreshGrantInvalidatedError();
+      }
+      return;
+    }
+
     const write = writes[0];
     if (
       !write?.[1] ||
@@ -710,7 +780,7 @@ export class NewStatelessSessionStore<
     this.write(cookies, writes);
     rememberOverlay(
       this.config,
-      this.overlayBinding(type, sid),
+      binding,
       {
         name,
         seal,

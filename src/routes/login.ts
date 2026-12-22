@@ -198,7 +198,10 @@ const buildOptions = (
     const safeBaseUrl = new URL(
       options?.authorization?.redirect_uri || requestOrigin || config.baseURL,
     );
-    options.returnTo = toSafeRedirect(dangerousReturnTo, safeBaseUrl);
+    const safeReturnTo = toSafeRedirect(dangerousReturnTo, safeBaseUrl);
+    if (safeReturnTo) {
+      options.returnTo = safeReturnTo;
+    }
   }
 
   return options;

@@ -244,14 +244,38 @@ export function createAccessTokenProvider(
   };
   const unsubscribe = subscribeAuthCache(syncGeneration);
 
-  const loadAccessToken = async (options: FetchAccessTokenOptions) => {
+  const loadAccessToken = (
+    options: FetchAccessTokenOptions,
+    callerSignal?: AbortSignal | null,
+  ) => {
     const key = getAccessTokenCacheKey(options);
     const startGlobalGeneration = globalGeneration;
     const startKeyGeneration = keyGenerations.get(key) ?? 0;
     const startAuthGeneration = getAuthGeneration();
-    let promise: Promise<AccessTokenResult>;
+    const controller =
+      typeof AbortController !== 'undefined'
+        ? new AbortController()
+        : undefined;
+    const sharedOptions: FetchAccessTokenOptions = {
+      ...options,
+      ...(options.request || controller
+        ? {
+            request: {
+              ...options.request,
+              signal: controller?.signal,
+            },
+          }
+        : {}),
+    };
+    const entry: AccessTokenCacheEntry & {
+      controller?: AbortController;
+      waiters?: number;
+    } = {
+      controller,
+      waiters: 0,
+    };
 
-    promise = fetchAccessToken(options).then(
+    const promise = fetchAccessToken(sharedOptions).then(
       (token) => {
         const isCurrentGeneration =
           globalGeneration === startGlobalGeneration &&
@@ -261,6 +285,9 @@ export function createAccessTokenProvider(
 
         if (isCurrentGeneration) {
           entries.set(key, { token });
+        }
+        if ((keyGenerations.get(key) ?? 0) === startKeyGeneration) {
+          keyGenerations.delete(key);
         }
         return token;
       },
@@ -274,13 +301,17 @@ export function createAccessTokenProvider(
         } else if (entries.get(key)?.promise === promise) {
           entries.delete(key);
         }
+        if ((keyGenerations.get(key) ?? 0) === startKeyGeneration) {
+          keyGenerations.delete(key);
+        }
 
         throw error;
       },
     );
 
-    entries.set(key, { promise });
-    return promise;
+    entry.promise = promise;
+    entries.set(key, entry);
+    return attachWaiter(entry, callerSignal);
   };
 
   return {
@@ -290,8 +321,18 @@ export function createAccessTokenProvider(
         defaultOptions,
         options,
       );
+      const callerSignal = mergedOptions.request?.signal;
+      if (callerSignal?.aborted) {
+        return Promise.reject(abortErrorFromSignal(callerSignal));
+      }
+
       const key = getAccessTokenCacheKey(mergedOptions);
-      const entry = entries.get(key);
+      const entry = entries.get(key) as
+        | (AccessTokenCacheEntry & {
+            controller?: AbortController;
+            waiters?: number;
+          })
+        | undefined;
 
       if (
         mergedOptions.refresh !== true &&
@@ -302,10 +343,10 @@ export function createAccessTokenProvider(
       }
 
       if (mergedOptions.refresh !== true && entry?.promise) {
-        return entry.promise;
+        return attachWaiter(entry, callerSignal);
       }
 
-      return loadAccessToken(mergedOptions);
+      return loadAccessToken(mergedOptions, callerSignal);
     },
 
     clear(options) {
@@ -317,7 +358,9 @@ export function createAccessTokenProvider(
       const key = getAccessTokenCacheKey(
         mergeFetchAccessTokenOptions(defaultOptions, options),
       );
-      keyGenerations.set(key, (keyGenerations.get(key) ?? 0) + 1);
+      if (entries.get(key)?.promise) {
+        keyGenerations.set(key, (keyGenerations.get(key) ?? 0) + 1);
+      }
       entries.delete(key);
     },
 
@@ -541,4 +584,71 @@ async function readJson(response: Response): Promise<unknown> {
 
 function normalizeScopes(scopes: string | Array<string> | undefined) {
   return Array.isArray(scopes) ? scopes.join(' ') : scopes;
+}
+
+function abortErrorFromSignal(signal: AbortSignal): unknown {
+  if (signal.reason !== undefined) {
+    return signal.reason;
+  }
+  const error = new Error('The operation was aborted.');
+  error.name = 'AbortError';
+  return error;
+}
+
+function attachWaiter(
+  entry: AccessTokenCacheEntry & {
+    controller?: AbortController;
+    waiters?: number;
+  },
+  signal?: AbortSignal | null,
+): Promise<AccessTokenResult> {
+  const shared = entry.promise;
+  if (!shared) {
+    return Promise.reject(new Error('No in-flight access token request.'));
+  }
+
+  entry.waiters = (entry.waiters ?? 0) + 1;
+
+  if (!signal) {
+    return shared.finally(() => {
+      entry.waiters = Math.max(0, (entry.waiters ?? 1) - 1);
+    });
+  }
+
+  return new Promise<AccessTokenResult>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      entry.waiters = Math.max(0, (entry.waiters ?? 1) - 1);
+      if (entry.waiters === 0) {
+        void shared.catch(() => {});
+        entry.controller?.abort(signal.reason);
+      }
+      reject(abortErrorFromSignal(signal));
+    };
+
+    if (signal.aborted) {
+      onAbort();
+      return;
+    }
+
+    signal.addEventListener('abort', onAbort, { once: true });
+    shared.then(
+      (token) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        entry.waiters = Math.max(0, (entry.waiters ?? 1) - 1);
+        resolve(token);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        entry.waiters = Math.max(0, (entry.waiters ?? 1) - 1);
+        reject(error);
+      },
+    );
+  });
 }

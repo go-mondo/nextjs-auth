@@ -1,3 +1,19 @@
+const STATE_ERROR_BRAND = Symbol.for('@go-mondo/auth-js/StateError');
+
+function isBrandedStateError(
+  ctor: { prototype: object },
+  brandName: string,
+  instance: unknown,
+): boolean {
+  if (typeof instance !== 'object' || instance === null) {
+    return false;
+  }
+  if (Object.prototype.isPrototypeOf.call(ctor.prototype, instance)) {
+    return true;
+  }
+  return (instance as Record<symbol, unknown>)[STATE_ERROR_BRAND] === brandName;
+}
+
 /**
  * Error used when the callback response is missing a `state` parameter.
  */
@@ -10,6 +26,18 @@ export class MissingStateParamError extends Error {
     /* c8 ignore next */
     super(MissingStateParamError.message);
     Object.setPrototypeOf(this, MissingStateParamError.prototype);
+    Object.defineProperty(this, STATE_ERROR_BRAND, {
+      value: 'MissingStateParamError',
+      enumerable: false,
+    });
+  }
+
+  static [Symbol.hasInstance](instance: unknown): boolean {
+    return isBrandedStateError(
+      MissingStateParamError,
+      'MissingStateParamError',
+      instance,
+    );
   }
 }
 
@@ -26,6 +54,18 @@ export class MismatchedStateParamError extends Error {
     /* c8 ignore next */
     super(MismatchedStateParamError.message);
     Object.setPrototypeOf(this, MismatchedStateParamError.prototype);
+    Object.defineProperty(this, STATE_ERROR_BRAND, {
+      value: 'MismatchedStateParamError',
+      enumerable: false,
+    });
+  }
+
+  static [Symbol.hasInstance](instance: unknown): boolean {
+    return isBrandedStateError(
+      MismatchedStateParamError,
+      'MismatchedStateParamError',
+      instance,
+    );
   }
 }
 
@@ -41,6 +81,18 @@ export class MalformedStateCookieError extends Error {
     /* c8 ignore next */
     super(MalformedStateCookieError.message);
     Object.setPrototypeOf(this, MalformedStateCookieError.prototype);
+    Object.defineProperty(this, STATE_ERROR_BRAND, {
+      value: 'MalformedStateCookieError',
+      enumerable: false,
+    });
+  }
+
+  static [Symbol.hasInstance](instance: unknown): boolean {
+    return isBrandedStateError(
+      MalformedStateCookieError,
+      'MalformedStateCookieError',
+      instance,
+    );
   }
 }
 
@@ -57,5 +109,17 @@ export class MissingStateCookieError extends Error {
     /* c8 ignore next */
     super(MissingStateCookieError.message);
     Object.setPrototypeOf(this, MissingStateCookieError.prototype);
+    Object.defineProperty(this, STATE_ERROR_BRAND, {
+      value: 'MissingStateCookieError',
+      enumerable: false,
+    });
+  }
+
+  static [Symbol.hasInstance](instance: unknown): boolean {
+    return isBrandedStateError(
+      MissingStateCookieError,
+      'MissingStateCookieError',
+      instance,
+    );
   }
 }

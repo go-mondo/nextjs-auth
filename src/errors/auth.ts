@@ -27,6 +27,8 @@ function appendCause(errorMessage: string, cause?: Error): string {
   return `${errorMessage}${separator} CAUSE: ${redactSensitiveText(cause.message)}`;
 }
 
+const AUTH_ERROR_BRAND = Symbol.for('@go-mondo/auth-js/AuthError');
+
 type AuthErrorOptions = {
   code: string;
   message: string;
@@ -83,5 +85,31 @@ export abstract class AuthError extends Error {
     this.publicMessage = options.message;
     this.cause = options.cause;
     this.status = options.status;
+    Object.defineProperty(this, AUTH_ERROR_BRAND, {
+      value: options.name,
+      enumerable: false,
+    });
+  }
+
+  protected static readonly brandName: string = 'AuthError';
+
+  static [Symbol.hasInstance](instance: unknown): boolean {
+    if (typeof instance !== 'object' || instance === null) {
+      return false;
+    }
+    // biome-ignore lint/complexity/noThisInStatic: polymorphic instanceof across AuthError subclasses
+    if (Object.prototype.isPrototypeOf.call(this.prototype, instance)) {
+      return true;
+    }
+    const brand = (instance as Record<symbol, unknown>)[AUTH_ERROR_BRAND];
+    if (typeof brand !== 'string') {
+      return false;
+    }
+    // biome-ignore lint/complexity/noThisInStatic: distinguish AuthError base from concrete subclasses
+    if (this === AuthError) {
+      return true;
+    }
+    // biome-ignore lint/complexity/noThisInStatic: match explicit brandName across bundled/renamed classes
+    return brand === this.brandName;
   }
 }

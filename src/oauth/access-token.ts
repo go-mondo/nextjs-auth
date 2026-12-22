@@ -7,6 +7,7 @@ import type { Claims, SessionAuthorization } from '../session/types';
 import { epoch, isTokenExpired, resolveTokenExpiresAt } from '../session/utils';
 import { discoverOIDC } from './oidc';
 import {
+  isRefreshLineageInvalidated,
   queueAndCommitRefreshGrant,
   type PendingRefreshGrant,
   RefreshGrantInvalidatedError,
@@ -101,6 +102,16 @@ export function getAccessTokenFactory<UserClaims extends Claims>(
     }
 
     if (
+      authorization.refreshToken &&
+      isRefreshLineageInvalidated(instance.config, authorization.refreshToken)
+    ) {
+      throw new AccessTokenError(
+        AccessTokenErrorCode.INVALID_REFRESH_TOKEN,
+        'The refresh token is invalid, expired, or revoked.',
+      );
+    }
+
+    if (
       authorization.accessToken &&
       canUseAccessToken(authorization, options)
     ) {
@@ -153,12 +164,6 @@ async function commitRefreshGrant<UserClaims extends Claims>(
   options: GetAccessTokenOptions,
   { tokens, refreshToken, revision, markPersisted }: ProviderGrant,
 ): Promise<AccessTokenResult> {
-  if (!tokens.access_token) {
-    throw new AccessTokenError(
-      AccessTokenErrorCode.FAILED_REFRESH_GRANT,
-      'The refresh grant did not return an access token.',
-    );
-  }
   const persist = async (
     update: SessionAuthorization,
     rotationOnly = false,
@@ -175,6 +180,14 @@ async function commitRefreshGrant<UserClaims extends Claims>(
       await persist({ ...authorization, refreshToken }, true);
     }
   };
+
+  if (!tokens.access_token) {
+    await persistRotation();
+    throw new AccessTokenError(
+      AccessTokenErrorCode.FAILED_REFRESH_GRANT,
+      'The refresh grant did not return an access token.',
+    );
+  }
 
   const now = epoch();
   const grantedScope =
@@ -225,6 +238,15 @@ async function commitRefreshGrant<UserClaims extends Claims>(
       ...toAccessTokenResult(refreshedAuthorization),
       resource: options.resource,
     };
+  }
+
+  if (
+    options.scopes !== undefined &&
+    authorization.accessToken &&
+    isNarrowedScope(authorization.scope, grantedScope)
+  ) {
+    await persistRotation();
+    return toAccessTokenResult(refreshedAuthorization);
   }
 
   await persist(refreshedAuthorization);
@@ -337,6 +359,9 @@ async function persistAuthorization<UserClaims extends Claims>(
       await store.set(session);
     }
   } catch (error) {
+    if (error instanceof RefreshGrantInvalidatedError) {
+      throw error;
+    }
     throw new AccessTokenError(
       AccessTokenErrorCode.FAILED_SESSION_UPDATE,
       'The refreshed authorization could not be saved to the session. Get access tokens where cookies can be set, such as a route handler or server action.',
@@ -381,6 +406,18 @@ function hasScopes(
     .split(/\s+/)
     .filter(Boolean)
     .every((scope) => granted.has(scope));
+}
+
+function isNarrowedScope(
+  previousScope: string | undefined,
+  grantedScope: string | undefined,
+): boolean {
+  const previous = (previousScope ?? '').split(/\s+/).filter(Boolean);
+  if (previous.length === 0) {
+    return false;
+  }
+  const granted = new Set((grantedScope ?? '').split(/\s+/).filter(Boolean));
+  return previous.some((scope) => !granted.has(scope));
 }
 
 function getRefreshParameters(

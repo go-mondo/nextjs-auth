@@ -262,9 +262,7 @@ describe('callbackHandlerFactory', () => {
   });
 
   it('follows a successful form_post callback to a GET-only landing page', async () => {
-    const callback = handler(undefined, {
-      authorization: { response_mode: 'form_post' },
-    });
+    let callback: ReturnType<typeof handler>;
     const server = createServer(async (req, res) => {
       if (req.url === '/apps') {
         res.writeHead(req.method === 'GET' ? 200 : 405).end();
@@ -287,6 +285,10 @@ describe('callbackHandlerFactory', () => {
       const address = server.address();
       assert(address && typeof address === 'object');
       const origin = `http://127.0.0.1:${address.port}`;
+      callback = handler(undefined, {
+        authorization: { response_mode: 'form_post' },
+        trustedHosts: [origin],
+      });
       mocks.transactionStoreFactory.mockReturnValue(
         mockTx({
           code_verifier: 'verifier',

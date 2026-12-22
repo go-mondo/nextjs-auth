@@ -50,7 +50,7 @@ type ClientAuthRegistry = {
 
 type AuthQueryWrites = {
   setState: Query['setState'];
-  guarded: boolean;
+  guardedGeneration?: number;
   applyProfile?: (data: unknown, write: () => unknown) => unknown;
 };
 
@@ -80,16 +80,16 @@ export function useAuthQuerySync<Key extends QueryKey>(
   options: AuthQueryOptions<Key>,
 ) {
   const queryHash = resolveQueryHash(client, queryKey, options);
-  seedAuthQuery(client, queryKey, queryHash, options);
-  // biome-ignore lint/correctness/useExhaustiveDependencies: queryHash tracks the canonical identity of queryKey.
-  useEffect(
-    () => registerAuthQuery(client, queryKey, kind, queryHash),
-    [client, queryHash, kind],
-  );
   const generation = useSyncExternalStore(
     subscribeAuthGeneration,
     getAuthGeneration,
     getAuthGeneration,
+  );
+  seedAuthQuery(client, queryKey, kind, queryHash, options, generation);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: queryHash tracks the canonical identity of queryKey.
+  useEffect(
+    () => registerAuthQuery(client, queryKey, kind, queryHash, generation),
+    [client, queryHash, kind],
   );
   // An earlier subscriber can interrupt the observer's cache update. Until
   // React commits this generation its previous projection may still belong
@@ -118,8 +118,10 @@ export function useAuthQuerySync<Key extends QueryKey>(
 function seedAuthQuery(
   client: QueryClient,
   queryKey: QueryKey,
+  kind: AuthQueryKind,
   queryHash: string,
   options: SeedOptions,
+  generation: number,
 ): void {
   const cache = client.getQueryCache?.();
   if (!cache) return;
@@ -128,7 +130,14 @@ function seedAuthQuery(
   // generation can safely bootstrap from unversioned data.
   const existing = cache.get(queryHash);
   if (!isCurrentAuthGeneration(0)) {
-    if (existing && queryWrites.get(existing)?.guarded) return;
+    const writes = existing ? queryWrites.get(existing) : undefined;
+    if (
+      existing &&
+      writes?.guardedGeneration !== undefined &&
+      writes.guardedGeneration >= generation
+    ) {
+      return;
+    }
     // An unregistered key may have hydrated before or after invalidation.
     // Adopt it only as an empty query. Never cancel unrelated application
     // queries until an auth hook actually claims the key.
@@ -140,7 +149,8 @@ function seedAuthQuery(
         queryHash,
         initialData: undefined,
       });
-    adoptAfterInvalidation(query);
+    adoptAfterInvalidation(query, generation);
+    trackClaimedKey(client, queryKey, kind, queryHash);
     return;
   }
   if (existing) {
@@ -161,6 +171,7 @@ function seedAuthQuery(
         existing.state,
       );
     }
+    trackClaimedKey(client, queryKey, kind, queryHash);
     return;
   }
   const defaults = client.defaultQueryOptions({
@@ -182,6 +193,31 @@ function seedAuthQuery(
     dataUpdatedAt: updatedAt ?? Date.now(),
     status: 'success',
   });
+  // Track the seeded key immediately so even if this render aborts before
+  // useEffect runs, a subsequent logout/account switch still clears it.
+  trackClaimedKey(client, queryKey, kind, queryHash);
+}
+
+function trackClaimedKey(
+  queryClient: QueryClient,
+  queryKey: QueryKey,
+  kind: AuthQueryKind,
+  queryHash: string,
+): void {
+  let registry = registries.get(queryClient);
+  if (!registry) {
+    registry = { keys: new Map() };
+    registries.set(queryClient, registry);
+  }
+  if (!registry.keys.has(queryHash)) {
+    registry.keys.set(queryHash, {
+      queryKey,
+      queryHash,
+      kind,
+      mounts: 0,
+    });
+  }
+  ensureSubscribed(queryClient, registry);
 }
 
 // Imperative fetches have no query key. Check the same raw profiles that
@@ -280,6 +316,7 @@ function registerAuthQuery(
   queryKey: QueryKey,
   kind: AuthQueryKind,
   queryHash: string,
+  renderGeneration: number,
 ): () => void {
   let registry = registries.get(queryClient);
   if (!registry) {
@@ -297,6 +334,12 @@ function registerAuthQuery(
   registry.keys.set(queryHash, tracked);
   const query = queryClient.getQueryCache?.()?.get(queryHash);
   ensureSubscribed(queryClient, registry);
+  // If an auth invalidation occurred between render and effect commit before
+  // the query was tracked, reconcile and clear any stale data immediately.
+  const currentGeneration = getAuthGeneration();
+  if (query && currentGeneration !== renderGeneration) {
+    adoptAfterInvalidation(query, currentGeneration);
+  }
   if (kind === 'profile' && query) trackProfileWrites(queryClient, query);
 
   const activeRegistry = registry;
@@ -369,9 +412,19 @@ function ensureSubscribed(
   registry: ClientAuthRegistry,
 ): void {
   if (!registry.unsubscribeAuth) {
-    registry.unsubscribeAuth = subscribeAuthCache((event) => {
-      handleAuthStateEvent(queryClient, registry, event);
+    const clientRef = new WeakRef(queryClient);
+    const registryRef = new WeakRef(registry);
+    let unsubscribeAuth: (() => void) | undefined;
+    unsubscribeAuth = subscribeAuthCache((event) => {
+      const liveClient = clientRef.deref();
+      const liveRegistry = registryRef.deref();
+      if (!liveClient || !liveRegistry) {
+        unsubscribeAuth?.();
+        return;
+      }
+      handleAuthStateEvent(liveClient, liveRegistry, event);
     });
+    registry.unsubscribeAuth = unsubscribeAuth;
   }
 
   if (
@@ -386,24 +439,35 @@ function ensureSubscribed(
         } else if (registry.keys.get(query.queryHash)?.mounts) {
           // A mounted observer can reattach after clear()/removeQueries().
           // Hydration may have recreated the key before its next refetch.
-          adoptAfterInvalidation(query);
+          adoptAfterInvalidation(query, getAuthGeneration());
         }
         if (registry.keys.get(query.queryHash)?.kind === 'profile') {
           trackProfileWrites(queryClient, query);
         }
       };
       for (const query of cache.getAll()) observeAdded(query);
-      registry.readProfile = (identity) => {
-        for (const tracked of registry.keys.values()) {
+      const cacheRef = new WeakRef(cache);
+      const registryRef = new WeakRef(registry);
+      const readProfile: NonNullable<ClientAuthRegistry['readProfile']> = (
+        identity,
+      ) => {
+        const liveCache = cacheRef.deref();
+        const liveRegistry = registryRef.deref();
+        if (!liveCache || !liveRegistry) {
+          profileReaders.delete(readProfile);
+          return undefined;
+        }
+        for (const tracked of liveRegistry.keys.values()) {
           if (tracked.kind !== 'profile') continue;
           const cached = profileIdentity(
-            cache.get(tracked.queryHash)?.state.data,
+            liveCache.get(tracked.queryHash)?.state.data,
           );
           if (cached && identitiesDiffer(cached, identity)) return cached;
         }
         return undefined;
       };
-      profileReaders.add(registry.readProfile);
+      registry.readProfile = readProfile;
+      profileReaders.add(readProfile);
       registry.unsubscribeCache = cache.subscribe((cacheEvent) => {
         if (cacheEvent.type === 'added') {
           observeAdded(cacheEvent.query);
@@ -529,9 +593,18 @@ function invalidateAuthQuery(
   }
 }
 
-function adoptAfterInvalidation(query: Query): void {
-  if (queryWrites.get(query)?.guarded) return;
-  guardHydration(query);
+function adoptAfterInvalidation(
+  query: Query,
+  generation = getAuthGeneration(),
+): void {
+  const existing = queryWrites.get(query);
+  if (
+    existing?.guardedGeneration !== undefined &&
+    existing.guardedGeneration >= generation
+  ) {
+    return;
+  }
+  guardHydration(query, generation);
   void query.cancel({ silent: true, revert: false });
   clearResetSnapshot(query);
   clearPendingQueryState(query);
@@ -553,10 +626,14 @@ function interceptQueryWrites(query: Query): AuthQueryWrites {
   const existing = queryWrites.get(query);
   if (existing) return existing;
   const setState = query.setState.bind(query);
-  const writes: AuthQueryWrites = { setState, guarded: false };
+  const writes: AuthQueryWrites = { setState };
   queryWrites.set(query, writes);
   query.setState = (state) => {
-    if (writes.guarded && 'dataUpdatedAt' in state && 'data' in state) {
+    if (
+      writes.guardedGeneration !== undefined &&
+      'dataUpdatedAt' in state &&
+      'data' in state
+    ) {
       if (!('fetchStatus' in state)) return;
       if (isSnapshot(state) && state.data !== query.state.data) {
         // Settle a cancellation without restoring its outgoing credentials.
@@ -576,10 +653,14 @@ function interceptQueryWrites(query: Query): AuthQueryWrites {
   return writes;
 }
 
-function guardHydration(query: Query): void {
+function guardHydration(query: Query, generation = getAuthGeneration()): void {
   const writes = interceptQueryWrites(query);
-  if (writes.guarded) return;
-  writes.guarded = true;
+  const alreadyWrapped = writes.guardedGeneration !== undefined;
+  writes.guardedGeneration = Math.max(
+    writes.guardedGeneration ?? -1,
+    generation,
+  );
+  if (alreadyWrapped) return;
   const fetch = query.fetch.bind(query);
   query.fetch = (options, fetchOptions) => {
     if (fetchOptions?.initialPromise) {

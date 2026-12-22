@@ -76,7 +76,13 @@ export function toSafeRedirect(
     return undefined;
   }
 
-  if (url.origin === safeBaseUrl.origin) {
+  if (
+    url.protocol === safeBaseUrl.protocol &&
+    (url.protocol === 'https:' || url.protocol === 'http:') &&
+    url.username === '' &&
+    url.password === '' &&
+    url.origin === safeBaseUrl.origin
+  ) {
     return url.toString();
   }
 
@@ -208,44 +214,48 @@ function matchesTrustedHost(candidate: URL, entry: string): boolean {
 }
 
 function matchesHostPattern(candidate: URL, pattern: string): boolean {
+  if (!pattern || pattern.includes('@') || pattern.includes('\\')) {
+    return false;
+  }
+
   const wildcard = pattern.startsWith('*.');
-  const { hostname, port } = splitHostAndPort(
-    wildcard ? pattern.slice(2) : pattern,
-  );
-  if (!hostname) return false;
+  const rawHost = wildcard ? pattern.slice(2) : pattern;
+  if (
+    !rawHost ||
+    (wildcard && (rawHost.startsWith('.') || rawHost.endsWith('.')))
+  ) {
+    return false;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(`${candidate.protocol}//${rawHost}`);
+  } catch {
+    return false;
+  }
+
+  if (
+    !parsed.hostname ||
+    parsed.username !== '' ||
+    parsed.password !== '' ||
+    parsed.pathname !== '/' ||
+    parsed.search !== '' ||
+    parsed.hash !== ''
+  ) {
+    return false;
+  }
 
   // URL.port omits the scheme's default, including an explicitly supplied one.
   const defaultPort = candidate.protocol === 'https:' ? '443' : '80';
-  if ((port || defaultPort) !== (candidate.port || defaultPort)) return false;
+  if ((parsed.port || defaultPort) !== (candidate.port || defaultPort)) {
+    return false;
+  }
 
+  const hostname = parsed.hostname.toLowerCase();
   const host = candidate.hostname.toLowerCase();
   return wildcard
     ? host.length > hostname.length + 1 && host.endsWith(`.${hostname}`)
     : host === hostname;
-}
-
-function splitHostAndPort(host: string): { hostname: string; port: string } {
-  if (host.startsWith('[')) {
-    const closing = host.indexOf(']');
-    if (closing === -1) {
-      return { hostname: '', port: '' };
-    }
-    const hostname = host.slice(0, closing + 1);
-    const rest = host.slice(closing + 1);
-    if (rest === '') {
-      return { hostname, port: '' };
-    }
-    if (rest.startsWith(':')) {
-      return { hostname, port: rest.slice(1) };
-    }
-    return { hostname: '', port: '' };
-  }
-
-  const colon = host.indexOf(':');
-  if (colon === -1) {
-    return { hostname: host, port: '' };
-  }
-  return { hostname: host.slice(0, colon), port: host.slice(colon + 1) };
 }
 
 /**

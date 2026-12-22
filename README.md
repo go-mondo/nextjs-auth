@@ -165,7 +165,9 @@ Protect routes with `proxy.ts`.
 // src/proxy.ts
 import { auth } from '@/lib/auth';
 
-export const proxy = auth.proxy;
+export function proxy(request: Request) {
+  return auth.proxy(request);
+}
 
 export const config = {
   matcher: [
@@ -230,6 +232,7 @@ protection:
 
 ```ts
 // src/proxy.ts
+import { timingSafeEqual } from 'node:crypto';
 import { type NextRequest, NextResponse } from 'next/server';
 import { auth } from '@/lib/auth';
 
@@ -237,6 +240,19 @@ const publicPaths = ['/', '/pricing', /^\/blog(\/.*)?$/];
 
 function matchesSegment(pathname: string, prefix: string) {
   return pathname === prefix || pathname.startsWith(`${prefix}/`);
+}
+
+function matchesSharedSecret(
+  provided: string | null,
+  expected: string | undefined,
+) {
+  if (!provided || !expected) return false;
+  const providedBuf = Buffer.from(provided);
+  const expectedBuf = Buffer.from(expected);
+  return (
+    providedBuf.length === expectedBuf.length &&
+    timingSafeEqual(providedBuf, expectedBuf)
+  );
 }
 
 export async function proxy(request: NextRequest) {
@@ -249,7 +265,7 @@ export async function proxy(request: NextRequest) {
   if (matchesSegment(pathname, '/api/webhooks')) {
     const signature = request.headers.get('x-webhook-signature');
 
-    if (signature !== process.env.WEBHOOK_SHARED_SECRET) {
+    if (!matchesSharedSecret(signature, process.env.WEBHOOK_SHARED_SECRET)) {
       return new Response(null, { status: 401 });
     }
 
@@ -575,8 +591,9 @@ The authorization server decides which resources the session may access.
 when the server refuses a resource. The access-token route then answers `403`
 with `error: "ERR_INVALID_TARGET"`. Signing in again won't help, so don't treat
 it like a `401`. The route answers `400` with `error: "ERR_INVALID_REQUEST"`
-when a `resource` is not an absolute `https:` URL without a fragment or
-whitespace (`http:` is allowed only for `localhost` and `127.0.0.1`). A static
+when a `resource` is not an absolute `https:` URL without embedded credentials,
+a fragment, control characters, or whitespace (`http:` is allowed only for
+`localhost`, `127.0.0.1`, and `[::1]`). A static
 `resource` passed to the access-token handler is checked the same way and
 throws a `ConfigError` when the handler is created.
 

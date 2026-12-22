@@ -441,4 +441,73 @@ describe('rendered auth hooks', () => {
       }
     },
   );
+
+  it('applies QueryClient default select in useUserProfile', async () => {
+    client.setQueryDefaults(defaultSelectProfileKey, {
+      select: (user: unknown) =>
+        (user as { name?: string } | undefined)?.name ?? 'guest',
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(Response.json({ user: alice })),
+    );
+
+    await render(DefaultSelectProfile);
+    await update(async () => {
+      await vi.waitFor(() => {
+        expect(container.textContent).toBe('Alice');
+      });
+    });
+  });
+
+  it('clears stale credentials written and logged out between render and passive useEffect', async () => {
+    // Advance authGeneration to 1 before mounting the custom token hook.
+    notifyAuthStateChange('logout', null);
+    gapClient = client;
+
+    await render(GapParent);
+    expect(container.textContent).toBe('empty');
+    expect(client.getQueryData(gapTokenKey)).toBeUndefined();
+  });
 });
+
+const defaultSelectProfileKey = ['custom-profile-default-select'] as const;
+const gapTokenKey = ['gap-token'] as const;
+let gapClient: QueryClient;
+
+function DefaultSelectProfile() {
+  const result = useUserProfile<
+    Record<string, unknown>,
+    string,
+    typeof defaultSelectProfileKey
+  >({
+    queryKey: defaultSelectProfileKey,
+    staleTime: Number.POSITIVE_INFINITY,
+  });
+  return createElement('div', null, result.data ?? 'loading');
+}
+
+function GapChild() {
+  useEffect(() => {
+    gapClient.setQueryData(gapTokenKey, {
+      accessToken: 'stale-alice',
+      expiresAt: 999,
+    });
+    notifyAuthStateChange('logout', null);
+  }, []);
+  return null;
+}
+
+function GapParent() {
+  const result = useAccessToken({
+    queryKey: gapTokenKey,
+    staleTime: Number.POSITIVE_INFINITY,
+    enabled: false,
+  });
+  return createElement(
+    'div',
+    null,
+    result.data?.accessToken ?? 'empty',
+    createElement(GapChild),
+  );
+}

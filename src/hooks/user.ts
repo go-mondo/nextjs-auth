@@ -12,6 +12,7 @@ import {
   type AuthStateChangeSource,
   clearLogoutPending,
   getAuthGeneration,
+  getExpiredPendingLogoutSince,
   isCurrentAuthGeneration,
   isLogoutPendingForSubject,
   type ProfileIdentity,
@@ -124,7 +125,13 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
     });
 
     request?.signal?.throwIfAborted();
-    if (!isCurrentAuthGeneration(startGeneration)) {
+    const expiredPendingAfterHeaders = !isCurrentAuthGeneration(startGeneration)
+      ? getExpiredPendingLogoutSince(startGeneration)
+      : undefined;
+    if (
+      !isCurrentAuthGeneration(startGeneration) &&
+      !expiredPendingAfterHeaders
+    ) {
       return undefined;
     }
 
@@ -148,11 +155,28 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
       (await response.json()) as UserProfileEndpointResponse<UserClaims>,
     );
     request?.signal?.throwIfAborted();
-    if (!isCurrentAuthGeneration(startGeneration)) {
+    const expiredPending = !isCurrentAuthGeneration(startGeneration)
+      ? getExpiredPendingLogoutSince(startGeneration)
+      : undefined;
+    if (!isCurrentAuthGeneration(startGeneration) && !expiredPending) {
       return undefined;
     }
 
     const identity = profileIdentity(profile);
+
+    if (expiredPending) {
+      // A delayed response started during a pending logout must still discard
+      // the outgoing user's profile after the timeout, while allowing a
+      // genuinely new incoming user's 200 response through instead of caching null.
+      if (
+        !profile ||
+        expiredPending.subject === null ||
+        !identity ||
+        identity.subject === expiredPending.subject
+      ) {
+        return undefined;
+      }
+    }
 
     if (profile && isLogoutPendingForSubject(identity?.subject ?? null)) {
       // Suppress outgoing-account profile results while a logout POST is still
@@ -160,21 +184,23 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
       return undefined;
     }
 
-    if (!isCurrentAuthGeneration(startGeneration)) {
+    if (!isCurrentAuthGeneration(startGeneration) && !expiredPending) {
       return undefined;
     }
 
     if (profile) {
       clearLogoutPending();
-      const generation = trackUserIdentity(
-        identity,
-        source,
-        (identity && differentCachedIdentity(identity)) ?? previous,
-        () => commitProfile?.(profile),
-      );
-      // Only the profile's own transition can authorize its return. A
-      // synchronous listener may have already logged out or switched again.
-      if (!isCurrentAuthGeneration(generation)) return undefined;
+      if (identity) {
+        const generation = trackUserIdentity(
+          identity,
+          source,
+          differentCachedIdentity(identity) ?? previous,
+          () => commitProfile?.(profile),
+        );
+        // Only the profile's own transition can authorize its return. A
+        // synchronous listener may have already logged out or switched again.
+        if (!isCurrentAuthGeneration(generation)) return undefined;
+      }
     } else {
       // Explicit signed-out JSON responses (e.g. `{ user: null }`) confirm no
       // session is active and clear cached tokens even before a profile loads.
@@ -226,16 +252,24 @@ export function useUserProfile<
     'profile',
     queryOptions,
   );
+  const defaults = queryClient.defaultQueryOptions?.({
+    queryKey: resolvedQueryKey,
+  });
+  const select =
+    userSelect ??
+    (defaults?.select as UseUserProfileOptions<
+      UserClaims,
+      TData,
+      TQueryKey
+    >['select']);
   const selectProfile = useCallback(
     (profile: UserProfile<UserClaims> | null) =>
-      userSelect ? userSelect(profile ?? undefined) : (profile ?? undefined),
-    [userSelect],
+      select ? select(profile ?? undefined) : (profile ?? undefined),
+    [select],
   );
   const selection = useAuthSelectionOptions(
     selectProfile,
-    queryOptions.notifyOnChangeProps ??
-      queryClient.defaultQueryOptions?.({ queryKey: resolvedQueryKey })
-        .notifyOnChangeProps,
+    queryOptions.notifyOnChangeProps ?? defaults?.notifyOnChangeProps,
   );
   const result = useQuery({
     queryKey: resolvedQueryKey,
@@ -269,7 +303,7 @@ export function useUserProfile<
   >);
   return useAuthResult(
     result,
-    Boolean(userSelect),
+    Boolean(select),
     queryClient,
     queryHash,
     queryOptions.throwOnError,

@@ -1,7 +1,7 @@
 import { cookies } from 'next/headers.js';
 import { NextResponse } from 'next/server.js';
 import { getConfig } from './config/config';
-import type { PartialConfig } from './config/types';
+import type { Config, PartialConfig } from './config/types';
 import type { MondoInstance } from './core/instance';
 import { HttpCookieStore } from './http/cookies';
 import {
@@ -83,7 +83,7 @@ export class MondoAuthClient<UserClaims extends Claims = Claims> {
   /**
    * Validated auth configuration used by this client.
    */
-  get config() {
+  get config(): Config {
     return this.getInstance().config;
   }
 
@@ -266,21 +266,55 @@ function isPublicPath(
   pathname: string,
   publicPaths: ProxyOptions['publicPaths'] = [],
 ): boolean {
-  return publicPaths.some((path) => {
-    if (typeof path !== 'string') {
-      path.lastIndex = 0;
-      return path.test(pathname);
-    }
+  const decoded = normalizePublicPathname(pathname);
+  if (decoded === undefined) {
+    return false;
+  }
 
-    if (path === '/') {
-      return pathname === '/';
-    }
+  return publicPaths.some(
+    (path) =>
+      matchesPublicPath(pathname, path) && matchesPublicPath(decoded, path),
+  );
+}
 
-    const base = path.replace(/\/+$/, '');
-    if (!base) {
-      return pathname === '/';
-    }
+function normalizePublicPathname(pathname: string): string | undefined {
+  if (/%2e|%2f|%5c|\\/i.test(pathname)) {
+    return undefined;
+  }
 
-    return pathname === base || pathname.startsWith(`${base}/`);
-  });
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return undefined;
+  }
+
+  if (decoded.includes('\\')) {
+    return undefined;
+  }
+
+  const segments = decoded.split('/');
+  if (segments.some((segment) => segment === '.' || segment === '..')) {
+    return undefined;
+  }
+
+  return decoded;
+}
+
+function matchesPublicPath(pathname: string, path: string | RegExp): boolean {
+  if (typeof path !== 'string') {
+    path.lastIndex = 0;
+    return path.test(pathname);
+  }
+
+  if (path === '/') {
+    return pathname === '/';
+  }
+
+  const base = path.replace(/\/+$/, '');
+  if (!base) {
+    return false;
+  }
+
+  return pathname === base || pathname.startsWith(`${base}/`);
 }

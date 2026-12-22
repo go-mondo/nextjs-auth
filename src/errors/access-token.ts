@@ -41,6 +41,7 @@ export enum AccessTokenErrorCode {
  * Use {@link AccessTokenError.code} for stable error handling.
  */
 export class AccessTokenError extends AuthError {
+  protected static override readonly brandName = 'AccessTokenError';
   /**
    * @param code - Stable machine-readable error code.
    * @param message - Human-readable diagnostic message.

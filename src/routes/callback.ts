@@ -10,6 +10,8 @@ import {
   MissingStateParamError,
 } from '../errors/state';
 import {
+  isHttpsOrLoopbackUrl,
+  isTrustedOrigin,
   NO_STORE_CACHE_CONTROL,
   redirect,
   resolveTrustedRequestOrigin,
@@ -295,15 +297,42 @@ async function handler<UserClaims extends Claims>(
     overlayState(session).previousTag = authVerification.previousTag;
   }
   // Configured return paths may be relative. Resolve them on the validated
-  // callback origin, preserving absolute destinations sealed at login.
+  // callback origin, and re-verify absolute destinations against trusted origins.
   const target = authVerification.return_to || config.baseURL;
-  const destination = URL.canParse(target)
-    ? new URL(target)
-    : toSafeRedirect(target, new URL(requestUrl.origin));
+  const destination = resolveCallbackDestination(
+    config,
+    target,
+    requestUrl.origin,
+  );
   if (!destination) throw badRequest('Invalid login return destination.');
   const response = redirect(destination, 303);
   await sessionStore.set(session);
   return response;
+}
+
+function resolveCallbackDestination(
+  config: MondoInstance['config'],
+  target: string,
+  requestOrigin: string,
+): string | undefined {
+  const sameOrigin = toSafeRedirect(target, new URL(requestOrigin));
+  if (sameOrigin) {
+    return sameOrigin;
+  }
+
+  if (!URL.canParse(target)) {
+    return undefined;
+  }
+
+  const parsed = new URL(target);
+  if (
+    !isHttpsOrLoopbackUrl(parsed) ||
+    !isTrustedOrigin(config, parsed.origin)
+  ) {
+    return undefined;
+  }
+
+  return parsed.toString();
 }
 
 function validateAuthTime(idToken: string | undefined, maxAge: number): void {

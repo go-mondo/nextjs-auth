@@ -19,6 +19,7 @@ export interface ConfigIssue {
  * Error thrown when auth configuration validation fails.
  */
 export class ConfigError extends AuthError {
+  protected static override readonly brandName = 'ConfigError';
   public static readonly code = 'ERR_CONFIG_VALIDATION';
 
   /**

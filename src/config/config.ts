@@ -102,7 +102,7 @@ export const getConfig = (params: PartialConfig = {}): Config => {
     process.env.MONDO_TRANSACTION_COOKIE_SECURE;
 
   const baseURL =
-    APP_BASE_URL && !/^https?:\/\//.test(APP_BASE_URL as string)
+    APP_BASE_URL && !/^https?:\/\//i.test(APP_BASE_URL as string)
       ? `https://${APP_BASE_URL}`
       : APP_BASE_URL;
 
@@ -154,26 +154,24 @@ export const getConfig = (params: PartialConfig = {}): Config => {
     },
     routes: {
       callback:
-        params.routes?.callback || CALLBACK_ROUTE || DEFAULT_ROUTES.callback,
+        params.routes?.callback ?? (CALLBACK_ROUTE || DEFAULT_ROUTES.callback),
       login:
-        params.routes?.login ||
-        process.env.NEXT_PUBLIC_LOGIN_ROUTE ||
-        DEFAULT_ROUTES.login,
-      logout: params.routes?.logout || LOGOUT_ROUTE || DEFAULT_ROUTES.logout,
+        params.routes?.login ??
+        (process.env.NEXT_PUBLIC_LOGIN_ROUTE || DEFAULT_ROUTES.login),
+      logout: params.routes?.logout ?? (LOGOUT_ROUTE || DEFAULT_ROUTES.logout),
       session:
-        params.routes?.session ||
-        SESSION_ROUTE ||
-        NEXT_PUBLIC_SESSION_ROUTE ||
-        DEFAULT_ROUTES.session,
+        params.routes?.session ??
+        (SESSION_ROUTE || NEXT_PUBLIC_SESSION_ROUTE || DEFAULT_ROUTES.session),
       accessToken: accessTokenRoute,
       authorizationError:
-        params.routes?.authorizationError || AUTHORIZATION_ERROR_ROUTE,
-      loginError: params.routes?.loginError || LOGIN_ERROR_ROUTE,
-      callbackError: params.routes?.callbackError || CALLBACK_ERROR_ROUTE,
+        params.routes?.authorizationError ??
+        (AUTHORIZATION_ERROR_ROUTE || undefined),
+      loginError: params.routes?.loginError ?? (LOGIN_ERROR_ROUTE || undefined),
+      callbackError:
+        params.routes?.callbackError ?? (CALLBACK_ERROR_ROUTE || undefined),
       postLogoutRedirect:
-        params.routes?.postLogoutRedirect ||
-        POST_LOGOUT_REDIRECT_ROUTE ||
-        DEFAULT_ROUTES.postLogoutRedirect,
+        params.routes?.postLogoutRedirect ??
+        (POST_LOGOUT_REDIRECT_ROUTE || DEFAULT_ROUTES.postLogoutRedirect),
     },
     transaction: {
       name: MONDO_TRANSACTION_NAME,

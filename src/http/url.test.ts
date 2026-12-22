@@ -218,4 +218,32 @@ describe('url helpers', () => {
     );
     expect(response.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
   });
+
+  it('rejects blob: URLs and embedded userinfo in toSafeRedirect', () => {
+    const base = new URL('https://app.example.com');
+    expect(
+      toSafeRedirect('blob:https://app.example.com/1234', base),
+    ).toBeUndefined();
+    expect(
+      toSafeRedirect('https://evil.com@app.example.com/path', base),
+    ).toBeUndefined();
+    expect(
+      toSafeRedirect('https://user:pass@app.example.com/path', base),
+    ).toBeUndefined();
+  });
+
+  it('canonicalizes ports, IPv6, and IDN trusted hosts while rejecting malformed patterns', () => {
+    const config = createTestConfig({
+      baseURL: 'https://app.example.com',
+      trustedHosts: [
+        'https://preview.example.com:0443',
+        'http://[0:0:0:0:0:0:0:1]:3000',
+        'https://bücher.example',
+      ],
+    });
+
+    expect(isTrustedOrigin(config, 'https://preview.example.com')).toBe(true);
+    expect(isTrustedOrigin(config, 'http://[::1]:3000')).toBe(true);
+    expect(isTrustedOrigin(config, 'https://xn--bcher-kva.example')).toBe(true);
+  });
 });
