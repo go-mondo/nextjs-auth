@@ -281,8 +281,46 @@ export async function invalidateRefreshToken(
 }
 
 /**
- * Returns whether `refreshToken` is marked invalidated by logout in the local
- * worker's refresh queue.
+ * Synchronously marks an active or retained refresh-token lineage as
+ * invalidated (for example after an `invalid_grant` rejection from the
+ * identity provider) so queued and racing callers carrying the same spent
+ * token fail fast without amplifying reuse-detection errors.
+ */
+export function markRefreshLineageInvalidated(
+  config: Config,
+  refreshToken: string,
+): void {
+  const queue = getQueue(config);
+  const lineage = queue.get(refreshToken);
+  if (lineage) {
+    lineage.invalidated = true;
+    if (lineage.timer) {
+      clearTimeout(lineage.timer);
+      lineage.timer = undefined;
+    }
+    if (lineage.inFlight === 0) {
+      scheduleLineageCleanup(queue, lineage, lineage.latest);
+    }
+    return;
+  }
+
+  if (evictSettledLineagesIfAvailable(queue)) {
+    const tombstone: RefreshTokenLineage = {
+      latest: Promise.resolve(refreshToken),
+      currentToken: refreshToken,
+      revision: 0,
+      keys: [refreshToken],
+      inFlight: 0,
+      invalidated: true,
+    };
+    queue.set(refreshToken, tombstone);
+    scheduleLineageCleanup(queue, tombstone, tombstone.latest);
+  }
+}
+
+/**
+ * Returns whether `refreshToken` is marked invalidated by logout or provider
+ * rejection (`invalid_grant`) in the local worker's refresh queue.
  */
 export function isRefreshLineageInvalidated(
   config: Config,

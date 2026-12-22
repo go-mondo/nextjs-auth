@@ -192,6 +192,56 @@ export function verifySameOriginRequest(config: Config, req: Request): boolean {
   return true;
 }
 
+/**
+ * Verifies that a sensitive `GET` request (such as `/auth/session` or
+ * `/auth/access-token`) originated from the same trusted origin (or an
+ * explicitly trusted sibling origin) rather than a cross-site page.
+ */
+export function verifySameOriginGetRequest(
+  config: Config,
+  req: Request,
+): boolean {
+  const targetOrigin = resolveTrustedRequestOrigin(config, req.url);
+  if (!targetOrigin) {
+    return false;
+  }
+
+  const site = req.headers.get('sec-fetch-site')?.toLowerCase() ?? null;
+  const origin = req.headers.get('origin');
+  const referer = req.headers.get('referer');
+
+  if (site !== null) {
+    if (site === 'same-origin') {
+      return origin === null || origin === 'null' || origin === targetOrigin;
+    }
+
+    if (site === 'same-site') {
+      return origin !== null && isTrustedOrigin(config, origin);
+    }
+
+    if (site === 'none') {
+      return origin === null;
+    }
+
+    return false;
+  }
+
+  if (origin !== null) {
+    return origin !== 'null' && isTrustedOrigin(config, origin);
+  }
+
+  if (referer !== null) {
+    try {
+      const refererOrigin = new URL(referer).origin;
+      return isTrustedOrigin(config, refererOrigin);
+    } catch {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 function matchesTrustedHost(candidate: URL, entry: string): boolean {
   const normalized = entry.trim().toLowerCase();
   if (!normalized) {

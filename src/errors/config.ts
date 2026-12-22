@@ -41,7 +41,7 @@ export class ConfigError extends AuthError {
 
     this.issues = issues;
 
-    Error.captureStackTrace(this, this.constructor);
+    Error.captureStackTrace?.(this, this.constructor);
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }

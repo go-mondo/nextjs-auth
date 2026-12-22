@@ -11,8 +11,17 @@ export function redactSensitiveText(input: string): string {
         /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g,
         '[REDACTED_JWT]',
       )
+      // Redact iron-session / iron-webcrypto seals
+      .replace(/\bFe26\.2\*\*[^\s;"']+/g, '[REDACTED_SEAL]')
       // Redact Bearer / Basic authorization headers
       .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*/gi, '$1 [REDACTED]')
+      // Redact Cookie / Set-Cookie headers
+      .replace(/\b((?:set-)?cookie)\s*:\s*[^\r\n]+/gi, '$1: [REDACTED]')
+      // Redact JSON-encoded sensitive fields
+      .replace(
+        /"(access_token|refresh_token|id_token|client_secret|code_verifier|code|token|secret|password|cookie|authorization)"\s*:\s*"[^"]*"/gi,
+        '"$1":"[REDACTED]"',
+      )
       // Redact sensitive query/body key=value pairs
       .replace(
         /\b(access_token|refresh_token|id_token|client_secret|code_verifier|code|token|secret|password|cookie|authorization)=([^&\s;"']+)/gi,
@@ -21,10 +30,19 @@ export function redactSensitiveText(input: string): string {
   );
 }
 
-function appendCause(errorMessage: string, cause?: Error): string {
-  if (!cause) return errorMessage;
+function appendCause(errorMessage: string, cause?: unknown): string {
+  if (cause === undefined || cause === null) return errorMessage;
+  const rawMessage =
+    typeof cause === 'object' &&
+    'message' in cause &&
+    typeof (cause as { message: unknown }).message === 'string'
+      ? (cause as { message: string }).message
+      : typeof cause === 'string'
+        ? cause
+        : String(cause);
+  if (!rawMessage) return errorMessage;
   const separator = errorMessage.endsWith('.') ? '' : '.';
-  return `${errorMessage}${separator} CAUSE: ${redactSensitiveText(cause.message)}`;
+  return `${errorMessage}${separator} CAUSE: ${redactSensitiveText(rawMessage)}`;
 }
 
 const AUTH_ERROR_BRAND = Symbol.for('@go-mondo/auth-js/AuthError');

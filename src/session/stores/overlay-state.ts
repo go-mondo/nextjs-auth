@@ -275,6 +275,10 @@ export function isPredecessorBinding(
   return record.bindings.has(candidateBinding);
 }
 
+export function clearOverlayBackup(config: Config, binding: string) {
+  backups.get(config)?.delete(binding);
+}
+
 export function forgetOverlay(config: Config, binding: string) {
   backups.get(config)?.delete(binding);
   predecessors.get(config)?.delete(binding);

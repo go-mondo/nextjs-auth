@@ -584,6 +584,75 @@ describe('getConfig', () => {
         trustedHosts: undefined,
       }).trustedHosts,
     ).toEqual(['preview.example.com', '*.vercel.app']);
+
+    // Explicit `undefined` overrides across top-level and nested sections preserve env vars.
+    process.env.MONDO_SECRET = validConfig.secret;
+    process.env.MONDO_ISSUER_BASE_URL = validConfig.issuerBaseURL;
+    process.env.APP_BASE_URL = validConfig.baseURL;
+    process.env.MONDO_CLIENT_ID = validConfig.clientId;
+    process.env.MONDO_CLIENT_SECRET = validConfig.clientSecret;
+    process.env.MONDO_SCOPE = 'openid email';
+    process.env.MONDO_SESSION_NAME = 'custom-app';
+    process.env.MONDO_COOKIE_DOMAIN = 'example.com';
+    process.env.MONDO_COOKIE_SECURE = 'false';
+    process.env.MONDO_TRANSACTION_COOKIE_NAME = 'custom-tx';
+    process.env.MONDO_TRANSACTION_COOKIE_SECURE = 'false';
+
+    const merged = getConfig({
+      secret: undefined,
+      baseURL: undefined,
+      authorization: { scope: undefined },
+      session: {
+        name: undefined,
+        cookie: { domain: undefined, secure: undefined },
+      },
+      transaction: {
+        name: undefined,
+        cookie: { secure: undefined },
+      },
+    });
+    expect(merged.secret).toBe(validConfig.secret);
+    expect(merged.baseURL).toBe('https://app.example.com');
+    expect(merged.authorization.scope).toBe('openid email');
+    expect(merged.session.name).toBe('custom-app');
+    expect(merged.session.cookie.domain).toBe('example.com');
+    expect(merged.session.cookie.secure).toBe(false);
+    expect(merged.transaction.name).toBe('custom-tx');
+    expect(merged.transaction.cookie.secure).toBe(false);
+
+    // Empty and whitespace-only optional env vars fall back to defaults instead of throwing or clearing scope.
+    clearEnv();
+    process.env.MONDO_SCOPE = '';
+    process.env.MONDO_AUDIENCE = '   ';
+    process.env.MONDO_SESSION_NAME = '';
+    process.env.MONDO_COOKIE_DOMAIN = '';
+    process.env.MONDO_COOKIE_SAME_SITE = '  ';
+    process.env.MONDO_SESSION_IDLE_DURATION = '   ';
+    process.env.MONDO_SESSION_ABSOLUTE_DURATION = '   ';
+    process.env.MONDO_TRANSACTION_COOKIE_NAME = '';
+    process.env.MONDO_TRANSACTION_TTL = '   ';
+    const withBlankEnv = getConfig(validConfig);
+    expect(withBlankEnv.authorization.scope).toBe('openid profile email');
+    expect(withBlankEnv.authorization.audience).toBeUndefined();
+    expect(withBlankEnv.session.name).toBe('__Host-Mondo');
+    expect(withBlankEnv.session.cookie.domain).toBeUndefined();
+    expect(withBlankEnv.session.cookie.sameSite).toBe('lax');
+    expect(withBlankEnv.transaction.name).toBe('__Host-Mondo.Verification');
+
+    // Transaction cookie names colliding with session piece or overlay slot names are rejected.
+    for (const collidingTxName of [
+      '__Host-Mondo.Touch.0',
+      '__Host-Mondo.Refresh.1',
+      '__Host-Mondo.Session.0',
+      '__Host-Mondo.Authorization.9',
+    ]) {
+      expect(() =>
+        getConfig({
+          ...validConfig,
+          transaction: { name: collidingTxName },
+        }),
+      ).toThrow(ConfigError);
+    }
   });
 });
 

@@ -59,45 +59,62 @@ import { bool, num } from './utils';
  * @throws {@link ConfigError} when required values are missing or invalid.
  */
 export const getConfig = (params: PartialConfig = {}): Config => {
-  const MONDO_SECRET = process.env.MONDO_SECRET;
-  const MONDO_ISSUER_BASE_URL = process.env.MONDO_ISSUER_BASE_URL;
+  const MONDO_SECRET = process.env.MONDO_SECRET || undefined;
+  const MONDO_ISSUER_BASE_URL = envString(process.env.MONDO_ISSUER_BASE_URL);
   const APP_BASE_URL =
-    process.env.APP_BASE_URL || process.env.NEXT_PUBLIC_APP_BASE_URL;
-  const MONDO_TRUSTED_HOSTS = process.env.MONDO_TRUSTED_HOSTS;
-  const MONDO_CLIENT_ID = process.env.MONDO_CLIENT_ID;
-  const MONDO_CLIENT_SECRET = process.env.MONDO_CLIENT_SECRET;
-  const MONDO_AUDIENCE = process.env.MONDO_AUDIENCE;
-  const MONDO_SCOPE = process.env.MONDO_SCOPE;
+    envString(process.env.APP_BASE_URL) ||
+    envString(process.env.NEXT_PUBLIC_APP_BASE_URL);
+  const MONDO_TRUSTED_HOSTS = envString(process.env.MONDO_TRUSTED_HOSTS);
+  const MONDO_CLIENT_ID = envString(process.env.MONDO_CLIENT_ID);
+  const MONDO_CLIENT_SECRET = process.env.MONDO_CLIENT_SECRET || undefined;
+  const MONDO_AUDIENCE = envString(process.env.MONDO_AUDIENCE);
+  const MONDO_SCOPE = envString(process.env.MONDO_SCOPE);
 
-  const CALLBACK_ROUTE = process.env.CALLBACK_ROUTE;
-  const LOGOUT_ROUTE = process.env.LOGOUT_ROUTE;
-  const SESSION_ROUTE = process.env.SESSION_ROUTE;
-  const NEXT_PUBLIC_SESSION_ROUTE = process.env.NEXT_PUBLIC_SESSION_ROUTE;
-  const ACCESS_TOKEN_ROUTE = process.env.ACCESS_TOKEN_ROUTE;
-  const NEXT_PUBLIC_ACCESS_TOKEN_ROUTE =
-    process.env.NEXT_PUBLIC_ACCESS_TOKEN_ROUTE;
-  const AUTHORIZATION_ERROR_ROUTE = process.env.AUTHORIZATION_ERROR_ROUTE;
-  const LOGIN_ERROR_ROUTE = process.env.LOGIN_ERROR_ROUTE;
-  const CALLBACK_ERROR_ROUTE = process.env.CALLBACK_ERROR_ROUTE;
-  const POST_LOGOUT_REDIRECT_ROUTE = process.env.POST_LOGOUT_REDIRECT_ROUTE;
+  const CALLBACK_ROUTE = envString(process.env.CALLBACK_ROUTE);
+  const LOGOUT_ROUTE = envString(process.env.LOGOUT_ROUTE);
+  const SESSION_ROUTE = envString(process.env.SESSION_ROUTE);
+  const NEXT_PUBLIC_SESSION_ROUTE = envString(
+    process.env.NEXT_PUBLIC_SESSION_ROUTE,
+  );
+  const ACCESS_TOKEN_ROUTE = envString(process.env.ACCESS_TOKEN_ROUTE);
+  const NEXT_PUBLIC_ACCESS_TOKEN_ROUTE = envString(
+    process.env.NEXT_PUBLIC_ACCESS_TOKEN_ROUTE,
+  );
+  const AUTHORIZATION_ERROR_ROUTE = envString(
+    process.env.AUTHORIZATION_ERROR_ROUTE,
+  );
+  const LOGIN_ERROR_ROUTE = envString(process.env.LOGIN_ERROR_ROUTE);
+  const CALLBACK_ERROR_ROUTE = envString(process.env.CALLBACK_ERROR_ROUTE);
+  const POST_LOGOUT_REDIRECT_ROUTE = envString(
+    process.env.POST_LOGOUT_REDIRECT_ROUTE,
+  );
 
-  const MONDO_SESSION_NAME = process.env.MONDO_SESSION_NAME;
+  const MONDO_SESSION_NAME = envString(process.env.MONDO_SESSION_NAME);
   const MONDO_SESSION_IDLE_DURATION = process.env.MONDO_SESSION_IDLE_DURATION;
   const MONDO_SESSION_ABSOLUTE_DURATION =
     process.env.MONDO_SESSION_ABSOLUTE_DURATION;
-  const MONDO_SESSION_COOKIE_DOMAIN = process.env.MONDO_COOKIE_DOMAIN;
-  const MONDO_SESSION_COOKIE_PATH = process.env.MONDO_COOKIE_PATH;
+  const MONDO_SESSION_COOKIE_DOMAIN = envString(
+    process.env.MONDO_COOKIE_DOMAIN,
+  );
+  const MONDO_SESSION_COOKIE_PATH = envString(process.env.MONDO_COOKIE_PATH);
   const MONDO_SESSION_COOKIE_SECURE = process.env.MONDO_COOKIE_SECURE;
-  const MONDO_SESSION_COOKIE_SAME_SITE = process.env.MONDO_COOKIE_SAME_SITE;
+  const MONDO_SESSION_COOKIE_SAME_SITE = envString(
+    process.env.MONDO_COOKIE_SAME_SITE,
+  );
 
-  const MONDO_TRANSACTION_NAME = process.env.MONDO_TRANSACTION_COOKIE_NAME;
+  const MONDO_TRANSACTION_NAME = envString(
+    process.env.MONDO_TRANSACTION_COOKIE_NAME,
+  );
   const MONDO_TRANSACTION_TTL = process.env.MONDO_TRANSACTION_TTL;
-  const MONDO_TRANSACTION_COOKIE_DOMAIN =
-    process.env.MONDO_TRANSACTION_COOKIE_DOMAIN;
-  const MONDO_TRANSACTION_COOKIE_PATH =
-    process.env.MONDO_TRANSACTION_COOKIE_PATH;
-  const MONDO_TRANSACTION_COOKIE_SAME_SITE =
-    process.env.MONDO_TRANSACTION_COOKIE_SAME_SITE;
+  const MONDO_TRANSACTION_COOKIE_DOMAIN = envString(
+    process.env.MONDO_TRANSACTION_COOKIE_DOMAIN,
+  );
+  const MONDO_TRANSACTION_COOKIE_PATH = envString(
+    process.env.MONDO_TRANSACTION_COOKIE_PATH,
+  );
+  const MONDO_TRANSACTION_COOKIE_SAME_SITE = envString(
+    process.env.MONDO_TRANSACTION_COOKIE_SAME_SITE,
+  );
   const MONDO_TRANSACTION_COOKIE_SECURE =
     process.env.MONDO_TRANSACTION_COOKIE_SECURE;
 
@@ -130,19 +147,19 @@ export const getConfig = (params: PartialConfig = {}): Config => {
     baseURL: baseURL,
     clientId: MONDO_CLIENT_ID,
     clientSecret: MONDO_CLIENT_SECRET,
-    ...params,
+    ...definedOnly(params),
     trustedHosts,
     authorization: {
       response_type: 'code',
       audience: MONDO_AUDIENCE,
       scope: MONDO_SCOPE,
-      ...params.authorization,
+      ...definedOnly(params.authorization),
     },
     session: {
       name: MONDO_SESSION_NAME,
       idleDuration: duration(MONDO_SESSION_IDLE_DURATION),
       absoluteDuration: num(MONDO_SESSION_ABSOLUTE_DURATION),
-      ...params.session,
+      ...definedOnly(params.session),
       cookie: {
         domain: MONDO_SESSION_COOKIE_DOMAIN,
         path: MONDO_SESSION_COOKIE_PATH || '/',
@@ -152,7 +169,7 @@ export const getConfig = (params: PartialConfig = {}): Config => {
           | 'strict'
           | 'none'
           | undefined,
-        ...params.session?.cookie,
+        ...definedOnly(params.session?.cookie),
       },
     },
     routes: {
@@ -160,7 +177,8 @@ export const getConfig = (params: PartialConfig = {}): Config => {
         params.routes?.callback ?? (CALLBACK_ROUTE || DEFAULT_ROUTES.callback),
       login:
         params.routes?.login ??
-        (process.env.NEXT_PUBLIC_LOGIN_ROUTE || DEFAULT_ROUTES.login),
+        (envString(process.env.NEXT_PUBLIC_LOGIN_ROUTE) ||
+          DEFAULT_ROUTES.login),
       logout: params.routes?.logout ?? (LOGOUT_ROUTE || DEFAULT_ROUTES.logout),
       session:
         params.routes?.session ??
@@ -179,7 +197,7 @@ export const getConfig = (params: PartialConfig = {}): Config => {
     transaction: {
       name: MONDO_TRANSACTION_NAME,
       ttl: num(MONDO_TRANSACTION_TTL),
-      ...params.transaction,
+      ...definedOnly(params.transaction),
       cookie: {
         domain: MONDO_TRANSACTION_COOKIE_DOMAIN,
         path: MONDO_TRANSACTION_COOKIE_PATH || '/',
@@ -189,7 +207,7 @@ export const getConfig = (params: PartialConfig = {}): Config => {
           | 'strict'
           | 'none'
           | undefined,
-        ...params.transaction?.cookie,
+        ...definedOnly(params.transaction?.cookie),
       },
     },
   });
@@ -201,12 +219,35 @@ export const getConfig = (params: PartialConfig = {}): Config => {
   return result.data;
 };
 
-function duration(value: string | undefined): number | false | undefined {
+function envString(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function definedOnly<T extends Record<string, unknown>>(
+  value: T | undefined,
+): Partial<T> {
   if (!value) {
+    return {};
+  }
+  const defined: Partial<T> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (entry !== undefined) {
+      (defined as Record<string, unknown>)[key] = entry;
+    }
+  }
+  return defined;
+}
+
+function duration(value: string | undefined): number | false | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) {
     return undefined;
   }
 
-  return Number.isNaN(Number(value)) ? (bool(value) as false) : num(value);
+  return Number.isNaN(Number(trimmed))
+    ? (bool(trimmed) as false)
+    : num(trimmed);
 }
 
 function parseAccessTokenRoute(

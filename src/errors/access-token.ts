@@ -51,7 +51,7 @@ export class AccessTokenError extends AuthError {
     /* c8 ignore next */
     super({ code: code, message: message, name: 'AccessTokenError', cause });
 
-    Error.captureStackTrace(this, this.constructor);
+    Error.captureStackTrace?.(this, this.constructor);
     Object.setPrototypeOf(this, new.target.prototype);
   }
 }

@@ -16,6 +16,7 @@ import type {
 } from '../types';
 import { AbstractSessionStore } from './abstract-store';
 import {
+  clearOverlayBackup,
   computeLoginTag,
   computeOverlayBinding,
   forgetOverlay,
@@ -308,11 +309,17 @@ export class NewStatelessSessionStore<
 
   async _set(payload: Session<UserClaims>): Promise<void> {
     const cookies = await this.cookieStore();
-    const sid = payload.sid || randomUUID();
-    payload.sid = sid;
     const state = overlayState(payload);
     // Prefer the most recent visible session over the login-time snapshot.
     const current = await this.replacementSlots(cookies, { recordTag: false });
+    const sid =
+      payload.sid && payload.sid !== current?.previousSid
+        ? payload.sid
+        : randomUUID();
+    payload.sid = sid;
+    for (const type of OVERLAY_COOKIE_TYPES) {
+      clearOverlayBackup(this.config, this.overlayBinding(type, sid));
+    }
     const slots =
       current?.slots ??
       (state.loginSlots === undefined

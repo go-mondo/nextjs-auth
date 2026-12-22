@@ -404,12 +404,16 @@ export class TransactionStore {
       this.clearCookie(badName);
     }
 
-    const matched = active.find((entry) => safeEqual(entry.item.state, state));
-    if (matched) {
-      this.clearCookie(matched.name);
+    const matches = active.filter((entry) =>
+      safeEqual(entry.item.state, state),
+    );
+    if (matches.length > 0) {
+      for (const match of matches) {
+        this.clearCookie(match.name);
+      }
       return {
         status: 'ok',
-        transaction: toAuthVerification(matched.item),
+        transaction: toAuthVerification(matches[0]!.item),
       };
     }
 

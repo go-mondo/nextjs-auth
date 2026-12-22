@@ -3,9 +3,8 @@ import { AccessTokenError, AccessTokenErrorCode } from '../errors/access-token';
 import { ConfigError } from '../errors/config';
 import {
   isLoopbackHost,
-  isTrustedOrigin,
   NO_STORE_CACHE_CONTROL,
-  resolveTrustedRequestOrigin,
+  verifySameOriginGetRequest,
   verifySameOriginRequest,
 } from '../http/url';
 import {
@@ -140,7 +139,7 @@ export const accessTokenHandlerFactory =
         (req.method === 'POST' &&
           !verifySameOriginRequest(instance.config, req)) ||
         (req.method === 'GET' &&
-          !verifyGetAccessTokenRequest(instance.config, req))
+          !verifySameOriginGetRequest(instance.config, req))
       ) {
         return Response.json(
           {
@@ -484,7 +483,10 @@ function validateScopes(
     if (value.length > MAX_SCOPE_LENGTH) {
       return { error: 'The scopes option exceeds the maximum allowed length.' };
     }
-    rawTokens = value.trim().split(/\s+/).filter(Boolean);
+    if (hasControlCharacter(value) || /[^\x20-\x7e]/.test(value)) {
+      return { error: 'The scopes option contains invalid scope characters.' };
+    }
+    rawTokens = value.trim().split(' ').filter(Boolean);
     if (rawTokens.length === 0) {
       return { error: 'The scopes option must not be empty.' };
     }
@@ -501,8 +503,11 @@ function validateScopes(
     if (joined.length > MAX_SCOPE_LENGTH) {
       return { error: 'The scopes option exceeds the maximum allowed length.' };
     }
+    if (hasControlCharacter(joined) || /[^\x20-\x7e]/.test(joined)) {
+      return { error: 'The scopes option contains invalid scope characters.' };
+    }
     rawTokens = value
-      .flatMap((entry) => entry.trim().split(/\s+/))
+      .flatMap((entry) => entry.trim().split(' '))
       .filter(Boolean);
     if (rawTokens.length === 0) {
       return { error: 'The scopes option must not be empty.' };
@@ -519,7 +524,7 @@ function validateScopes(
     return { error: 'The scopes option contains invalid scope characters.' };
   }
 
-  return { value };
+  return { value: Array.isArray(value) ? rawTokens : rawTokens.join(' ') };
 }
 
 function parseScopeList(scopes: string | Array<string> | undefined): string[] {
@@ -620,40 +625,6 @@ function assertStaticResource(resource: string | undefined, pathKey: string) {
       { message: error, path: ['accessTokenHandler', pathKey] },
     ]);
   }
-}
-
-function verifyGetAccessTokenRequest(
-  config: MondoInstance['config'],
-  req: Request,
-): boolean {
-  const targetOrigin = resolveTrustedRequestOrigin(config, req.url);
-  if (!targetOrigin) {
-    return false;
-  }
-
-  const site = req.headers.get('sec-fetch-site')?.toLowerCase() ?? null;
-  const origin = req.headers.get('origin');
-
-  if (site === 'cross-site') {
-    return false;
-  }
-
-  if (
-    site === 'same-site' &&
-    !(origin !== null && isTrustedOrigin(config, origin))
-  ) {
-    return false;
-  }
-
-  if (
-    origin !== null &&
-    !(origin === 'null' && site === 'same-origin') &&
-    !isTrustedOrigin(config, origin)
-  ) {
-    return false;
-  }
-
-  return true;
 }
 
 function assertStaticAllowedResources(resources: Array<string> | undefined) {

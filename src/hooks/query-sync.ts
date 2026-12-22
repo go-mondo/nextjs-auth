@@ -10,9 +10,9 @@ import {
 import { useCallback, useEffect, useRef, useSyncExternalStore } from 'react';
 import {
   type AuthStateChangeEvent,
-  getAuthGeneration,
+  getInvalidationGeneration,
   identitiesDiffer,
-  isCurrentAuthGeneration,
+  isCurrentInvalidationGeneration,
   type ProfileIdentity,
   profileIdentity,
   rememberCachedIdentity,
@@ -26,10 +26,27 @@ export function authQueryRequest(request?: RequestInit, signal?: AbortSignal) {
   if (!signal) return request;
   return {
     ...request,
-    signal: request?.signal
-      ? AbortSignal.any([signal, request.signal])
-      : signal,
+    signal: request?.signal ? anySignal(signal, request.signal) : signal,
   };
+}
+
+// `AbortSignal.any` is missing from browsers that predate 2024.
+function anySignal(a: AbortSignal, b: AbortSignal): AbortSignal {
+  if (typeof AbortSignal.any === 'function') return AbortSignal.any([a, b]);
+  const controller = new AbortController();
+  const aborted = a.aborted ? a : b.aborted ? b : undefined;
+  if (aborted) {
+    controller.abort(aborted.reason);
+    return controller.signal;
+  }
+  const onAbort = (event: Event) => {
+    a.removeEventListener('abort', onAbort);
+    b.removeEventListener('abort', onAbort);
+    controller.abort((event.target as AbortSignal).reason);
+  };
+  a.addEventListener('abort', onAbort, { once: true });
+  b.addEventListener('abort', onAbort, { once: true });
+  return controller.signal;
 }
 
 export type AuthQueryKind = 'profile' | 'access-token';
@@ -82,7 +99,7 @@ export function useAuthQuerySync<Key extends QueryKey>(
   const queryHash = resolveQueryHash(client, queryKey, options);
   const generation = useSyncExternalStore(
     subscribeAuthGeneration,
-    getAuthGeneration,
+    getInvalidationGeneration,
     () => 0,
   );
   seedAuthQuery(client, queryKey, kind, queryHash, options, generation);
@@ -331,7 +348,7 @@ function registerAuthQuery(
   ensureSubscribed(queryClient, registry);
   // If an auth invalidation occurred between render and effect commit before
   // the query was tracked, reconcile and clear any stale data immediately.
-  const currentGeneration = getAuthGeneration();
+  const currentGeneration = getInvalidationGeneration();
   if (query && currentGeneration !== renderGeneration) {
     adoptAfterInvalidation(query, currentGeneration);
   }
@@ -373,12 +390,12 @@ function trackProfileWrites(queryClient: QueryClient, query: Query): void {
 // A cache replacement supersedes any background fetch. Cancellation can
 // synchronously trigger a newer auth event, which takes precedence.
 function commitProfileChange(query: Query, write: () => unknown): unknown {
-  const generation = getAuthGeneration();
+  const generation = getInvalidationGeneration();
   if (query.state.fetchStatus !== 'idle') {
     void query.cancel({ silent: true, revert: false });
     query.setState({ fetchStatus: 'idle' });
   }
-  if (isCurrentAuthGeneration(generation)) return write();
+  if (isCurrentInvalidationGeneration(generation)) return write();
 }
 
 // Hydration can populate SDK keys before their components ever mount.
@@ -429,12 +446,12 @@ function ensureSubscribed(
     const cache = queryClient.getQueryCache();
     if (cache && typeof cache.subscribe === 'function') {
       const observeAdded = (query: Query) => {
-        if (isCurrentAuthGeneration(0)) {
+        if (isCurrentInvalidationGeneration(0)) {
           trackPreload(registry, query);
         } else if (registry.keys.get(query.queryHash)?.mounts) {
           // A mounted observer can reattach after clear()/removeQueries().
           // Hydration may have recreated the key before its next refetch.
-          adoptAfterInvalidation(query, getAuthGeneration());
+          adoptAfterInvalidation(query, getInvalidationGeneration());
         }
         if (registry.keys.get(query.queryHash)?.kind === 'profile') {
           trackProfileWrites(queryClient, query);
@@ -507,9 +524,9 @@ function handleAuthStateEvent(
     return;
   }
 
-  const generation = getAuthGeneration();
+  const generation = getInvalidationGeneration();
   for (const tracked of [...registry.keys.values()]) {
-    if (!isCurrentAuthGeneration(generation)) return;
+    if (!isCurrentInvalidationGeneration(generation)) return;
     try {
       invalidateAuthQuery(queryClient, tracked, event);
     } catch {
@@ -558,7 +575,7 @@ function invalidateAuthQuery(
       return;
     }
 
-    const generation = getAuthGeneration();
+    const generation = getInvalidationGeneration();
     void query.cancel({ silent: true, revert: false });
     try {
       if (kind === 'profile') {
@@ -570,7 +587,7 @@ function invalidateAuthQuery(
       // A subscriber can throw or supersede this event during the clear.
       if (
         event.reason === 'identity-change' &&
-        isCurrentAuthGeneration(generation) &&
+        isCurrentInvalidationGeneration(generation) &&
         query.isActive()
       ) {
         void queryClient.invalidateQueries({
@@ -590,7 +607,7 @@ function invalidateAuthQuery(
 
 function adoptAfterInvalidation(
   query: Query,
-  generation = getAuthGeneration(),
+  generation = getInvalidationGeneration(),
 ): void {
   const existing = queryWrites.get(query);
   if (
@@ -648,7 +665,10 @@ function interceptQueryWrites(query: Query): AuthQueryWrites {
   return writes;
 }
 
-function guardHydration(query: Query, generation = getAuthGeneration()): void {
+function guardHydration(
+  query: Query,
+  generation = getInvalidationGeneration(),
+): void {
   const writes = interceptQueryWrites(query);
   const alreadyWrapped = writes.guardedGeneration !== undefined;
   writes.guardedGeneration = Math.max(
@@ -711,7 +731,7 @@ function authStructuralSharing(
   return (previous: unknown, incoming: unknown) => {
     if (
       committed.current !== generation ||
-      !isCurrentAuthGeneration(generation) ||
+      !isCurrentInvalidationGeneration(generation) ||
       previous == null ||
       incoming == null ||
       previous === incoming ||

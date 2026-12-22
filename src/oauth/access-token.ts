@@ -12,8 +12,9 @@ import { epoch, isTokenExpired, resolveTokenExpiresAt } from '../session/utils';
 import { discoverOIDC } from './oidc';
 import {
   isRefreshLineageInvalidated,
-  queueAndCommitRefreshGrant,
+  markRefreshLineageInvalidated,
   type PendingRefreshGrant,
+  queueAndCommitRefreshGrant,
   RefreshGrantInvalidatedError,
 } from './refresh-grant-queue';
 
@@ -262,7 +263,6 @@ async function commitRefreshGrant<UserClaims extends Claims>(
     authorization.scope ?? instance.config.authorization.scope;
   if (
     requestedScopes !== undefined &&
-    authorization.accessToken &&
     isNarrowedScope(baselineScope, grantedScope)
   ) {
     await persistRotation();
@@ -287,12 +287,23 @@ async function runRefreshGrant(
     return await queueAndCommitRefreshGrant(
       instance.config,
       storedRefreshToken,
-      async (refreshToken) =>
-        oidc.refreshTokenGrant(
-          await discoverOIDC(instance.config),
-          refreshToken,
-          getRefreshParameters(options),
-        ),
+      async (refreshToken) => {
+        try {
+          return await oidc.refreshTokenGrant(
+            await discoverOIDC(instance.config),
+            refreshToken,
+            getRefreshParameters(options),
+          );
+        } catch (error) {
+          if (
+            error instanceof oidc.ResponseBodyError &&
+            error.error === 'invalid_grant'
+          ) {
+            markRefreshLineageInvalidated(instance.config, refreshToken);
+          }
+          throw error;
+        }
+      },
       storedRevision,
       commit,
     );

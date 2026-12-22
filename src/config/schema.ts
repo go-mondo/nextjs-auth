@@ -616,13 +616,23 @@ const Schema = z
       .describe('Short-lived state used to verify authorization callbacks.'),
   })
   .superRefine((config, ctx) => {
-    const sessionReserved = new Set([
-      `${config.session.name}.Session`,
-      `${config.session.name}.Authorization`,
-      `${config.session.name}.Authentication`,
-      `${config.session.name}.Touch`,
-      `${config.session.name}.Refresh`,
+    const sessionPrefix = config.session.name;
+    const sessionReserved = new Set<string>([
+      `${sessionPrefix}.Session`,
+      `${sessionPrefix}.Authorization`,
+      `${sessionPrefix}.Authentication`,
+      `${sessionPrefix}.Touch`,
+      `${sessionPrefix}.Refresh`,
+      `${sessionPrefix}.Touch.0`,
+      `${sessionPrefix}.Touch.1`,
+      `${sessionPrefix}.Refresh.0`,
+      `${sessionPrefix}.Refresh.1`,
     ]);
+    for (const part of ['Session', 'Authorization', 'Authentication']) {
+      for (let index = 0; index < 10; index++) {
+        sessionReserved.add(`${sessionPrefix}.${part}.${index}`);
+      }
+    }
     if (sessionReserved.has(config.transaction.name)) {
       ctx.addIssue({
         code: 'custom',

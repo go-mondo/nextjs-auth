@@ -10,7 +10,12 @@ import { createRoot } from 'react-dom/client';
 import { renderToString } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAccessToken } from './access-token';
-import { notifyAuthStateChange, resetTrackedUserSubject } from './auth-sync';
+import {
+  notifyAuthStateChange,
+  onLogoutFormSubmit,
+  reportMissingSession,
+  resetTrackedUserSubject,
+} from './auth-sync';
 import { useUserProfile } from './user';
 
 const alice = { sub: 'alice', tnt: 'a', name: 'Alice' };
@@ -515,7 +520,117 @@ describe('rendered auth hooks', () => {
       client = prevClient;
     }
   });
+
+  it('does not wipe freshly refetched queries or regress signed-out Guest UI when pending logout expires or clears', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      let tokenResult!: UseQueryResult<unknown>;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValueOnce(
+          Response.json({
+            accessToken: 'recovered-after-timeout',
+            expiresAt: 999999,
+          }),
+        ),
+      );
+
+      await render(() =>
+        createElement(PostLogoutRecoveryHarness, {
+          captureToken: (result: UseQueryResult<unknown>) => {
+            tokenResult = result;
+          },
+        }),
+      );
+
+      await update(() => {
+        onLogoutFormSubmit();
+      });
+      expect(container.textContent).toBe('Guest|empty');
+
+      // Advance past the 10s pending-logout window and force a re-render + refetch.
+      vi.advanceTimersByTime(10_001);
+      await update(async () => {
+        await tokenResult.refetch();
+      });
+      // Guest stays in success state and the freshly fetched token is preserved.
+      expect(container.textContent).toBe('Guest|recovered-after-timeout');
+      expect(
+        client.getQueryData([
+          'mondo-auth',
+          'access-token',
+          '/auth/access-token',
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+        ]),
+      ).toMatchObject({ accessToken: 'recovered-after-timeout' });
+
+      // Scenario 2: confirmed 401 -> pending logout for alice -> bob signs in (clearLogoutPending).
+      let profileResult!: UseQueryResult<unknown>;
+      vi.stubGlobal(
+        'fetch',
+        vi
+          .fn()
+          .mockResolvedValueOnce(
+            Response.json({ user: { sub: 'bob', tnt: 't', name: 'Bob' } }),
+          ),
+      );
+      await render(() =>
+        createElement(PostLogoutProfileHarness, {
+          captureProfile: (result: UseQueryResult<unknown>) => {
+            profileResult = result;
+          },
+        }),
+      );
+      await update(() => {
+        reportMissingSession();
+        notifyAuthStateChange('logout', 'alice');
+      });
+      await update(async () => {
+        await profileResult.refetch();
+      });
+      expect(container.textContent).toBe('Bob');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
+
+function PostLogoutRecoveryHarness({
+  captureToken,
+}: {
+  captureToken: (result: UseQueryResult<unknown>) => void;
+}) {
+  const profile = useUserProfile({
+    enabled: false,
+    select: (user) =>
+      (user as { name?: string } | null | undefined)?.name ?? 'Guest',
+  });
+  const tok = useAccessToken({ enabled: false });
+  captureToken(tok);
+  return createElement(
+    'div',
+    null,
+    `${profile.isSuccess ? profile.data : profile.status}|${tok.data?.accessToken ?? 'empty'}`,
+  );
+}
+
+function PostLogoutProfileHarness({
+  captureProfile,
+}: {
+  captureProfile: (result: UseQueryResult<unknown>) => void;
+}) {
+  const profile = useUserProfile({ enabled: false });
+  captureProfile(profile);
+  return createElement(
+    'div',
+    null,
+    (profile.data as { name?: string } | null | undefined)?.name ??
+      profile.status,
+  );
+}
 
 function SsrUserAndToken({
   user,

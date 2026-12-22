@@ -2,7 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { Session } from '../session/model';
 import { AccessTokenError, AccessTokenErrorCode } from './access-token';
 import { AuthError, redactSensitiveText } from './auth';
+import { FetchAccessTokenError } from './client';
 import { ConfigError } from './config';
+import {
+  CallbackHandlerError,
+  type HandlerErrorCause,
+  LoginHandlerError,
+  LogoutHandlerError,
+} from './handlers';
 import { MissingStateParamError } from './state';
 
 describe('AuthError and redactSensitiveText', () => {
@@ -80,5 +87,66 @@ describe('AuthError and redactSensitiveText', () => {
     expect(baseState instanceof CustomMissingStateParamError).toBe(false);
     expect(subState instanceof CustomMissingStateParamError).toBe(true);
     expect(subState instanceof MissingStateParamError).toBe(true);
+
+    class CustomFetchError extends FetchAccessTokenError {}
+    const baseFetch = new FetchAccessTokenError(401, 'ERR', 'msg');
+    const subFetch = new CustomFetchError(401, 'ERR', 'msg');
+    expect(baseFetch instanceof CustomFetchError).toBe(false);
+    expect(subFetch instanceof CustomFetchError).toBe(true);
+    expect(subFetch instanceof FetchAccessTokenError).toBe(true);
+    expect(subFetch instanceof AuthError).toBe(true);
+  });
+
+  it('constructs browser and server errors cleanly when V8 Error.captureStackTrace is absent', () => {
+    const original = Error.captureStackTrace;
+    (Error as { captureStackTrace?: unknown }).captureStackTrace = undefined;
+    try {
+      const fetchErr = new FetchAccessTokenError(401, 'ERR_MISSING', 'nope');
+      const tokenErr = new AccessTokenError(
+        AccessTokenErrorCode.INVALID_REQUEST,
+        'bad',
+      );
+      const configErr = new ConfigError([{ message: 'bad' }]);
+      expect(fetchErr).toBeInstanceOf(FetchAccessTokenError);
+      expect(tokenErr).toBeInstanceOf(AccessTokenError);
+      expect(configErr).toBeInstanceOf(ConfigError);
+    } finally {
+      Error.captureStackTrace = original;
+    }
+  });
+
+  it('wraps non-Error and message-less handler causes safely without throwing TypeError', () => {
+    const strErr = new CallbackHandlerError(
+      'plain string failure' as unknown as HandlerErrorCause,
+    );
+    expect(strErr).toBeInstanceOf(CallbackHandlerError);
+    expect(strErr.message).toContain('CAUSE: plain string failure');
+
+    const nullErr = new LoginHandlerError(null as unknown as HandlerErrorCause);
+    expect(nullErr).toBeInstanceOf(LoginHandlerError);
+    expect(nullErr.status).toBeUndefined();
+
+    const objErr = new LogoutHandlerError({
+      status: 503,
+    } as unknown as HandlerErrorCause);
+    expect(objErr).toBeInstanceOf(LogoutHandlerError);
+    expect(objErr.status).toBe(503);
+  });
+
+  it('redacts JSON-encoded secrets, iron-session seals, and Cookie/Set-Cookie headers', () => {
+    const raw =
+      'Body {"refresh_token":"rt_json_secret","client_secret":"cs_json_secret"} seal=Fe26.2**abc123def456\nCookie: __Host-Mondo.Session=supersecret\nSet-Cookie: __Host-Mondo.Session=anothersecret; HttpOnly';
+    const redacted = redactSensitiveText(raw);
+
+    expect(redacted).not.toContain('rt_json_secret');
+    expect(redacted).not.toContain('cs_json_secret');
+    expect(redacted).not.toContain('abc123def456');
+    expect(redacted).not.toContain('supersecret');
+    expect(redacted).not.toContain('anothersecret');
+    expect(redacted).toContain('"refresh_token":"[REDACTED]"');
+    expect(redacted).toContain('"client_secret":"[REDACTED]"');
+    expect(redacted).toContain('[REDACTED_SEAL]');
+    expect(redacted).toContain('Cookie: [REDACTED]');
+    expect(redacted).toContain('Set-Cookie: [REDACTED]');
   });
 });

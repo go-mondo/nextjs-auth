@@ -1232,6 +1232,64 @@ describe('NewStatelessSessionStore', () => {
     expect(backing.has(legacyTouch)).toBe(false);
     expect(backing.has(legacyRefresh)).toBe(false);
   });
+
+  it('rotates sid and clears stale backups when set() is called on an already-persisted session', async () => {
+    const config = createTestConfig();
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+
+    // Initial login and two refreshes -> backups holds revision 2 under sid-1.
+    const session = createSession({
+      accessToken: 'tok-0',
+      refreshToken: 'rt-0',
+    });
+    await store.set(session);
+    const originalSid = session.sid;
+
+    const s1 = await store.get();
+    if (!s1?.authorization) throw new Error('Expected session.');
+    s1.authorization = {
+      ...s1.authorization,
+      accessToken: 'tok-rev1',
+      refreshToken: 'rt-1',
+    };
+    await store.updateAuthorization(s1);
+
+    const s2 = await store.get();
+    if (!s2?.authorization) throw new Error('Expected session.');
+    s2.authorization = {
+      ...s2.authorization,
+      accessToken: 'tok-rev2-stale',
+      refreshToken: 'rt-2-stale',
+    };
+    await store.updateAuthorization(s2);
+
+    // Direct store.set() reusing the existing Session object (with originalSid) must rotate sid
+    // so a subsequent revision-1 update cannot resurrect tok-rev2-stale from backups.
+    s2.authorization = {
+      ...s2.authorization,
+      accessToken: 'tok-rewritten-base',
+      refreshToken: 'rt-rewritten-base',
+    };
+    await store.set(s2);
+    expect(s2.sid).toBeTruthy();
+    expect(s2.sid).not.toBe(originalSid);
+
+    const afterSet = await store.get();
+    if (!afterSet?.authorization)
+      throw new Error('Expected rewritten session.');
+    afterSet.authorization = {
+      ...afterSet.authorization,
+      accessToken: 'tok-new-rev1',
+      refreshToken: 'rt-new-rev1',
+    };
+    await store.updateAuthorization(afterSet);
+
+    const finalSession = await store.get();
+    expect(finalSession?.sid).toBe(s2.sid);
+    expect(finalSession?.authorization?.accessToken).toBe('tok-new-rev1');
+    expect(finalSession?.authorization?.refreshToken).toBe('rt-new-rev1');
+  });
 });
 
 /** A browser's cookies for one origin: a write with `maxAge: 0` removes one. */

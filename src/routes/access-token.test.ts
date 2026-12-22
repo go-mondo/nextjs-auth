@@ -497,6 +497,57 @@ describe('accessTokenHandlerFactory', () => {
         scope: 'openid profile email',
       });
     expect((await scopedRoute(post({ scopes: ['profile'] }))).status).toBe(403);
+
+    // GET enforces allowlist on Sec-Fetch-Site, pins Origin on same-origin, and checks Referer fallback.
+    const multiHostRoute = accessTokenHandlerFactory({
+      cookies: vi.fn(),
+      config: createTestConfig({ trustedHosts: ['preview.example.com'] }),
+    })();
+    for (const badGet of [
+      new Request('https://app.example.com/auth/access-token', {
+        headers: { 'sec-fetch-site': 'cross-site, same-origin' },
+      }),
+      new Request('https://app.example.com/auth/access-token', {
+        headers: {
+          'sec-fetch-site': 'same-origin',
+          origin: 'https://preview.example.com',
+        },
+      }),
+      new Request('https://app.example.com/auth/access-token', {
+        headers: {
+          'sec-fetch-site': 'none',
+          origin: 'https://app.example.com',
+        },
+      }),
+      new Request('https://app.example.com/auth/access-token', {
+        headers: { referer: 'https://evil.example.com/attack' },
+      }),
+    ]) {
+      expect((await multiHostRoute(badGet)).status).toBe(403);
+    }
+
+    // Scopes reject control characters / non-ASCII-SP whitespace and normalize ASCII spaces.
+    for (const badScopes of [
+      'reports:read\r\nreports:export',
+      'reports:read\treports:export',
+      'reports:read\u00a0reports:export',
+      ['reports:read\nreports:export'],
+    ]) {
+      const res = await handler()(post({ scopes: badScopes }));
+      expect(res.status).toBe(400);
+    }
+
+    mocks.getAccessToken.mockReset().mockResolvedValue({
+      accessToken: 'norm-tok',
+      expiresAt: 123,
+      scope: 'openid profile',
+    });
+    expect(
+      (await handler()(post({ scopes: '  openid   profile  ' }))).status,
+    ).toBe(200);
+    expect(mocks.getAccessToken).toHaveBeenCalledWith({
+      scopes: 'openid profile',
+    });
   });
 });
 

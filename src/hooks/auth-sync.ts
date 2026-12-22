@@ -70,6 +70,7 @@ let lastExpiredPendingLogout:
   | { generation: number; subject: string | null }
   | undefined;
 let authGeneration = 0;
+let invalidationGeneration = 0;
 let eventCounter = 0;
 
 function settleExpiredLogoutPending(): void {
@@ -116,6 +117,19 @@ export function getAuthGeneration(): number {
 
 export function isCurrentAuthGeneration(generation: number): boolean {
   return generation === getAuthGeneration();
+}
+
+/**
+ * Monotonic generation incremented only when an auth invalidation event is
+ * dispatched to cache/generation subscribers. Pure (no clock check or state
+ * mutation), so it is safe to pass directly to React's `useSyncExternalStore`.
+ */
+export function getInvalidationGeneration(): number {
+  return invalidationGeneration;
+}
+
+export function isCurrentInvalidationGeneration(generation: number): boolean {
+  return generation === invalidationGeneration;
 }
 
 // React must re-read the cache even when another observer interrupted
@@ -228,6 +242,7 @@ function publishAuthStateChange(
   settleExpiredLogoutPending();
   const outgoing = cachedIdentity() ?? lastIdentity;
   authGeneration += 1;
+  invalidationGeneration += 1;
   lastExpiredPendingLogout = undefined;
 
   const isPendingLogout = reason === 'logout' && options?.pending !== false;
@@ -401,6 +416,7 @@ function repeatTerminalFailure(
   sessionMissing: boolean,
 ): void {
   authGeneration += 1;
+  invalidationGeneration += 1;
   const event = {
     reason: 'logout',
     subject: null,
@@ -556,6 +572,7 @@ export function trackUserIdentity(
  */
 export function resetTrackedUserSubject(): void {
   authGeneration = 0;
+  invalidationGeneration = 0;
   lastIdentity = undefined;
   cachedProfile = undefined;
   resetTerminalFailures();
@@ -629,6 +646,7 @@ function handleRemotePayload(raw: unknown): void {
       : parsed.sessionMissing === false && refreshFailureLatched);
   applyRemoteSubject(parsed.event, parsed.pending, parsed.sessionMissing);
   authGeneration += 1;
+  invalidationGeneration += 1;
   lastExpiredPendingLogout = undefined;
   emitLocal(parsed.event, repeated);
 }

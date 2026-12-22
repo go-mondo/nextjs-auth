@@ -947,6 +947,38 @@ describe('TransactionStore', () => {
       expect(totalBytes).toBeLessThanOrEqual(AUTH_COOKIE_HEADER_LIMIT_BYTES);
     }
   });
+
+  it('clears all duplicate slots sharing the same state on consume()', async () => {
+    const config = createTestConfig();
+    const jar = new MemoryCookieStore();
+    const store = transactionStoreFactory(config, jar);
+
+    await store.save({
+      code_verifier: 'verifier-dup',
+      nonce: 'nonce-dup',
+      state: 'dup-state',
+    });
+
+    const saved = jar.getAll()[0];
+    if (!saved) throw new Error('Expected saved transaction cookie.');
+    const otherSlot = saved.name.endsWith('.0')
+      ? `${config.transaction.name}.1`
+      : `${config.transaction.name}.0`;
+    // Duplicate the sealed transaction cookie into a second slot.
+    jar.set(otherSlot, saved.value, {});
+
+    await expect(store.consume('dup-state')).resolves.toMatchObject({
+      status: 'ok',
+      transaction: { state: 'dup-state' },
+    });
+
+    // Both slots must be cleared so a second consume() cannot replay the state.
+    expect(jar.get(saved.name)).toBeUndefined();
+    expect(jar.get(otherSlot)).toBeUndefined();
+    await expect(store.consume('dup-state')).resolves.toEqual({
+      status: 'missing',
+    });
+  });
 });
 
 class MemoryCookieStore implements CookieStore {

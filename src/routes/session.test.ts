@@ -87,6 +87,73 @@ describe('sessionHandlerFactory', () => {
       );
     },
   );
+
+  it('rejects untrusted hosts, cross-site/malformed Fetch Metadata, and untrusted Origin/Referer without touching the session', async () => {
+    const store = mockStore(createSession());
+
+    const rejectedRequests = [
+      new Request('https://evil.example.com/auth/session'),
+      new Request('https://app.example.com/auth/session', {
+        headers: { 'sec-fetch-site': 'cross-site' },
+      }),
+      new Request('https://app.example.com/auth/session', {
+        headers: { 'sec-fetch-site': 'cross-site, same-origin' },
+      }),
+      new Request('https://app.example.com/auth/session', {
+        headers: { 'sec-fetch-site': 'same-site' },
+      }),
+      new Request('https://app.example.com/auth/session', {
+        headers: {
+          'sec-fetch-site': 'same-origin',
+          origin: 'https://preview.example.com',
+        },
+      }),
+      new Request('https://app.example.com/auth/session', {
+        headers: {
+          'sec-fetch-site': 'none',
+          origin: 'https://app.example.com',
+        },
+      }),
+      new Request('https://app.example.com/auth/session', {
+        headers: { origin: 'https://evil.example.com' },
+      }),
+      new Request('https://app.example.com/auth/session', {
+        headers: { referer: 'https://evil.example.com/page' },
+      }),
+    ];
+
+    const route = sessionHandlerFactory({
+      cookies: vi.fn(),
+      config: createTestConfig({ trustedHosts: ['preview.example.com'] }),
+    })();
+
+    for (const req of rejectedRequests) {
+      const res = await route(req);
+      expect(res.status).toBe(403);
+      expect(res.headers.get('cache-control')).toBe(NO_STORE_CACHE_CONTROL);
+    }
+
+    expect(store.touch).not.toHaveBeenCalled();
+    expect(store.get).not.toHaveBeenCalled();
+
+    // Valid same-origin, direct navigation (`none` without Origin), and trusted same-site succeed.
+    for (const req of [
+      new Request('https://app.example.com/auth/session', {
+        headers: { 'sec-fetch-site': 'same-origin' },
+      }),
+      new Request('https://app.example.com/auth/session', {
+        headers: { 'sec-fetch-site': 'none' },
+      }),
+      new Request('https://app.example.com/auth/session', {
+        headers: {
+          'sec-fetch-site': 'same-site',
+          origin: 'https://preview.example.com',
+        },
+      }),
+    ]) {
+      expect((await route(req)).status).toBe(200);
+    }
+  });
 });
 
 function handler(

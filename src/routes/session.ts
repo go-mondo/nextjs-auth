@@ -1,5 +1,8 @@
 import type { MondoInstance } from '../core/instance';
-import { NO_STORE_CACHE_CONTROL } from '../http/url';
+import {
+  NO_STORE_CACHE_CONTROL,
+  verifySameOriginGetRequest,
+} from '../http/url';
 import { type Session, toPublicSession } from '../session/model';
 import { sessionStoreFactory } from '../session/stores/stateless-store';
 import type { SessionStoreInterface } from '../session/stores/types';
@@ -52,6 +55,19 @@ export const sessionHandlerFactory =
           'cache-control': NO_STORE_CACHE_CONTROL,
         },
       });
+    }
+
+    if (!verifySameOriginGetRequest(instance.config, req)) {
+      return Response.json(
+        {
+          error: 'ERR_FORBIDDEN',
+          error_description: 'Cross-origin request rejected.',
+        },
+        {
+          status: 403,
+          headers: { 'cache-control': NO_STORE_CACHE_CONTROL },
+        },
+      );
     }
 
     return await handler<UserClaims>(

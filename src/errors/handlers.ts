@@ -26,7 +26,14 @@ type HandlerErrorOptions = {
 class HandlerError extends AuthError {
   constructor(options: HandlerErrorOptions) {
     let status: number | undefined;
-    if ('status' in options.cause) status = options.cause.status;
+    if (
+      typeof options.cause === 'object' &&
+      options.cause !== null &&
+      'status' in options.cause &&
+      typeof options.cause.status === 'number'
+    ) {
+      status = options.cause.status;
+    }
     /* c8 ignore next */
     super({ ...options, status });
   }

@@ -578,6 +578,76 @@ describe('getAccessTokenFactory', () => {
     expect(s2.authorization?.accessToken).toBe('full-default-token');
     expect(s2.authorization?.refreshToken).toBe('rt-narrow-2');
   });
+
+  it('keeps narrowed-scope protection active after a large-token rotation-only overlay (empty accessToken)', async () => {
+    const session = createSession({
+      authorization: {
+        accessToken: '',
+        expiresAt: 0,
+        scope: undefined,
+        refreshToken: 'rt-large-1',
+      },
+    });
+    const store = mockStore(session);
+    mocks.refreshTokenGrant.mockResolvedValueOnce({
+      access_token: 'narrowed-openid-only',
+      expires_in: 3600,
+      scope: 'openid',
+      refresh_token: 'rt-large-2',
+    });
+
+    const res = await getToken({ scopes: 'openid' });
+    expect(res.accessToken).toBe('narrowed-openid-only');
+    expect(res.scope).toBe('openid');
+    // Must persist only the rotated refresh token, leaving accessToken empty so unscoped calls still refresh.
+    expect(store.set).toHaveBeenCalledWith(session);
+    expect(session.authorization?.accessToken).toBe('');
+    expect(session.authorization?.expiresAt).toBe(0);
+    expect(session.authorization?.refreshToken).toBe('rt-large-2');
+  });
+
+  it('invalidates the refresh lineage on invalid_grant so queued concurrent callers fail fast without hitting the IdP again', async () => {
+    const config = createTestConfig();
+    const session = createSession({
+      authorization: {
+        accessToken: 'expired-token',
+        expiresAt: epoch() - 10,
+        scope: 'openid email',
+        refreshToken: 'rt-spent-on-other-worker',
+      },
+    });
+    mockStore(session);
+
+    let rejectGrant!: (err: Error) => void;
+    mocks.refreshTokenGrant.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectGrant = reject;
+        }),
+    );
+
+    const getAccessToken = getAccessTokenFactory({ config, cookies: vi.fn() });
+    const req1 = getAccessToken();
+    const req2 = getAccessToken();
+    const req3 = getAccessToken();
+
+    await vi.waitFor(() => {
+      expect(mocks.refreshTokenGrant).toHaveBeenCalledTimes(1);
+    });
+
+    rejectGrant(new mocks.ResponseBodyError('invalid_grant'));
+
+    const results = await Promise.allSettled([req1, req2, req3]);
+    for (const outcome of results) {
+      expect(outcome.status).toBe('rejected');
+      if (outcome.status === 'rejected') {
+        expect(outcome.reason).toMatchObject({
+          code: AccessTokenErrorCode.INVALID_REFRESH_TOKEN,
+        });
+      }
+    }
+    expect(mocks.refreshTokenGrant).toHaveBeenCalledTimes(1);
+  });
 });
 
 const RESOURCE = 'https://api.example.com/workspaces/tenant_123';
