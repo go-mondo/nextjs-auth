@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { Config } from '../../config/types';
 import { getSecretKeyring } from '../../crypto/secrets';
 import type { CookieProvider, CookieStore } from '../../http/cookies';
@@ -16,6 +16,8 @@ import type {
 } from '../types';
 import { AbstractSessionStore } from './abstract-store';
 import {
+  computeLoginTag,
+  computeOverlayBinding,
   forgetOverlay,
   getBackup,
   isOverlayForgotten,
@@ -262,7 +264,10 @@ export class NewStatelessSessionStore<
     return session;
   }
 
-  async replacementSlots(cookies: CookieStore) {
+  async replacementSlots(
+    cookies: CookieStore,
+    options?: { recordTag?: boolean },
+  ) {
     // Touch always uses the same slot, while refresh alternates. Reserve the
     // previous login's next write based only on cookies the browser has seen.
     const previous = await this.currentEnvelope(cookies);
@@ -280,18 +285,20 @@ export class NewStatelessSessionStore<
     const { slot, refreshSlot } = decodeSlots(previous);
     const first = visible?.firstRefreshSlot ?? refreshSlot;
     const nextRefresh = (first + (visible?.value?.revision ?? 0) + 1) % 2;
-    const previousRefreshBinding = this.overlayBinding('Refresh', previous.sid);
-    const previousTouchBinding = this.overlayBinding('Touch', previous.sid);
-    const previousTag = previousRefreshBinding.slice(
-      0,
-      NO_PREVIOUS_LOGIN.length,
-    );
-    rememberTagPredecessor(
-      this.config,
-      previousTag,
-      previousTouchBinding,
-      previousRefreshBinding,
-    );
+    const previousTag = computeLoginTag(this.config, previous.sid);
+    if (options?.recordTag !== false) {
+      const previousRefreshBinding = this.overlayBinding(
+        'Refresh',
+        previous.sid,
+      );
+      const previousTouchBinding = this.overlayBinding('Touch', previous.sid);
+      rememberTagPredecessor(
+        this.config,
+        previousTag,
+        previousTouchBinding,
+        previousRefreshBinding,
+      );
+    }
     return {
       slots: 1 - slot + 2 * nextRefresh,
       previousTag,
@@ -305,7 +312,7 @@ export class NewStatelessSessionStore<
     payload.sid = sid;
     const state = overlayState(payload);
     // Prefer the most recent visible session over the login-time snapshot.
-    const current = await this.replacementSlots(cookies);
+    const current = await this.replacementSlots(cookies, { recordTag: false });
     const slots =
       current?.slots ??
       (state.loginSlots === undefined
@@ -347,16 +354,13 @@ export class NewStatelessSessionStore<
         {
           ...this.wrap('Session', sid, sessionData),
           s: slots,
-          // Keep the original format when no cross-site handoff is needed.
-          // Compact both presence flags to make room for the fixed-width tag.
-          ...(state.loginSlots === undefined
-            ? { parts: partsMeta }
-            : {
-                p:
-                  Number(partsMeta.authorization) +
-                  2 * Number(partsMeta.authentication),
-                prev: state.previousTag ?? NO_PREVIOUS_LOGIN,
-              }),
+          // Always compact presence flags and store a fixed-width predecessor
+          // login tag so base cookie size is invariant and multi-worker
+          // replacement recovery works for both query and form_post logins.
+          p:
+            Number(partsMeta.authorization) +
+            2 * Number(partsMeta.authentication),
+          prev: current?.previousTag ?? state.previousTag ?? NO_PREVIOUS_LOGIN,
         },
         { clearUnseenPieces: true },
       ),
@@ -408,7 +412,11 @@ export class NewStatelessSessionStore<
         Number.MAX_SAFE_INTEGER,
       );
     }
-    this.write(cookies, [...baseWrites, ...this.clearOverlays(cookies)]);
+    const overlayClears = this.clearOverlays(cookies);
+    const legacyClears = current?.previousSid
+      ? this.clearLegacyOverlays(cookies, current.previousSid, overlayClears)
+      : [];
+    this.write(cookies, [...baseWrites, ...overlayClears, ...legacyClears]);
     if (current?.previousSid) {
       for (const type of OVERLAY_COOKIE_TYPES) {
         rememberPredecessor(
@@ -451,6 +459,20 @@ export class NewStatelessSessionStore<
 
   async updateAuthorization(payload: Session<UserClaims>): Promise<void> {
     const cookies = await this.cookieStore();
+    if (
+      (payload.sid &&
+        isOverlayForgotten(
+          this.config,
+          this.overlayBinding('Refresh', payload.sid),
+        )) ||
+      (payload.authorization?.refreshToken &&
+        isRefreshLineageInvalidated(
+          this.config,
+          payload.authorization.refreshToken,
+        ))
+    ) {
+      throw new RefreshGrantInvalidatedError();
+    }
     if (
       !payload.sid ||
       !payload.authorization ||
@@ -521,12 +543,33 @@ export class NewStatelessSessionStore<
         forgetOverlay(this.config, this.overlayBinding(type, current.sid));
       }
     }
+    const overlayClears = this.clearOverlays(cookies);
+    const legacyClears = current
+      ? this.clearLegacyOverlays(cookies, current.sid, overlayClears)
+      : [];
     this.write(cookies, [
       ...BASE_COOKIE_TYPES.flatMap((type) =>
         this.sealed.clear(cookies, this.name(type)),
       ),
-      ...this.clearOverlays(cookies),
+      ...overlayClears,
+      ...legacyClears,
     ]);
+  }
+
+  private clearLegacyOverlays(
+    cookies: CookieStore,
+    sid: string,
+    existingClears: SealedCookieWrites,
+  ): SealedCookieWrites {
+    const clearedNames = new Set(existingClears.map(([name]) => name));
+    const writes: SealedCookieWrites = [];
+    for (const type of OVERLAY_COOKIE_TYPES) {
+      const legacyName = `${this.name(type)}.${this.overlayBinding(type, sid).slice(0, 22)}`;
+      if (!clearedNames.has(legacyName) && cookies.get(legacyName)?.value) {
+        writes.push(...this.sealed.clear(cookies, legacyName));
+      }
+    }
+    return writes;
   }
 
   private async currentEnvelope(cookies: CookieStore) {
@@ -538,16 +581,7 @@ export class NewStatelessSessionStore<
   }
 
   private overlayBinding(type: OverlayCookieType, sid: string) {
-    return createHash('sha256')
-      .update(
-        JSON.stringify([
-          this.config.issuerBaseURL,
-          this.config.clientId,
-          type,
-          sid,
-        ]),
-      )
-      .digest('base64url');
+    return computeOverlayBinding(this.config, type, sid);
   }
 
   private async readOverlay<T>(

@@ -1,17 +1,21 @@
 const STATE_ERROR_BRAND = Symbol.for('@go-mondo/auth-js/StateError');
 
 function isBrandedStateError(
-  ctor: { prototype: object },
+  calledCtor: { prototype: object },
+  ownCtor: { prototype: object },
   brandName: string,
   instance: unknown,
 ): boolean {
   if (typeof instance !== 'object' || instance === null) {
     return false;
   }
-  if (Object.prototype.isPrototypeOf.call(ctor.prototype, instance)) {
+  if (Object.prototype.isPrototypeOf.call(calledCtor.prototype, instance)) {
     return true;
   }
-  return (instance as Record<symbol, unknown>)[STATE_ERROR_BRAND] === brandName;
+  return (
+    calledCtor === ownCtor &&
+    (instance as Record<symbol, unknown>)[STATE_ERROR_BRAND] === brandName
+  );
 }
 
 /**
@@ -25,7 +29,7 @@ export class MissingStateParamError extends Error {
   constructor() {
     /* c8 ignore next */
     super(MissingStateParamError.message);
-    Object.setPrototypeOf(this, MissingStateParamError.prototype);
+    Object.setPrototypeOf(this, new.target.prototype);
     Object.defineProperty(this, STATE_ERROR_BRAND, {
       value: 'MissingStateParamError',
       enumerable: false,
@@ -34,6 +38,8 @@ export class MissingStateParamError extends Error {
 
   static [Symbol.hasInstance](instance: unknown): boolean {
     return isBrandedStateError(
+      // biome-ignore lint/complexity/noThisInStatic: respect user-defined subclasses
+      this,
       MissingStateParamError,
       'MissingStateParamError',
       instance,
@@ -53,7 +59,7 @@ export class MismatchedStateParamError extends Error {
   constructor() {
     /* c8 ignore next */
     super(MismatchedStateParamError.message);
-    Object.setPrototypeOf(this, MismatchedStateParamError.prototype);
+    Object.setPrototypeOf(this, new.target.prototype);
     Object.defineProperty(this, STATE_ERROR_BRAND, {
       value: 'MismatchedStateParamError',
       enumerable: false,
@@ -62,6 +68,8 @@ export class MismatchedStateParamError extends Error {
 
   static [Symbol.hasInstance](instance: unknown): boolean {
     return isBrandedStateError(
+      // biome-ignore lint/complexity/noThisInStatic: respect user-defined subclasses
+      this,
       MismatchedStateParamError,
       'MismatchedStateParamError',
       instance,
@@ -80,7 +88,7 @@ export class MalformedStateCookieError extends Error {
   constructor() {
     /* c8 ignore next */
     super(MalformedStateCookieError.message);
-    Object.setPrototypeOf(this, MalformedStateCookieError.prototype);
+    Object.setPrototypeOf(this, new.target.prototype);
     Object.defineProperty(this, STATE_ERROR_BRAND, {
       value: 'MalformedStateCookieError',
       enumerable: false,
@@ -89,6 +97,8 @@ export class MalformedStateCookieError extends Error {
 
   static [Symbol.hasInstance](instance: unknown): boolean {
     return isBrandedStateError(
+      // biome-ignore lint/complexity/noThisInStatic: respect user-defined subclasses
+      this,
       MalformedStateCookieError,
       'MalformedStateCookieError',
       instance,
@@ -108,7 +118,7 @@ export class MissingStateCookieError extends Error {
   constructor() {
     /* c8 ignore next */
     super(MissingStateCookieError.message);
-    Object.setPrototypeOf(this, MissingStateCookieError.prototype);
+    Object.setPrototypeOf(this, new.target.prototype);
     Object.defineProperty(this, STATE_ERROR_BRAND, {
       value: 'MissingStateCookieError',
       enumerable: false,
@@ -117,6 +127,8 @@ export class MissingStateCookieError extends Error {
 
   static [Symbol.hasInstance](instance: unknown): boolean {
     return isBrandedStateError(
+      // biome-ignore lint/complexity/noThisInStatic: respect user-defined subclasses
+      this,
       MissingStateCookieError,
       'MissingStateCookieError',
       instance,

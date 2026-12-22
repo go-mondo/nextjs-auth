@@ -551,6 +551,35 @@ describe('callbackHandlerFactory', () => {
     expect(activeTx.destroy).not.toHaveBeenCalled();
     expect(activeTx.read).not.toHaveBeenCalled();
   });
+
+  it('rejects return_to destinations containing ASCII control characters', async () => {
+    mocks.transactionStoreFactory.mockReturnValue(
+      mockTx({
+        code_verifier: 'verifier',
+        nonce: 'nonce',
+        response_mode: 'query',
+        return_to: 'https://preview.example.com/ok\r\nX-Injected: 1',
+        state: 'ctrl-state',
+      }),
+    );
+    const setMock = vi.fn();
+    mocks.sessionStoreFactory.mockReturnValue({ set: setMock });
+
+    await expect(
+      handler(undefined, { trustedHosts: ['preview.example.com'] })(
+        new Request(
+          'https://app.example.com/auth/callback?code=abc&state=ctrl-state',
+        ),
+      ),
+    ).rejects.toMatchObject({
+      code: 'ERR_CALLBACK_HANDLER_FAILURE',
+      cause: expect.objectContaining({
+        message: 'Invalid login return destination.',
+        status: 400,
+      }),
+    });
+    expect(setMock).not.toHaveBeenCalled();
+  });
 });
 
 function handler(

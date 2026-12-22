@@ -7,6 +7,7 @@ import {
 } from '@tanstack/react-query';
 import { act, createElement, type ReactNode, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
+import { renderToString } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAccessToken } from './access-token';
 import { notifyAuthStateChange, resetTrackedUserSubject } from './auth-sync';
@@ -469,7 +470,78 @@ describe('rendered auth hooks', () => {
     expect(container.textContent).toBe('empty');
     expect(client.getQueryData(gapTokenKey)).toBeUndefined();
   });
+
+  it('isolates sequential SSR requests without cross-request wipes or BroadcastChannel leaks', async () => {
+    const channelCtor = vi.fn();
+    vi.stubGlobal('BroadcastChannel', channelCtor);
+
+    const users = [
+      { sub: 'alice', tnt: 't', name: 'Alice', token: 'tok-alice' },
+      { sub: 'bob', tnt: 't', name: 'Bob', token: 'tok-bob' },
+      { sub: 'carol', tnt: 't', name: 'Carol', token: 'tok-carol' },
+      { sub: 'dave', tnt: 't', name: 'Dave', token: 'tok-dave' },
+    ];
+
+    for (const u of users) {
+      const ssrClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const html = renderToString(
+        createElement(
+          QueryClientProvider,
+          { client: ssrClient },
+          createElement(SsrUserAndToken, {
+            user: { sub: u.sub, tnt: u.tnt, name: u.name },
+            accessToken: u.token,
+          }),
+        ),
+      );
+      expect(html).toContain(`${u.name}:${u.token}`);
+    }
+
+    // SSR rendering must never open BroadcastChannel handles.
+    expect(channelCtor).not.toHaveBeenCalled();
+
+    // Client render immediately after SSR still preserves initialData cleanly.
+    const bobClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const prevClient = client;
+    client = bobClient;
+    try {
+      await render(SsrBobClient);
+      expect(container.textContent).toBe('Bob:tok-bob');
+    } finally {
+      client = prevClient;
+    }
+  });
 });
+
+function SsrUserAndToken({
+  user,
+  accessToken,
+}: {
+  user: { sub: string; tnt: string; name: string };
+  accessToken: string;
+}) {
+  const profile = useUserProfile({ initialData: user, enabled: false });
+  const tok = useAccessToken({
+    initialData: { accessToken, expiresAt: 99999 },
+    enabled: false,
+  });
+  return createElement(
+    'div',
+    null,
+    `${profile.data?.name ?? 'none'}:${tok.data?.accessToken ?? 'none'}`,
+  );
+}
+
+function SsrBobClient() {
+  return createElement(SsrUserAndToken, {
+    user: { sub: 'bob', tnt: 't', name: 'Bob' },
+    accessToken: 'tok-bob',
+  });
+}
 
 const defaultSelectProfileKey = ['custom-profile-default-select'] as const;
 const gapTokenKey = ['gap-token'] as const;

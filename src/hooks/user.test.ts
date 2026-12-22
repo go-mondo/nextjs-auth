@@ -339,6 +339,45 @@ describe('fetchUserProfile', () => {
       unsub();
     }
   });
+
+  it('reports missing session when 200 { user: null } arrives after pending logout expires', async () => {
+    vi.useFakeTimers();
+    const events: string[] = [];
+    const { onLogoutFormSubmit, subscribeAuthStateChange } = await import(
+      './auth-sync'
+    );
+    const unsub = subscribeAuthStateChange((e) => events.push(e.reason));
+    try {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ user: { sub: 'alice', tnt: 'tenant' } }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => ({ user: null }),
+        });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await expect(fetchUserProfile()).resolves.toEqual({
+        sub: 'alice',
+        tnt: 'tenant',
+      });
+
+      onLogoutFormSubmit();
+      events.length = 0;
+      vi.advanceTimersByTime(10_001);
+
+      await expect(fetchUserProfile()).resolves.toBeUndefined();
+      expect(events).toEqual(['logout']);
+    } finally {
+      unsub();
+      vi.useRealTimers();
+    }
+  });
 });
 
 function mockFetch(response: Partial<Response> & { json: () => Promise<any> }) {

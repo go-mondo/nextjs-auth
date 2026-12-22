@@ -109,6 +109,12 @@ export abstract class AuthError extends Error {
     if (this === AuthError) {
       return true;
     }
+    // User-defined subclasses inherit brandName from their parent; only match
+    // across bundles when the constructor defines its own brandName.
+    // biome-ignore lint/complexity/noThisInStatic: check own static brandName on concrete SDK subclasses
+    if (!Object.hasOwn(this, 'brandName')) {
+      return false;
+    }
     // biome-ignore lint/complexity/noThisInStatic: match explicit brandName across bundled/renamed classes
     return brand === this.brandName;
   }

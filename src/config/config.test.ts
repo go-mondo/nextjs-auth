@@ -523,7 +523,67 @@ describe('getConfig', () => {
         clientId: validConfig.clientId,
         clientSecret: validConfig.clientSecret,
       }).baseURL,
-    ).toBe('HTTPS://app.example.com');
+    ).toBe('https://app.example.com');
+
+    // Empty query/hash, backslashes, and protocol-relative or non-http(s) APP_BASE_URL are rejected.
+    for (const badUrl of [
+      'https://app.example.com?',
+      'https://app.example.com#',
+      'https://app.example.com\\',
+      'https:///app.example.com',
+    ]) {
+      expect(() => getConfig({ ...validConfig, baseURL: badUrl })).toThrow(
+        ConfigError,
+      );
+      expect(() =>
+        getConfig({ ...validConfig, issuerBaseURL: badUrl }),
+      ).toThrow(ConfigError);
+    }
+
+    for (const badEnvBaseUrl of [
+      '//evil.example.com',
+      'ftp://evil.example.com',
+    ]) {
+      process.env.APP_BASE_URL = badEnvBaseUrl;
+      expect(() =>
+        getConfig({
+          secret: validConfig.secret,
+          issuerBaseURL: validConfig.issuerBaseURL,
+          clientId: validConfig.clientId,
+          clientSecret: validConfig.clientSecret,
+        }),
+      ).toThrow(ConfigError);
+    }
+
+    // Trims whitespace around APP_BASE_URL before checking scheme.
+    process.env.APP_BASE_URL = '  https://app.example.com  ';
+    expect(
+      getConfig({
+        secret: validConfig.secret,
+        issuerBaseURL: validConfig.issuerBaseURL,
+        clientId: validConfig.clientId,
+        clientSecret: validConfig.clientSecret,
+      }).baseURL,
+    ).toBe('https://app.example.com');
+
+    process.env.APP_BASE_URL = '  app.example.com  ';
+    expect(
+      getConfig({
+        secret: validConfig.secret,
+        issuerBaseURL: validConfig.issuerBaseURL,
+        clientId: validConfig.clientId,
+        clientSecret: validConfig.clientSecret,
+      }).baseURL,
+    ).toBe('https://app.example.com');
+
+    // Explicit `{ trustedHosts: undefined }` falls back to MONDO_TRUSTED_HOSTS.
+    process.env.MONDO_TRUSTED_HOSTS = 'preview.example.com, *.vercel.app';
+    expect(
+      getConfig({
+        ...validConfig,
+        trustedHosts: undefined,
+      }).trustedHosts,
+    ).toEqual(['preview.example.com', '*.vercel.app']);
   });
 });
 

@@ -414,6 +414,89 @@ describe('accessTokenHandlerFactory', () => {
         )
       ).status,
     ).toBe(403);
+
+    // GET rejects same-site without a trusted Origin and untrusted Origin headers.
+    expect(
+      (
+        await handler()(
+          new Request('https://app.example.com/auth/access-token', {
+            headers: { 'sec-fetch-site': 'same-site' },
+          }),
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await handler()(
+          new Request('https://app.example.com/auth/access-token', {
+            headers: { origin: 'https://evil.example.com' },
+          }),
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await handler()(
+          new Request('https://app.example.com/auth/access-token', {
+            headers: {
+              'sec-fetch-site': 'same-site',
+              origin: 'https://app.example.com',
+            },
+          }),
+        )
+      ).status,
+    ).toBe(200);
+
+    // allowedResources: [] is rejected at configuration time, and omitting resource fails closed.
+    expect(() => handler({ allowedResources: [] })).toThrow(ConfigError);
+    const resourceScoped = handler({ allowedResources: [RESOURCE] });
+    expect(
+      (
+        await resourceScoped(
+          new Request('https://app.example.com/auth/access-token'),
+        )
+      ).status,
+    ).toBe(403);
+    expect((await resourceScoped(post({}))).status).toBe(403);
+
+    // allowedScopes auto-refreshes an over-scoped cached token when scopes were requested.
+    mocks.getAccessToken
+      .mockReset()
+      .mockResolvedValueOnce({
+        accessToken: 'broad-cached',
+        expiresAt: 123,
+        scope: 'openid profile email',
+      })
+      .mockResolvedValueOnce({
+        accessToken: 'narrowed-refreshed',
+        expiresAt: 456,
+        scope: 'profile',
+      });
+    const narrowedRes = await scopedRoute(post({ scopes: ['profile'] }));
+    expect(narrowedRes.status).toBe(200);
+    await expect(narrowedRes.json()).resolves.toMatchObject({
+      accessToken: 'narrowed-refreshed',
+      scope: 'profile',
+    });
+    expect(mocks.getAccessToken).toHaveBeenNthCalledWith(2, {
+      scopes: ['profile'],
+      refresh: true,
+    });
+
+    // If the forced refresh STILL returns disallowed scopes, fail closed with 403.
+    mocks.getAccessToken
+      .mockReset()
+      .mockResolvedValueOnce({
+        accessToken: 'broad-cached',
+        expiresAt: 123,
+        scope: 'openid profile email',
+      })
+      .mockResolvedValueOnce({
+        accessToken: 'still-broad',
+        expiresAt: 456,
+        scope: 'openid profile email',
+      });
+    expect((await scopedRoute(post({ scopes: ['profile'] }))).status).toBe(403);
   });
 });
 

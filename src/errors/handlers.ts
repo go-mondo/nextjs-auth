@@ -46,7 +46,7 @@ export class CallbackHandlerError extends HandlerError {
       name: 'CallbackHandlerError',
       cause,
     }); /* c8 ignore next */
-    Object.setPrototypeOf(this, CallbackHandlerError.prototype);
+    Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 
@@ -64,7 +64,7 @@ export class LoginHandlerError extends HandlerError {
       name: 'LoginHandlerError',
       cause,
     }); /* c8 ignore next */
-    Object.setPrototypeOf(this, LoginHandlerError.prototype);
+    Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 
@@ -82,6 +82,6 @@ export class LogoutHandlerError extends HandlerError {
       name: 'LogoutHandlerError',
       cause,
     }); /* c8 ignore next */
-    Object.setPrototypeOf(this, LogoutHandlerError.prototype);
+    Object.setPrototypeOf(this, new.target.prototype);
   }
 }

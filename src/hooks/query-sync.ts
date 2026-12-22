@@ -83,7 +83,7 @@ export function useAuthQuerySync<Key extends QueryKey>(
   const generation = useSyncExternalStore(
     subscribeAuthGeneration,
     getAuthGeneration,
-    getAuthGeneration,
+    () => 0,
   );
   seedAuthQuery(client, queryKey, kind, queryHash, options, generation);
   // biome-ignore lint/correctness/useExhaustiveDependencies: queryHash tracks the canonical identity of queryKey.
@@ -127,9 +127,10 @@ function seedAuthQuery(
   if (!cache) return;
   // A QueryClient can have been hydrated before its first auth hook, even
   // before a logout reported by a standalone request. Only the page's initial
-  // generation can safely bootstrap from unversioned data.
+  // generation (and SSR, where getServerSnapshot returns 0) can safely
+  // bootstrap from unversioned data.
   const existing = cache.get(queryHash);
-  if (!isCurrentAuthGeneration(0)) {
+  if (generation > 0) {
     const writes = existing ? queryWrites.get(existing) : undefined;
     if (
       existing &&
@@ -150,7 +151,7 @@ function seedAuthQuery(
         initialData: undefined,
       });
     adoptAfterInvalidation(query, generation);
-    trackClaimedKey(client, queryKey, kind, queryHash);
+    trackOnExistingRegistry(client, queryKey, kind, queryHash);
     return;
   }
   if (existing) {
@@ -171,7 +172,7 @@ function seedAuthQuery(
         existing.state,
       );
     }
-    trackClaimedKey(client, queryKey, kind, queryHash);
+    trackOnExistingRegistry(client, queryKey, kind, queryHash);
     return;
   }
   const defaults = client.defaultQueryOptions({
@@ -193,31 +194,25 @@ function seedAuthQuery(
     dataUpdatedAt: updatedAt ?? Date.now(),
     status: 'success',
   });
-  // Track the seeded key immediately so even if this render aborts before
-  // useEffect runs, a subsequent logout/account switch still clears it.
-  trackClaimedKey(client, queryKey, kind, queryHash);
+  // Only record into an already-subscribed client registry (never subscribe,
+  // open BroadcastChannel, or mutate auth-sync singletons during render/SSR).
+  trackOnExistingRegistry(client, queryKey, kind, queryHash);
 }
 
-function trackClaimedKey(
+function trackOnExistingRegistry(
   queryClient: QueryClient,
   queryKey: QueryKey,
   kind: AuthQueryKind,
   queryHash: string,
 ): void {
-  let registry = registries.get(queryClient);
-  if (!registry) {
-    registry = { keys: new Map() };
-    registries.set(queryClient, registry);
-  }
-  if (!registry.keys.has(queryHash)) {
-    registry.keys.set(queryHash, {
-      queryKey,
-      queryHash,
-      kind,
-      mounts: 0,
-    });
-  }
-  ensureSubscribed(queryClient, registry);
+  const registry = registries.get(queryClient);
+  if (!registry || registry.keys.has(queryHash)) return;
+  registry.keys.set(queryHash, {
+    queryKey,
+    queryHash,
+    kind,
+    mounts: 0,
+  });
 }
 
 // Imperative fetches have no query key. Check the same raw profiles that

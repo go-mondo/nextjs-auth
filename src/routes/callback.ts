@@ -10,6 +10,7 @@ import {
   MissingStateParamError,
 } from '../errors/state';
 import {
+  hasControlCharacters,
   isHttpsOrLoopbackUrl,
   isTrustedOrigin,
   NO_STORE_CACHE_CONTROL,
@@ -315,6 +316,10 @@ function resolveCallbackDestination(
   target: string,
   requestOrigin: string,
 ): string | undefined {
+  if (hasControlCharacters(target)) {
+    return undefined;
+  }
+
   const sameOrigin = toSafeRedirect(target, new URL(requestOrigin));
   if (sameOrigin) {
     return sameOrigin;

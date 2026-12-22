@@ -65,4 +65,21 @@ describe('getSecretKeyring and getSecrets', () => {
     expect(retired.active).toEqual({ 2: SECRET_2 });
     expect(retired.all).toEqual({ 2: SECRET_2 });
   });
+
+  it('rejects empty secret lists/maps and non-canonical secret map keys', () => {
+    const base = createTestConfig({ secret: SECRET_1 });
+
+    expect(() => getSecretKeyring({ ...base, secret: [] })).toThrow(
+      /At least one secret/,
+    );
+    expect(() => getSecretKeyring({ ...base, secret: {} })).toThrow(
+      /At least one secret/,
+    );
+
+    for (const badKey of ['0', '-1', '01', '+1', ' 1', '1.0', 'abc']) {
+      expect(() =>
+        getSecretKeyring({ ...base, secret: { [badKey]: SECRET_1 } }),
+      ).toThrow(/Invalid secret identifier/);
+    }
+  });
 });

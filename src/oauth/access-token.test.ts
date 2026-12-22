@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccessTokenErrorCode } from '../errors/access-token';
 import { Session } from '../session/model';
+import {
+  computeOverlayBinding,
+  forgetOverlay,
+} from '../session/stores/overlay-state';
 import { epoch } from '../session/utils';
 import { createTestConfig } from '../test-utils';
 
@@ -510,6 +514,69 @@ describe('getAccessTokenFactory', () => {
     expect(resourceSession.authorization?.refreshToken).toBe(
       'refresh-resource-rotated',
     );
+  });
+
+  it('rejects getAccessToken when the session overlay was tombstoned by logout', async () => {
+    const config = createTestConfig();
+    const session = createSession({ sid: 'tombstoned-sid' });
+    mockStore(session);
+    forgetOverlay(
+      config,
+      computeOverlayBinding(config, 'Refresh', 'tombstoned-sid'),
+    );
+
+    await expect(
+      getAccessTokenFactory({ config, cookies: vi.fn() })(),
+    ).rejects.toMatchObject({
+      code: AccessTokenErrorCode.MISSING_SESSION,
+    });
+  });
+
+  it('preserves authorization.scope on empty scopes options and uses default config scope as baseline for narrowed refresh', async () => {
+    // 1. Empty string / empty array scopes must NOT clobber authorization.scope when IdP omits scope.
+    const s1 = createSession({
+      authorization: {
+        accessToken: 'initial-token',
+        expiresAt: epoch() + 3600,
+        scope: 'openid profile email',
+        refreshToken: 'rt-empty-1',
+      },
+    });
+    mockStore(s1);
+    mocks.refreshTokenGrant.mockResolvedValueOnce({
+      access_token: 'refreshed-empty-scopes',
+      expires_in: 3600,
+      refresh_token: 'rt-empty-2',
+    });
+
+    const res1 = await getToken({ scopes: '', refresh: true });
+    expect(res1.scope).toBe('openid profile email');
+    expect(s1.authorization?.scope).toBe('openid profile email');
+
+    // 2. When initial login omitted authorization.scope, narrowed refresh must NOT overwrite cached token.
+    const s2 = createSession({
+      authorization: {
+        accessToken: 'full-default-token',
+        expiresAt: epoch() + 3600,
+        scope: undefined,
+        refreshToken: 'rt-narrow-1',
+      },
+    });
+    const store2 = mockStore(s2);
+    mocks.refreshTokenGrant.mockResolvedValueOnce({
+      access_token: 'narrow-token',
+      expires_in: 3600,
+      scope: 'openid',
+      refresh_token: 'rt-narrow-2',
+    });
+
+    const res2 = await getToken({ scopes: ['openid'], refresh: true });
+    expect(res2.accessToken).toBe('narrow-token');
+    expect(res2.scope).toBe('openid');
+    // Cached session token stays full-default-token while rotated refresh token is persisted.
+    expect(store2.set).toHaveBeenCalledWith(s2);
+    expect(s2.authorization?.accessToken).toBe('full-default-token');
+    expect(s2.authorization?.refreshToken).toBe('rt-narrow-2');
   });
 });
 

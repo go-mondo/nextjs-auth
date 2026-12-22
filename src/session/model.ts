@@ -140,8 +140,13 @@ export class Session<UserClaims extends Claims = Claims>
     if (typeof instance !== 'object' || instance === null) {
       return false;
     }
+    // biome-ignore lint/complexity/noThisInStatic: respect user-defined Session subclasses
+    if (Object.prototype.isPrototypeOf.call(this.prototype, instance)) {
+      return true;
+    }
     return (
-      Object.prototype.isPrototypeOf.call(Session.prototype, instance) ||
+      // biome-ignore lint/complexity/noThisInStatic: only match cross-bundle brand on Session itself, not subclasses
+      this === Session &&
       (instance as Record<symbol, unknown>)[SESSION_BRAND] === true
     );
   }

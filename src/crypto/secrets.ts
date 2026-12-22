@@ -29,6 +29,7 @@ export type SecretKeyring = {
  * small explicit or legacy numeric keys.
  */
 const DERIVED_ID_OFFSET = 100_000;
+const POSITIVE_INTEGER_KEY_REGEX = /^[1-9]\d*$/;
 
 /**
  * Derives a stable, deterministic positive integer identifier for a secret.
@@ -57,12 +58,21 @@ export function deriveSecretId(secret: string): number {
  */
 export function getSecretKeyring(config: Config): SecretKeyring {
   if (isSecretMap(config.secret)) {
+    const entries = Object.entries(config.secret);
+    if (entries.length === 0) {
+      throw new Error('At least one secret entry is required.');
+    }
+
     const all: Secrets = Object.create(null);
     let activeId = -1;
 
-    for (const [rawId, secret] of Object.entries(config.secret)) {
+    for (const [rawId, secret] of entries) {
       const id = Number(rawId);
-      if (!Number.isSafeInteger(id) || id <= 0) {
+      if (
+        !POSITIVE_INTEGER_KEY_REGEX.test(rawId) ||
+        !Number.isSafeInteger(id) ||
+        id <= 0
+      ) {
         throw new Error(
           `Invalid secret identifier "${rawId}": must be a positive safe integer.`,
         );
@@ -87,11 +97,20 @@ export function getSecretKeyring(config: Config): SecretKeyring {
     ? config.secret
     : [config.secret];
 
+  if (secretsArray.length === 0) {
+    throw new Error('At least one secret entry is required.');
+  }
+
   const all: Secrets = Object.create(null);
   let activeId = -1;
 
   for (const [index, secret] of secretsArray.entries()) {
     const id = deriveSecretId(secret);
+    if (all[id] !== undefined && all[id] !== secret) {
+      throw new Error(
+        `Derived secret identifier collision (${id}); use an explicit keyed secret map instead.`,
+      );
+    }
     all[id] = secret;
     if (index === 0) {
       activeId = id;

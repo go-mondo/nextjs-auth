@@ -101,10 +101,13 @@ export const getConfig = (params: PartialConfig = {}): Config => {
   const MONDO_TRANSACTION_COOKIE_SECURE =
     process.env.MONDO_TRANSACTION_COOKIE_SECURE;
 
+  const trimmedBaseURL = APP_BASE_URL?.trim();
   const baseURL =
-    APP_BASE_URL && !/^https?:\/\//i.test(APP_BASE_URL as string)
-      ? `https://${APP_BASE_URL}`
-      : APP_BASE_URL;
+    trimmedBaseURL &&
+    !trimmedBaseURL.includes('://') &&
+    !trimmedBaseURL.startsWith('//')
+      ? `https://${trimmedBaseURL}`
+      : trimmedBaseURL;
 
   const trustedHosts =
     params.trustedHosts ??
@@ -125,10 +128,10 @@ export const getConfig = (params: PartialConfig = {}): Config => {
     secret: MONDO_SECRET,
     issuerBaseURL: MONDO_ISSUER_BASE_URL,
     baseURL: baseURL,
-    trustedHosts,
     clientId: MONDO_CLIENT_ID,
     clientSecret: MONDO_CLIENT_SECRET,
     ...params,
+    trustedHosts,
     authorization: {
       response_type: 'code',
       audience: MONDO_AUDIENCE,

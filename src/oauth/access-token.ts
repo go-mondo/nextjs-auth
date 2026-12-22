@@ -1,7 +1,11 @@
 import type { MondoInstance } from '../core/instance';
 import { AccessTokenError, AccessTokenErrorCode } from '../errors/access-token';
 import type { Session } from '../session/model';
-import { overlayState } from '../session/stores/overlay-state';
+import {
+  computeOverlayBinding,
+  isOverlayForgotten,
+  overlayState,
+} from '../session/stores/overlay-state';
 import { sessionStoreFactory } from '../session/stores/stateless-store';
 import type { Claims, SessionAuthorization } from '../session/types';
 import { epoch, isTokenExpired, resolveTokenExpiresAt } from '../session/utils';
@@ -87,6 +91,19 @@ export function getAccessTokenFactory<UserClaims extends Claims>(
     const session = await sessionStore.get();
 
     if (!session?.user) {
+      throw new AccessTokenError(
+        AccessTokenErrorCode.MISSING_SESSION,
+        'A session is required to get an access token.',
+      );
+    }
+
+    if (
+      session.sid &&
+      isOverlayForgotten(
+        instance.config,
+        computeOverlayBinding(instance.config, 'Refresh', session.sid),
+      )
+    ) {
       throw new AccessTokenError(
         AccessTokenErrorCode.MISSING_SESSION,
         'A session is required to get an access token.',
@@ -190,11 +207,12 @@ async function commitRefreshGrant<UserClaims extends Claims>(
   }
 
   const now = epoch();
+  const requestedScopes = normalizeScopes(options.scopes);
   const grantedScope =
     tokens.scope !== undefined
       ? tokens.scope
-      : options.scopes !== undefined
-        ? normalizeScopes(options.scopes)
+      : requestedScopes !== undefined
+        ? requestedScopes
         : authorization.scope;
 
   const refreshedAuthorization: SessionAuthorization = {
@@ -240,10 +258,12 @@ async function commitRefreshGrant<UserClaims extends Claims>(
     };
   }
 
+  const baselineScope =
+    authorization.scope ?? instance.config.authorization.scope;
   if (
-    options.scopes !== undefined &&
+    requestedScopes !== undefined &&
     authorization.accessToken &&
-    isNarrowedScope(authorization.scope, grantedScope)
+    isNarrowedScope(baselineScope, grantedScope)
   ) {
     await persistRotation();
     return toAccessTokenResult(refreshedAuthorization);

@@ -3,6 +3,7 @@ import { AccessTokenError, AccessTokenErrorCode } from '../errors/access-token';
 import { ConfigError } from '../errors/config';
 import {
   isLoopbackHost,
+  isTrustedOrigin,
   NO_STORE_CACHE_CONTROL,
   resolveTrustedRequestOrigin,
   verifySameOriginRequest,
@@ -139,8 +140,7 @@ export const accessTokenHandlerFactory =
         (req.method === 'POST' &&
           !verifySameOriginRequest(instance.config, req)) ||
         (req.method === 'GET' &&
-          (!resolveTrustedRequestOrigin(instance.config, req.url) ||
-            req.headers.get('sec-fetch-site')?.toLowerCase() === 'cross-site'))
+          !verifyGetAccessTokenRequest(instance.config, req))
       ) {
         return Response.json(
           {
@@ -163,14 +163,28 @@ export const accessTokenHandlerFactory =
           permittedScopeSet,
         );
 
-        const token =
-          await getAccessTokenFactory<UserClaims>(instance)(resolvedOptions);
+        const getAccessToken = getAccessTokenFactory<UserClaims>(instance);
+        let token = await getAccessToken(resolvedOptions);
 
         if (explicitAllowedScopeSet) {
-          const returnedScopes = parseScopeList(token.scope);
-          const hasDisallowed = returnedScopes.some(
+          let returnedScopes = parseScopeList(token.scope);
+          let hasDisallowed = returnedScopes.some(
             (scope) => !explicitAllowedScopeSet.has(scope),
           );
+          if (
+            hasDisallowed &&
+            resolvedOptions.scopes !== undefined &&
+            resolvedOptions.refresh !== true
+          ) {
+            token = await getAccessToken({
+              ...resolvedOptions,
+              refresh: true,
+            });
+            returnedScopes = parseScopeList(token.scope);
+            hasDisallowed = returnedScopes.some(
+              (scope) => !explicitAllowedScopeSet.has(scope),
+            );
+          }
           if (
             hasDisallowed ||
             (resolvedOptions.scopes === undefined &&
@@ -261,10 +275,13 @@ function enforcePolicy(
         'The requested resource is not permitted by this application.',
       );
     }
-    if (
-      merged.resource !== undefined &&
-      !allowedResourceSet.has(merged.resource)
-    ) {
+    if (merged.resource === undefined) {
+      throw new AccessTokenError(
+        AccessTokenErrorCode.INVALID_TARGET,
+        'A permitted resource must be specified.',
+      );
+    }
+    if (!allowedResourceSet.has(merged.resource)) {
       throw new AccessTokenError(
         AccessTokenErrorCode.INVALID_TARGET,
         'The requested resource is not permitted by this application.',
@@ -605,9 +622,52 @@ function assertStaticResource(resource: string | undefined, pathKey: string) {
   }
 }
 
+function verifyGetAccessTokenRequest(
+  config: MondoInstance['config'],
+  req: Request,
+): boolean {
+  const targetOrigin = resolveTrustedRequestOrigin(config, req.url);
+  if (!targetOrigin) {
+    return false;
+  }
+
+  const site = req.headers.get('sec-fetch-site')?.toLowerCase() ?? null;
+  const origin = req.headers.get('origin');
+
+  if (site === 'cross-site') {
+    return false;
+  }
+
+  if (
+    site === 'same-site' &&
+    !(origin !== null && isTrustedOrigin(config, origin))
+  ) {
+    return false;
+  }
+
+  if (
+    origin !== null &&
+    !(origin === 'null' && site === 'same-origin') &&
+    !isTrustedOrigin(config, origin)
+  ) {
+    return false;
+  }
+
+  return true;
+}
+
 function assertStaticAllowedResources(resources: Array<string> | undefined) {
   if (resources === undefined) {
     return;
+  }
+
+  if (resources.length === 0) {
+    throw new ConfigError([
+      {
+        message: 'allowedResources must contain at least one resource.',
+        path: ['accessTokenHandler', 'allowedResources'],
+      },
+    ]);
   }
 
   for (const resource of resources) {

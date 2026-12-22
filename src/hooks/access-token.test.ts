@@ -775,6 +775,38 @@ describe('createAccessTokenProvider', () => {
     });
     provider.dispose();
   });
+
+  it('starts a fresh fetch immediately when a new caller runs right after the sole waiter aborts', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(
+        (_url: unknown, init?: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(init.signal?.reason ?? new Error('aborted'));
+            });
+          }),
+      )
+      .mockResolvedValueOnce(tokenResponse('fresh-after-abort'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const provider = createAccessTokenProvider();
+    const ac1 = new AbortController();
+
+    const caller1 = provider.getAccessToken({
+      request: { signal: ac1.signal },
+    });
+    // Abort caller1 and synchronously call getAccessToken() on the same tick.
+    ac1.abort(new Error('caller-1-aborted'));
+    const caller2 = provider.getAccessToken();
+
+    await expect(caller1).rejects.toThrow('caller-1-aborted');
+    await expect(caller2).resolves.toMatchObject({
+      accessToken: 'fresh-after-abort',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    provider.dispose();
+  });
 });
 
 const RESOURCE_A = 'https://api.example.com/workspaces/tenant_a';

@@ -165,11 +165,16 @@ async function fetchUserProfileInternal<UserClaims extends Claims = Claims>(
     const identity = profileIdentity(profile);
 
     if (expiredPending) {
+      if (!profile) {
+        // Explicit signed-out JSON (`200 { user: null }`) confirms no session
+        // is active, matching how 401 calls reportMissingSession().
+        reportMissingSession(source);
+        return undefined;
+      }
       // A delayed response started during a pending logout must still discard
       // the outgoing user's profile after the timeout, while allowing a
       // genuinely new incoming user's 200 response through instead of caching null.
       if (
-        !profile ||
         expiredPending.subject === null ||
         !identity ||
         identity.subject === expiredPending.subject

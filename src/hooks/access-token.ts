@@ -311,7 +311,11 @@ export function createAccessTokenProvider(
 
     entry.promise = promise;
     entries.set(key, entry);
-    return attachWaiter(entry, callerSignal);
+    return attachWaiter(entry, callerSignal, () => {
+      if (entries.get(key) === entry) {
+        entries.delete(key);
+      }
+    });
   };
 
   return {
@@ -342,8 +346,16 @@ export function createAccessTokenProvider(
         return Promise.resolve(entry.token);
       }
 
-      if (mergedOptions.refresh !== true && entry?.promise) {
-        return attachWaiter(entry, callerSignal);
+      if (
+        mergedOptions.refresh !== true &&
+        entry?.promise &&
+        !entry.controller?.signal.aborted
+      ) {
+        return attachWaiter(entry, callerSignal, () => {
+          if (entries.get(key) === entry) {
+            entries.delete(key);
+          }
+        });
       }
 
       return loadAccessToken(mergedOptions, callerSignal);
@@ -601,6 +613,7 @@ function attachWaiter(
     waiters?: number;
   },
   signal?: AbortSignal | null,
+  onAllAborted?: () => void,
 ): Promise<AccessTokenResult> {
   const shared = entry.promise;
   if (!shared) {
@@ -623,6 +636,7 @@ function attachWaiter(
       entry.waiters = Math.max(0, (entry.waiters ?? 1) - 1);
       if (entry.waiters === 0) {
         void shared.catch(() => {});
+        onAllAborted?.();
         entry.controller?.abort(signal.reason);
       }
       reject(abortErrorFromSignal(signal));

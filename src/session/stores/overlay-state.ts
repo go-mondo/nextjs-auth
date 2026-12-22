@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Config } from '../../config/types';
 import { MAX_KEYS_PER_LINEAGE } from '../../oauth/refresh-grant-queue';
 import type { Session } from '../model';
@@ -5,6 +6,28 @@ import { epoch } from '../utils';
 
 // Fixed-width sentinel outside the base64url alphabet of overlay bindings.
 export const NO_PREVIOUS_LOGIN = '............';
+
+export function computeLoginTag(config: Config, sid: string): string {
+  return createHash('sha256')
+    .update(
+      JSON.stringify([config.issuerBaseURL, config.clientId, 'Login', sid]),
+    )
+    .digest('base64url')
+    .slice(0, NO_PREVIOUS_LOGIN.length);
+}
+
+export function computeOverlayBinding(
+  config: Config,
+  type: 'Touch' | 'Refresh',
+  sid: string,
+): string {
+  const tag = computeLoginTag(config, sid);
+  const typeHash = createHash('sha256')
+    .update(JSON.stringify([config.issuerBaseURL, config.clientId, type, sid]))
+    .digest('base64url')
+    .slice(0, 43 - NO_PREVIOUS_LOGIN.length);
+  return `${tag}${typeHash}`;
+}
 
 /** Short concurrency/reordering grace window (seconds) for overlay backups and logout tombstones. */
 export const OVERLAY_BACKUP_GRACE_SECONDS = 30;

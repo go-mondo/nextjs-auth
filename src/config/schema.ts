@@ -56,6 +56,16 @@ const RelativePathSchema = z
 
 const HttpsOrLoopbackUrlSchema = z
   .string()
+  .trim()
+  .refine(
+    (value) =>
+      !hasControlCharacters(value) &&
+      !value.includes('?') &&
+      !value.includes('#') &&
+      !value.includes('\\') &&
+      /^https?:\/\/[^/]/i.test(value),
+    'Must be a valid https:// URL (or http:// on loopback) without query strings, fragments, backslashes, or control characters.',
+  )
   .url()
   .refine((value) => {
     try {
@@ -80,7 +90,9 @@ const BaseUrlSchema = HttpsOrLoopbackUrlSchema.refine((value) => {
   } catch {
     return false;
   }
-}, 'baseURL must be an origin without a path component.');
+}, 'baseURL must be an origin without a path component.').transform(
+  (value) => new URL(value).origin,
+);
 
 const TrustedHostSchema = z
   .string()

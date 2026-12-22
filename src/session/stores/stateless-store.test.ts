@@ -7,6 +7,7 @@ import { createTestConfig, testSecret } from '../../test-utils';
 import { transactionStoreFactory } from '../../transactions/store';
 import { fromTokenEndpointResponse, Session, toPublicSession } from '../model';
 import { epoch } from '../utils';
+import { computeOverlayBinding, overlayState } from './overlay-state';
 import {
   AUTH_COOKIE_HEADER_LIMIT_BYTES,
   COOKIE_LIMIT_BYTES,
@@ -1100,6 +1101,136 @@ describe('NewStatelessSessionStore', () => {
     // Delayed touch write from the logged-out session is silently skipped with zero writes.
     await new NewStatelessSessionStore(config, () => inFlightJar).touch();
     expect(inFlightJar.writes).toEqual([]);
+  });
+
+  it('blocks updateAuthorization fallback resurrection after logout deletes the Authorization cookie', async () => {
+    const config = createTestConfig();
+    const jar = new Jar();
+    const store = new NewStatelessSessionStore(config, () => jar);
+    await store.set(createSession({ refreshToken: 'rt-1' }));
+
+    const inFlightSession = await store.get();
+    if (!inFlightSession?.authorization) throw new Error('Expected session.');
+
+    // Logout deletes all cookies (including Authorization) and sets overlay tombstones.
+    await store.delete();
+    expect(jar.has(NAMES.authorization)).toBe(false);
+
+    jar.writes.length = 0;
+    inFlightSession.authorization = {
+      ...inFlightSession.authorization,
+      refreshToken: 'rt-2',
+    };
+    await expect(store.updateAuthorization(inFlightSession)).rejects.toThrow(
+      /logged out/i,
+    );
+    expect(jar.writes).toEqual([]);
+    expect(jar.has(NAMES.session)).toBe(false);
+    expect(jar.has(NAMES.authorization)).toBe(false);
+  });
+
+  it('recovers replacement login Touch and Refresh overlays across distinct workers without shared in-memory predecessors', async () => {
+    vi.useFakeTimers();
+    try {
+      const workerAConfig = createTestConfig();
+      const workerBConfig = createTestConfig();
+      const jar = new Jar();
+      const storeA = new NewStatelessSessionStore(workerAConfig, () => jar);
+
+      // Login 1 on Worker A.
+      const login1 = createSession({ refreshToken: 'rt-login1' });
+      await storeA.set(login1);
+      const login1Jar = jar.clone();
+      const login1Session = await new NewStatelessSessionStore(
+        workerAConfig,
+        () => login1Jar,
+      ).get();
+      if (!login1Session?.authorization) throw new Error('Expected login1.');
+
+      // Query-mode replacement Login 2 on Worker A (writes sessionEnv.prev = loginTag(login1.sid)).
+      const login2 = createSession({ refreshToken: 'rt-login2' });
+      await storeA.set(login2);
+
+      // Worker B (separate Config instance, zero shared predecessors map!) reads Login 2,
+      // updates its Refresh and Touch overlays so Worker B backs them up.
+      const storeB = new NewStatelessSessionStore(workerBConfig, () => jar);
+      const s2 = await storeB.get();
+      if (!s2?.authorization) throw new Error('Expected login2.');
+      const initialUpdatedAt = s2.updatedAt;
+      s2.authorization = {
+        ...s2.authorization,
+        accessToken: 'fresh-s2-token',
+        refreshToken: 'rt-login2-r1',
+      };
+      // Advance clock before both updates so Touch writes a strictly newer updatedAt
+      // and both Refresh and Touch backups remain within the 30s grace window.
+      vi.advanceTimersByTime(120_000);
+      await storeB.updateAuthorization(s2);
+      await storeB.touch();
+      const touched = await storeB.get();
+      expect(touched?.updatedAt).toBe(initialUpdatedAt + 120);
+
+      // Delayed Login 1 Refresh and Touch overlays arrive and overwrite Login 2's slots!
+      const s2RefreshSlot = jar.has(`${NAMES.refresh}.0`) ? 0 : 1;
+      const s2TouchSlot = jar.has(`${NAMES.touch}.0`) ? 0 : 1;
+      // Force Login 1's overlay writes into the EXACT slots occupied by Login 2.
+      overlayState(login1Session).slot = s2TouchSlot;
+      overlayState(login1Session).refreshSlot = s2RefreshSlot;
+      overlayState(login1Session).revision = 0;
+      login1Session.authorization = {
+        ...login1Session.authorization,
+        accessToken: 'stale-login1-token',
+        refreshToken: 'rt-login1-late',
+      };
+      const delayedJar = login1Jar.clone();
+      const delayedStore = new NewStatelessSessionStore(
+        workerAConfig,
+        () => delayedJar,
+      );
+      await delayedStore.updateAuthorization(login1Session);
+      await delayedStore.touch();
+      // Apply delayed Login 1's overlay writes onto the browser jar.
+      for (const write of delayedJar.writes) {
+        if (
+          write.name.startsWith(`${NAMES.refresh}.`) ||
+          write.name.startsWith(`${NAMES.touch}.`)
+        ) {
+          jar.set(write.name, write.value, write.options);
+        }
+      }
+
+      // Worker B must recover BOTH Login 2's Refresh AND Login 2's Touch overlays via sessionEnv.prev!
+      const recovered = await storeB.get();
+      expect(recovered?.sid).toBe(s2.sid);
+      expect(recovered?.authorization?.accessToken).toBe('fresh-s2-token');
+      expect(recovered?.authorization?.refreshToken).toBe('rt-login2-r1');
+      expect(recovered?.updatedAt).toBe(initialUpdatedAt + 120);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('clears legacy 22-character overlay cookies on delete even when CookieStore omits getAll', async () => {
+    const config = createTestConfig();
+    const backing = new Jar();
+    const noGetAllStore: CookieStore = {
+      get: (name) => backing.get(name),
+      set: (...args: unknown[]) =>
+        backing.set(...(args as Parameters<Jar['set']>)),
+    };
+    const store = new NewStatelessSessionStore(config, () => noGetAllStore);
+    const session = createSession();
+    await store.set(session);
+    const sid = session.sid as string;
+
+    const legacyTouch = `${NAMES.touch}.${computeOverlayBinding(config, 'Touch', sid).slice(0, 22)}`;
+    const legacyRefresh = `${NAMES.refresh}.${computeOverlayBinding(config, 'Refresh', sid).slice(0, 22)}`;
+    backing.set(legacyTouch, 'legacy-touch-seal');
+    backing.set(legacyRefresh, 'legacy-refresh-seal');
+
+    await store.delete();
+    expect(backing.has(legacyTouch)).toBe(false);
+    expect(backing.has(legacyRefresh)).toBe(false);
   });
 });
 
