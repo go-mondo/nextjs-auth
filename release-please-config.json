@@ -2,7 +2,7 @@
   "packages": {
     ".": {
       "release-type": "node",
-      "package-name": "@go-mondo/nextjs-auth",
+      "package-name": "@go-mondo/auth-js",
       "include-component-in-tag": false
     }
   }

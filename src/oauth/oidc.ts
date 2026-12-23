@@ -1,5 +1,6 @@
 import type { Configuration } from 'openid-client';
 import type { Config } from '../config/types';
+import { isHttpsOrLoopbackUrl, isLoopbackHost } from '../http/url';
 
 /**
  * Discovered providers, one per auth configuration, so each route doesn't fetch the metadata again. Each is kept for
@@ -15,6 +16,16 @@ const DISCOVERY_TTL_MS = 10 * 60 * 1_000;
 /** How soon a provider kept after a failed rediscovery is discovered again. */
 const DISCOVERY_RETRY_MS = 60 * 1_000;
 
+const ENDPOINT_FIELDS = [
+  'issuer',
+  'authorization_endpoint',
+  'token_endpoint',
+  'jwks_uri',
+  'userinfo_endpoint',
+  'revocation_endpoint',
+  'end_session_endpoint',
+] as const;
+
 /**
  * Discovers the provider metadata and returns an `openid-client`
  * configuration for the current auth client.
@@ -24,8 +35,9 @@ const DISCOVERY_RETRY_MS = 60 * 1_000;
  * another minute; a failed first discovery isn't kept, so the next request
  * tries again.
  *
- * Localhost issuers are allowed to use insecure HTTP so local identity-provider
- * development remains possible.
+ * HTTPS is required for the issuer and all discovered endpoints, with an
+ * explicit local-development exception restricted to parsed loopback hosts
+ * (`localhost`, `127.0.0.1`, `[::1]`).
  *
  * @param config - Validated auth configuration.
  */
@@ -53,19 +65,72 @@ export function discoverOIDC(config: Config): Promise<Configuration> {
 
 async function discover(config: Config): Promise<Configuration> {
   const oidc = await import('openid-client');
-  const isLocalDevelopment =
-    config.issuerBaseURL.includes('localhost') ||
-    config.issuerBaseURL.includes('127.0.0.1');
+  const issuerUrl = new URL(config.issuerBaseURL);
 
-  return await oidc.discovery(
-    new URL(config.issuerBaseURL),
+  if (!isHttpsOrLoopbackUrl(issuerUrl)) {
+    throw new Error(
+      'OIDC issuerBaseURL must use https:// (http:// is allowed only for parsed loopback hosts).',
+    );
+  }
+
+  const allowLoopbackHttp =
+    issuerUrl.protocol === 'http:' && isLoopbackHost(issuerUrl.hostname);
+
+  const configuration = await oidc.discovery(
+    issuerUrl,
     config.clientId,
     config.clientSecret,
     undefined,
-    isLocalDevelopment
+    allowLoopbackHttp
       ? {
           execute: [oidc.allowInsecureRequests],
         }
       : undefined,
   );
+
+  validateDiscoveredEndpoints(configuration, allowLoopbackHttp);
+  return configuration;
+}
+
+function validateDiscoveredEndpoints(
+  configuration: Configuration,
+  allowLoopbackHttp: boolean,
+): void {
+  const metadata = configuration.serverMetadata() as Record<string, unknown>;
+
+  for (const field of ENDPOINT_FIELDS) {
+    const value = metadata[field];
+    if (typeof value !== 'string' || value.length === 0) {
+      continue;
+    }
+
+    let endpoint: URL;
+    try {
+      endpoint = new URL(value);
+    } catch {
+      throw new Error(`Discovered OIDC ${field} is not a valid URL.`);
+    }
+
+    if (endpoint.username !== '' || endpoint.password !== '') {
+      throw new Error(
+        `Discovered OIDC ${field} must not include embedded credentials.`,
+      );
+    }
+
+    if (endpoint.protocol === 'https:') {
+      continue;
+    }
+
+    if (
+      allowLoopbackHttp &&
+      endpoint.protocol === 'http:' &&
+      isLoopbackHost(endpoint.hostname)
+    ) {
+      continue;
+    }
+
+    throw new Error(
+      `Discovered OIDC ${field} must use https:// (insecure endpoint rejected).`,
+    );
+  }
 }

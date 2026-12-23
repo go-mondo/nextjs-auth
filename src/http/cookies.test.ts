@@ -11,6 +11,10 @@ describe('HttpCookieStore', () => {
 
     expect(store.get('session')).toEqual({ name: 'session', value: 'abc123' });
     expect(store.get('missing')).toBeUndefined();
+    expect(store.getAll()).toEqual([
+      { name: 'first', value: 'one' },
+      { name: 'session', value: 'abc123' },
+    ]);
   });
 
   it('appends serialized cookies to the response', () => {
@@ -56,5 +60,25 @@ describe('HttpCookieStore', () => {
     const store = new HttpCookieStore(new Request('https://app.example.com'));
 
     expect(() => store.set('session', 'abc123')).not.toThrow();
+  });
+
+  it('reflects response cookie writes and deletions in subsequent reads', () => {
+    const response = new Response();
+    const store = new HttpCookieStore(
+      new Request('https://app.example.com', {
+        headers: { cookie: 'a=1; b=2' },
+      }),
+      response,
+    );
+
+    store.set('a', '', { maxAge: 0 });
+    store.set('c', '3', { maxAge: 60 });
+
+    expect(store.get('a')).toBeUndefined();
+    expect(store.get('c')).toEqual({ name: 'c', value: '3' });
+    expect(store.getAll()).toEqual([
+      { name: 'b', value: '2' },
+      { name: 'c', value: '3' },
+    ]);
   });
 });

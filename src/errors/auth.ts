@@ -1,8 +1,51 @@
-function appendCause(errorMessage: string, cause?: Error): string {
-  if (!cause) return errorMessage;
-  const separator = errorMessage.endsWith('.') ? '' : '.';
-  return `${errorMessage}${separator} CAUSE: ${cause.message}`;
+/**
+ * Redacts likely secrets, tokens, authorization headers, and sensitive query
+ * parameters from diagnostic strings before attaching them to server-side
+ * error messages.
+ */
+export function redactSensitiveText(input: string): string {
+  return (
+    input
+      // Redact JWTs (three base64url segments starting with eyJ)
+      .replace(
+        /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*/g,
+        '[REDACTED_JWT]',
+      )
+      // Redact iron-session / iron-webcrypto seals
+      .replace(/\bFe26\.2\*\*[^\s;"']+/g, '[REDACTED_SEAL]')
+      // Redact Bearer / Basic authorization headers
+      .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+=*/gi, '$1 [REDACTED]')
+      // Redact Cookie / Set-Cookie headers
+      .replace(/\b((?:set-)?cookie)\s*:\s*[^\r\n]+/gi, '$1: [REDACTED]')
+      // Redact JSON-encoded sensitive fields
+      .replace(
+        /"(access_token|refresh_token|id_token|client_secret|code_verifier|code|token|secret|password|cookie|authorization)"\s*:\s*"[^"]*"/gi,
+        '"$1":"[REDACTED]"',
+      )
+      // Redact sensitive query/body key=value pairs
+      .replace(
+        /\b(access_token|refresh_token|id_token|client_secret|code_verifier|code|token|secret|password|cookie|authorization)=([^&\s;"']+)/gi,
+        '$1=[REDACTED]',
+      )
+  );
 }
+
+function appendCause(errorMessage: string, cause?: unknown): string {
+  if (cause === undefined || cause === null) return errorMessage;
+  const rawMessage =
+    typeof cause === 'object' &&
+    'message' in cause &&
+    typeof (cause as { message: unknown }).message === 'string'
+      ? (cause as { message: string }).message
+      : typeof cause === 'string'
+        ? cause
+        : String(cause);
+  if (!rawMessage) return errorMessage;
+  const separator = errorMessage.endsWith('.') ? '' : '.';
+  return `${errorMessage}${separator} CAUSE: ${redactSensitiveText(rawMessage)}`;
+}
+
+const AUTH_ERROR_BRAND = Symbol.for('@go-mondo/auth-js/AuthError');
 
 type AuthErrorOptions = {
   code: string;
@@ -16,7 +59,8 @@ type AuthErrorOptions = {
  * The base class for all SDK errors.
  *
  * Subclasses expose stable machine-readable codes for application-level error
- * handling.
+ * handling. `publicMessage` is safe for client-facing HTTP responses; `message`
+ * includes redacted cause details for server-side diagnostics.
  */
 export abstract class AuthError extends Error {
   /**
@@ -33,13 +77,13 @@ export abstract class AuthError extends Error {
   public readonly name: string;
 
   /**
-   * The underlying error, if any.
-   *
-   * **IMPORTANT** When this error is from the Identity Provider ({@link IdentityProviderError}) it can contain user
-   * input and is only escaped using basic escaping for putting untrusted data directly into the HTML body.
-   *
-   * You should **not** render this error without using a templating engine that will properly escape it for other
-   * HTML contexts first.
+   * Sanitized, stable message safe to return in public HTTP responses without
+   * exposing underlying provider or transport diagnostics.
+   */
+  public readonly publicMessage: string;
+
+  /**
+   * The underlying error, if any (for server-side diagnostics only).
    */
   public readonly cause?: Error;
 
@@ -56,7 +100,40 @@ export abstract class AuthError extends Error {
     super(appendCause(options.message, options.cause));
     this.code = options.code;
     this.name = options.name;
+    this.publicMessage = options.message;
     this.cause = options.cause;
     this.status = options.status;
+    Object.defineProperty(this, AUTH_ERROR_BRAND, {
+      value: options.name,
+      enumerable: false,
+    });
+  }
+
+  protected static readonly brandName: string = 'AuthError';
+
+  static [Symbol.hasInstance](instance: unknown): boolean {
+    if (typeof instance !== 'object' || instance === null) {
+      return false;
+    }
+    // biome-ignore lint/complexity/noThisInStatic: polymorphic instanceof across AuthError subclasses
+    if (Object.prototype.isPrototypeOf.call(this.prototype, instance)) {
+      return true;
+    }
+    const brand = (instance as Record<symbol, unknown>)[AUTH_ERROR_BRAND];
+    if (typeof brand !== 'string') {
+      return false;
+    }
+    // biome-ignore lint/complexity/noThisInStatic: distinguish AuthError base from concrete subclasses
+    if (this === AuthError) {
+      return true;
+    }
+    // User-defined subclasses inherit brandName from their parent; only match
+    // across bundles when the constructor defines its own brandName.
+    // biome-ignore lint/complexity/noThisInStatic: check own static brandName on concrete SDK subclasses
+    if (!Object.hasOwn(this, 'brandName')) {
+      return false;
+    }
+    // biome-ignore lint/complexity/noThisInStatic: match explicit brandName across bundled/renamed classes
+    return brand === this.brandName;
   }
 }

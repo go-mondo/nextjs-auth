@@ -20,6 +20,15 @@ export abstract class AbstractSessionStore<UserClaims extends Claims = Claims>
   protected abstract _delete(): Promise<void>;
 
   /**
+   * Persists only the updated session timestamps during a touch. Concrete
+   * stores can override this to avoid rewriting authorization cookies during
+   * concurrent token refreshes.
+   */
+  protected async _touch(session: Session<UserClaims>): Promise<void> {
+    await this._set(session);
+  }
+
+  /**
    * Reads and validates the current session.
    *
    * @returns The session, or `undefined` when missing, malformed, or expired (unless `includeExpired`).
@@ -33,20 +42,27 @@ export abstract class AbstractSessionStore<UserClaims extends Claims = Claims>
     try {
       const session = await this._get();
 
-      if (session && !options?.includeExpired) {
+      if (session) {
         assertBoolean(
-          session.expiresAt > now,
-          'it is expired based on the effective session expiry',
+          Number.isFinite(session.issuedAt) &&
+            Number.isFinite(session.updatedAt) &&
+            Number.isFinite(session.expiresAt),
+          'session timestamps must be finite numbers',
         );
 
-        if (idleDuration !== false) {
+        if (!options?.includeExpired) {
           assertBoolean(
-            session.updatedAt + idleDuration > now,
-            'it is expired based on current idleDuration rules',
+            session.expiresAt > now,
+            'it is expired based on the effective session expiry',
           );
-        }
 
-        if (absoluteDuration !== false) {
+          if (idleDuration !== false) {
+            assertBoolean(
+              session.updatedAt + idleDuration > now,
+              'it is expired based on current idleDuration rules',
+            );
+          }
+
           assertBoolean(
             session.issuedAt + absoluteDuration > now,
             'it is expired based on current absoluteDuration rules',
@@ -82,6 +98,11 @@ export abstract class AbstractSessionStore<UserClaims extends Claims = Claims>
    *
    * When idle sessions are disabled, this returns the current session
    * without modifying cookies.
+   *
+   * Sliding expiry is best effort: if the write fails (for example because
+   * the cookies no longer fit the request header budget), the session is
+   * still returned with its previous timestamps instead of failing the
+   * request, so protected pages and the session route keep working.
    */
   async touch(): Promise<Session<UserClaims> | undefined> {
     const session = await this.get();
@@ -93,6 +114,10 @@ export abstract class AbstractSessionStore<UserClaims extends Claims = Claims>
       return session;
     }
 
+    const previous = {
+      updatedAt: session.updatedAt,
+      expiresAt: session.expiresAt,
+    };
     const updatedAt = epoch();
     const expiresAt = calculateExp(updatedAt, this.config, {
       issuedAt: session.issuedAt,
@@ -101,7 +126,21 @@ export abstract class AbstractSessionStore<UserClaims extends Claims = Claims>
     session.updatedAt = updatedAt;
     session.expiresAt = expiresAt;
 
-    await this.set(session);
+    try {
+      await this._touch(session);
+    } catch (error) {
+      session.updatedAt = previous.updatedAt;
+      session.expiresAt = previous.expiresAt;
+      if (
+        typeof console !== 'undefined' &&
+        typeof console.warn === 'function'
+      ) {
+        console.warn(
+          '[@go-mondo/auth-js] Could not extend the session idle expiry; continuing with the current session.',
+          error,
+        );
+      }
+    }
 
     return session;
   }
@@ -113,14 +152,10 @@ function calculateExp(
   session: Pick<Session, 'issuedAt'>,
 ): number {
   const { absoluteDuration, idleDuration } = config.session;
-  const candidates: number[] = [];
+  const candidates: number[] = [session.issuedAt + absoluteDuration];
 
   if (idleDuration !== false) {
     candidates.push(updatedAt + idleDuration);
-  }
-
-  if (absoluteDuration !== false) {
-    candidates.push(session.issuedAt + absoluteDuration);
   }
 
   return Math.min(...candidates);

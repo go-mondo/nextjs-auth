@@ -1,8 +1,16 @@
 import type { Config } from '../config/types';
 import type { MondoInstance } from '../core/instance';
 import { type HandlerErrorCause, LogoutHandlerError } from '../errors/handlers';
-import { pathOrURLToURL, redirect, toSafeRedirect } from '../http/url';
+import {
+  NO_STORE_CACHE_CONTROL,
+  pathOrURLToURL,
+  redirect,
+  resolveTrustedRequestOrigin,
+  toSafeRedirect,
+  verifySameOriginRequest,
+} from '../http/url';
 import { discoverOIDC } from '../oauth/oidc';
+import { invalidateRefreshToken } from '../oauth/refresh-grant-queue';
 import { sessionStoreFactory } from '../session/stores/stateless-store';
 import type { SessionStoreInterface } from '../session/stores/types';
 import type { Claims } from '../session/types';
@@ -39,10 +47,12 @@ export type LogoutHandler = (
 /**
  * Creates a logout handler bound to one auth client instance.
  *
- * Logging out is a `POST` from the app's own pages (a form), never a `GET`: a link or image on any site could
- * otherwise log the user out. The handler destroys the session cookies, revokes the session's refresh token at the
- * provider, and redirects either to the configured application URL or, for single logout, through the provider's
- * end session endpoint.
+ * Logging out is a `POST` from a trusted application origin (a form), never a
+ * `GET`: a link or image on any site could otherwise log the user out. The
+ * handler destroys the session cookies, cancels any in-flight refresh-token
+ * rotation, revokes the latest refresh token at the provider, and redirects
+ * with `303 See Other` either to the configured application URL or, for single
+ * logout, through the provider's end session endpoint.
  *
  * @param instance - Validated auth client instance.
  */
@@ -54,13 +64,20 @@ export const logoutHandlerFactory =
     if (refused) return refused;
     try {
       const url = new URL(req.url);
+      const trustedOrigin = resolveTrustedRequestOrigin(instance.config, url);
+      if (!trustedOrigin) {
+        return new Response(null, {
+          status: 403,
+          headers: { 'cache-control': NO_STORE_CACHE_CONTROL },
+        });
+      }
 
       return await handler<UserClaims>(
         instance,
         sessionStoreFactory<UserClaims>(instance.config, instance.cookies),
-        url.origin,
+        trustedOrigin,
         options,
-        safeReturnTo(url.origin, url.searchParams.get('returnTo')),
+        safeReturnTo(trustedOrigin, url.searchParams.get('returnTo')),
       );
     } catch (e) {
       throw new LogoutHandlerError(e as HandlerErrorCause);
@@ -68,43 +85,23 @@ export const logoutHandlerFactory =
   };
 
 /**
- * Why a request may not log out, answered: it isn't a `POST`, or a browser says it came from another origin.
+ * Why a request may not log out, answered: it isn't a `POST`, or it didn't come
+ * from a trusted application origin.
  */
 function refusal(config: Config, req: Request): Response | undefined {
   if (req.method !== 'POST') {
     return new Response(null, {
       status: 405,
-      headers: { allow: 'POST', 'cache-control': 'no-store' },
+      headers: { allow: 'POST', 'cache-control': NO_STORE_CACHE_CONTROL },
     });
   }
-  if (!fromOwnPage(config, req)) {
+  if (!verifySameOriginRequest(config, req)) {
     return new Response(null, {
       status: 403,
-      headers: { 'cache-control': 'no-store' },
+      headers: { 'cache-control': NO_STORE_CACHE_CONTROL },
     });
   }
   return undefined;
-}
-
-/**
- * Whether the request came from the app's own pages, or from no browser at all.
- *
- * A browser's `Sec-Fetch-Site` settles a same-origin or cross-site request for any host the app is served on, and
- * still does when the page's referrer policy makes the browser send `Origin: null`. Otherwise (a same-site page, or
- * a browser without fetch metadata) `Origin` must be the request's own origin (as login allows: preview
- * deployments, other hosts) or the configured base URL's.
- */
-function fromOwnPage(config: Config, req: Request): boolean {
-  const site = req.headers.get('sec-fetch-site');
-  if (site === 'same-origin' || site === 'none') return true;
-  if (site === 'cross-site') return false;
-
-  const origin = req.headers.get('origin');
-  return (
-    origin === null ||
-    origin === new URL(req.url).origin ||
-    origin === new URL(config.baseURL).origin
-  );
 }
 
 /** How long logout waits on the provider (discovery and revocation together) before redirecting without it. */
@@ -117,7 +114,7 @@ async function handler<UserClaims extends Claims>(
   options?: LogoutOptions,
   requestReturnTo?: string,
 ): Promise<Response> {
-  // Relative to the host the user logged out on, as login does (preview deployments, other hosts).
+  // Relative to the validated trusted host the user logged out on (preview deployments, other trusted hosts).
   const registeredReturnURL = pathOrURLToURL(
     config,
     options?.returnTo || config.routes.postLogoutRedirect,
@@ -133,8 +130,8 @@ async function handler<UserClaims extends Claims>(
   const session = await sessionCache.get({ includeExpired: true });
   await sessionCache.delete();
 
-  const refreshToken = session?.authorization?.refreshToken;
-  if (!refreshToken && !options?.singleLogOut) {
+  const storedRefreshToken = session?.authorization?.refreshToken;
+  if (!storedRefreshToken && !options?.singleLogOut) {
     return redirect(returnURL, 303);
   }
 
@@ -142,6 +139,14 @@ async function handler<UserClaims extends Claims>(
   // keep the user logged in, or waiting.
   const deadline = startDeadline(PROVIDER_DEADLINE_MS);
   try {
+    // Coordinate with any in-flight refresh rotation so the newest rotated token
+    // is revoked and delayed refresh responses cannot resurrect credentials.
+    const refreshToken = storedRefreshToken
+      ? ((await deadline.race(
+          invalidateRefreshToken(config, storedRefreshToken),
+        )) ?? storedRefreshToken)
+      : undefined;
+
     const oidc = await import('openid-client');
     const provider = await deadline.race(discoverOIDC(config));
     if (!provider) return redirect(returnURL, 303);
@@ -196,7 +201,7 @@ function startDeadline(ms: number) {
 }
 
 /**
- * Resolves a request's `returnTo` query value, untrusted input that must resolve to the request's own origin.
+ * Resolves a request's `returnTo` query value, untrusted input that must resolve to the trusted request origin.
  */
 const safeReturnTo = (
   requestOrigin: string,

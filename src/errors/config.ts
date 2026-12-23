@@ -19,6 +19,7 @@ export interface ConfigIssue {
  * Error thrown when auth configuration validation fails.
  */
 export class ConfigError extends AuthError {
+  protected static override readonly brandName = 'ConfigError';
   public static readonly code = 'ERR_CONFIG_VALIDATION';
 
   /**
@@ -32,7 +33,7 @@ export class ConfigError extends AuthError {
   constructor(issues: readonly ConfigIssue[]) {
     super({
       code: ConfigError.code,
-      message: `Invalid @go-mondo/nextjs-auth configuration:\n${formatIssues(
+      message: `Invalid @go-mondo/auth-js configuration:\n${formatIssues(
         issues,
       )}`,
       name: 'ConfigError',
@@ -40,8 +41,8 @@ export class ConfigError extends AuthError {
 
     this.issues = issues;
 
-    Error.captureStackTrace(this, this.constructor);
-    Object.setPrototypeOf(this, ConfigError.prototype);
+    Error.captureStackTrace?.(this, this.constructor);
+    Object.setPrototypeOf(this, new.target.prototype);
   }
 }
 

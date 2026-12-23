@@ -1,6 +1,6 @@
 'use client';
 
-import { useUserProfile } from '@go-mondo/nextjs-auth/hooks';
+import { useUserProfile } from '@go-mondo/auth-js/hooks';
 
 export function ProfileClient() {
   const { data: user, error, isPending } = useUserProfile();

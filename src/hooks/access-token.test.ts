@@ -1,4 +1,4 @@
-import { useQuery } from '@tanstack/react-query';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FetchAccessTokenError } from '../errors/client';
 import {
@@ -6,9 +6,38 @@ import {
   fetchAccessToken,
   useAccessToken,
 } from './access-token';
+import {
+  notifyAuthStateChange,
+  onLogoutFormSubmit,
+  resetTrackedUserSubject,
+} from './auth-sync';
+
+const queryClientMock = vi.hoisted(() => ({
+  cancelQueries: vi.fn(),
+  invalidateQueries: vi.fn(),
+  removeQueries: vi.fn(),
+  resetQueries: vi.fn(),
+  setQueryData: vi.fn(),
+}));
+
+const effectCleanups = vi.hoisted(() => [] as Array<() => void>);
+
+vi.mock('react', () => ({
+  useCallback: (fn: unknown) => fn,
+  useRef: (current: unknown) => ({ current }),
+  useSyncExternalStore: (_subscribe: unknown, read: () => unknown) => read(),
+  useEffect: (fn: () => undefined | (() => void)) => {
+    const cleanup = fn();
+    if (typeof cleanup === 'function') {
+      effectCleanups.push(cleanup);
+    }
+  },
+}));
 
 vi.mock('@tanstack/react-query', () => ({
+  useQueryErrorResetBoundary: () => ({ isReset: () => false }),
   useQuery: vi.fn((options: unknown) => options),
+  useQueryClient: vi.fn(() => queryClientMock),
 }));
 
 const originalPublicAccessTokenRoute =
@@ -18,9 +47,19 @@ describe('fetchAccessToken', () => {
   beforeEach(() => {
     delete process.env.NEXT_PUBLIC_ACCESS_TOKEN_ROUTE;
     vi.mocked(useQuery).mockClear();
+    vi.mocked(useQueryClient).mockClear();
+    queryClientMock.cancelQueries.mockClear();
+    queryClientMock.invalidateQueries.mockClear();
+    queryClientMock.removeQueries.mockClear();
+    queryClientMock.resetQueries.mockClear();
+    queryClientMock.setQueryData.mockClear();
+    resetTrackedUserSubject();
   });
 
   afterEach(() => {
+    while (effectCleanups.length > 0) {
+      effectCleanups.pop()?.();
+    }
     restorePublicAccessTokenRoute();
     vi.unstubAllGlobals();
   });
@@ -471,6 +510,302 @@ describe('createAccessTokenProvider', () => {
     ).resolves.toMatchObject({ accessToken: 'token-b' });
 
     expect(fetch).toHaveBeenCalledTimes(3);
+    provider.dispose();
+  });
+
+  it('prevents pending token requests from repopulating a cleared cache', async () => {
+    let resolveFirst!: (value: unknown) => void;
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(tokenResponse('fresh-token-after-clear'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const provider = createAccessTokenProvider();
+    const pending = provider.getAccessToken();
+
+    // Clear while the first request is still in flight.
+    provider.clearAll();
+
+    // First request resolves late — it must NOT repopulate the cleared cache!
+    resolveFirst(tokenResponse('stale-token'));
+    await expect(pending).resolves.toMatchObject({
+      accessToken: 'stale-token',
+    });
+
+    // Next call must fetch a fresh token rather than serving the stale one.
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'fresh-token-after-clear',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    provider.dispose();
+  });
+
+  it('invalidates cached tokens and TanStack Query caches on logout or identity change across tabs', async () => {
+    const provider = createAccessTokenProvider();
+    mockFetch(tokenResponse('user-a-token'), tokenResponse('user-b-token'));
+
+    useAccessToken();
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'user-a-token',
+    });
+
+    notifyAuthStateChange('identity-change', 'user_b');
+
+    expect(queryClientMock.cancelQueries).toHaveBeenCalledWith({
+      queryKey: [
+        'mondo-auth',
+        'access-token',
+        '/auth/access-token',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ],
+      exact: true,
+    });
+    expect(queryClientMock.setQueryData).toHaveBeenCalledWith(
+      [
+        'mondo-auth',
+        'access-token',
+        '/auth/access-token',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ],
+      undefined,
+    );
+    expect(queryClientMock.invalidateQueries).toHaveBeenCalledWith({
+      queryKey: [
+        'mondo-auth',
+        'access-token',
+        '/auth/access-token',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ],
+      exact: true,
+    });
+
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'user-b-token',
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+
+    queryClientMock.cancelQueries.mockClear();
+    queryClientMock.setQueryData.mockClear();
+    queryClientMock.invalidateQueries.mockClear();
+
+    notifyAuthStateChange('logout', null);
+    expect(queryClientMock.cancelQueries).toHaveBeenCalledWith({
+      queryKey: [
+        'mondo-auth',
+        'access-token',
+        '/auth/access-token',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ],
+      exact: true,
+    });
+    expect(queryClientMock.setQueryData).toHaveBeenCalledWith(
+      [
+        'mondo-auth',
+        'access-token',
+        '/auth/access-token',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+      ],
+      undefined,
+    );
+    expect(queryClientMock.invalidateQueries).not.toHaveBeenCalled();
+
+    provider.dispose();
+  });
+
+  it('rejects obsolete user A token responses (200 and 401) after switching to user B without touching user B cache', async () => {
+    let resolveUserA200!: (value: unknown) => void;
+    let resolveUserA401!: (value: unknown) => void;
+    const fetchMock = vi
+      .fn()
+      // 1. User A request (delayed 200)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveUserA200 = resolve;
+          }),
+      )
+      // 2. User B request (succeeds immediately)
+      .mockResolvedValueOnce(tokenResponse('user-b-token'))
+      // 3. User B request for a second scenario (delayed 401 from old user B before switch to C)
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveUserA401 = resolve;
+          }),
+      )
+      // 4. User C request (succeeds immediately)
+      .mockResolvedValueOnce(tokenResponse('user-c-token'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const provider = createAccessTokenProvider();
+
+    // Scenario 1: A's delayed 200 settles after switching to B.
+    const pendingUserA = provider.getAccessToken();
+    notifyAuthStateChange('identity-change', 'user_b');
+
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'user-b-token',
+    });
+
+    resolveUserA200(tokenResponse('stale-user-a-token'));
+    await expect(pendingUserA).rejects.toMatchObject({
+      rawError: 'ERR_AUTH_STATE_CHANGED',
+    });
+
+    // B's cached token is still served with no extra fetch.
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'user-b-token',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // Scenario 2: B's delayed 401 ERR_MISSING_SESSION settles after switching to C.
+    const pendingUserB = provider.getAccessToken({ refresh: true });
+    notifyAuthStateChange('identity-change', 'user_c');
+
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'user-c-token',
+    });
+
+    resolveUserA401({
+      ok: false,
+      status: 401,
+      json: async () => ({
+        error: 'ERR_MISSING_SESSION',
+        error_description: 'A session is required.',
+      }),
+    });
+    await expect(pendingUserB).rejects.toMatchObject({
+      rawError: 'ERR_AUTH_STATE_CHANGED',
+    });
+
+    // C's cached token must NOT have been cleared by B's late 401!
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'user-c-token',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    provider.dispose();
+  });
+
+  it('lets the first token request after the logout timeout use and cache its actual 200 or 401 response', async () => {
+    const provider = createAccessTokenProvider();
+
+    // Case 1: 200 token response after pending logout expires.
+    onLogoutFormSubmit();
+    vi.advanceTimersByTime(10_001);
+
+    mockFetch(tokenResponse('post-timeout-token'));
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'post-timeout-token',
+    });
+    // Cached cleanly on the first call with no extra fetch.
+    await expect(provider.getAccessToken()).resolves.toMatchObject({
+      accessToken: 'post-timeout-token',
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    // Case 2: 401 ERR_MISSING_SESSION after pending logout expires.
+    onLogoutFormSubmit();
+    vi.advanceTimersByTime(10_001);
+
+    mockFetch({
+      ok: false,
+      status: 401,
+      json: async () => ({
+        error: 'ERR_MISSING_SESSION',
+        error_description: 'A session is required.',
+      }),
+    });
+    await expect(fetchAccessToken()).rejects.toMatchObject({
+      status: 401,
+      rawError: 'ERR_MISSING_SESSION',
+    });
+
+    provider.dispose();
+  });
+
+  it('isolates per-caller AbortSignal so one caller aborting does not abort concurrent waiters', async () => {
+    let resolveToken!: (value: unknown) => void;
+    const fetchMock = vi.fn(
+      () =>
+        new Promise((resolve) => {
+          resolveToken = resolve;
+        }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const provider = createAccessTokenProvider();
+    const acA = new AbortController();
+    const acB = new AbortController();
+
+    const callerA = provider.getAccessToken({
+      request: { signal: acA.signal },
+    });
+    const callerB = provider.getAccessToken({
+      request: { signal: acB.signal },
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    acA.abort(new Error('caller-a-cancelled'));
+    await expect(callerA).rejects.toThrow('caller-a-cancelled');
+
+    resolveToken(tokenResponse('shared-token-for-b'));
+    await expect(callerB).resolves.toMatchObject({
+      accessToken: 'shared-token-for-b',
+    });
+    provider.dispose();
+  });
+
+  it('starts a fresh fetch immediately when a new caller runs right after the sole waiter aborts', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(
+        (_url: unknown, init?: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              reject(init.signal?.reason ?? new Error('aborted'));
+            });
+          }),
+      )
+      .mockResolvedValueOnce(tokenResponse('fresh-after-abort'));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const provider = createAccessTokenProvider();
+    const ac1 = new AbortController();
+
+    const caller1 = provider.getAccessToken({
+      request: { signal: ac1.signal },
+    });
+    // Abort caller1 and synchronously call getAccessToken() on the same tick.
+    ac1.abort(new Error('caller-1-aborted'));
+    const caller2 = provider.getAccessToken();
+
+    await expect(caller1).rejects.toThrow('caller-1-aborted');
+    await expect(caller2).resolves.toMatchObject({
+      accessToken: 'fresh-after-abort',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    provider.dispose();
   });
 });
 

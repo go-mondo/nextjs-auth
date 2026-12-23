@@ -39,7 +39,7 @@ let isRedirectingToLogin = false;
  * Base URL used only to let the platform URL parser resolve app-relative login
  * routes. This value must never be exposed in returned redirect URLs.
  */
-const URL_PARSE_BASE = 'https://nextjs-auth.local';
+const URL_PARSE_BASE = 'https://auth-js.local';
 
 /**
  * Builds the login URL with a `returnTo` query parameter that encodes the
@@ -75,7 +75,7 @@ export function buildLoginUrl(options: LoginRedirectOptions = {}): string {
     url.searchParams.set('returnTo', '/');
     if (typeof console !== 'undefined' && typeof console.warn === 'function') {
       console.warn(
-        '@go-mondo/nextjs-auth: buildLoginUrl called outside the browser; `returnTo` defaults to `/`. Pass an explicit `returnTo` to avoid an unconditional redirect after login.',
+        '@go-mondo/auth-js: buildLoginUrl called outside the browser; `returnTo` defaults to `/`. Pass an explicit `returnTo` to avoid an unconditional redirect after login.',
       );
     }
   }
@@ -131,18 +131,24 @@ export async function redirectToLogin(
 
   isRedirectingToLogin = true;
 
-  if (replace) {
-    window.location.replace(url);
-  } else {
-    window.location.assign(url);
+  try {
+    if (replace) {
+      window.location.replace(url);
+    } else {
+      window.location.assign(url);
+    }
+  } catch (error) {
+    isRedirectingToLogin = false;
+    throw error;
   }
 
-  // Clear the guard when the new page loads (the login page).
-  window.addEventListener(
-    'load',
-    () => {
+  // Clear the guard on load, pagehide, or bfcache restore (pageshow).
+  if (typeof window.addEventListener === 'function') {
+    const reset = () => {
       isRedirectingToLogin = false;
-    },
-    { once: true },
-  );
+    };
+    window.addEventListener('pageshow', reset, { once: true });
+    window.addEventListener('pagehide', reset, { once: true });
+    window.addEventListener('load', reset, { once: true });
+  }
 }

@@ -1,8 +1,8 @@
 /**
  * Public session and claims types.
  */
-export { Session } from './session/model';
-export type { SerializedSession } from './session/model';
+export type { PublicSession, SerializedSession } from './session/model';
+export { Session, toPublicSession } from './session/model';
 export type {
   AnyRequest,
   AnyResponse,

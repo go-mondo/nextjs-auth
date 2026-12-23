@@ -1,13 +1,14 @@
-import { type CallbackOptions, callbackHandlerFactory } from './callback';
-import { type LoginOptions, loginHandlerFactory } from './login';
-import { type LogoutOptions, logoutHandlerFactory } from './logout';
-import { type SessionOptions, sessionHandlerFactory } from './session';
+import type { MondoInstance } from '../core/instance';
+import { NO_STORE_CACHE_CONTROL } from '../http/url';
+import type { Claims } from '../session/types';
 import {
   type AccessTokenOptions,
   accessTokenHandlerFactory,
 } from './access-token';
-import type { MondoInstance } from '../core/instance';
-import type { Claims } from '../session/types';
+import { type CallbackOptions, callbackHandlerFactory } from './callback';
+import { type LoginOptions, loginHandlerFactory } from './login';
+import { type LogoutOptions, logoutHandlerFactory } from './logout';
+import { type SessionOptions, sessionHandlerFactory } from './session';
 
 /**
  * Route-level options used by the mounted auth routes.
@@ -28,8 +29,11 @@ export type HandleAuthOptions<UserClaims extends Claims = Claims> = {
   /** Options applied to the session JSON route. */
   session?: SessionOptions<UserClaims>;
 
-  /** Options applied to the access-token JSON route. */
-  accessToken?: AccessTokenOptions;
+  /**
+   * Options applied to the access-token JSON route, or `false` to disable
+   * browser token delivery in server-only applications.
+   */
+  accessToken?: AccessTokenOptions | false;
 };
 
 export async function dispatchAuth<UserClaims extends Claims>(
@@ -60,7 +64,11 @@ export async function dispatchAuth<UserClaims extends Claims>(
     );
   }
 
-  if (pathname === routes.accessToken) {
+  if (
+    routes.accessToken !== false &&
+    options.accessToken !== false &&
+    pathname === routes.accessToken
+  ) {
     return accessTokenHandlerFactory<UserClaims>(instance)(options.accessToken)(
       request,
     );
@@ -69,8 +77,11 @@ export async function dispatchAuth<UserClaims extends Claims>(
   return Response.json(
     {
       error: 'NotFound',
-      error_description: `No Mondo auth route is configured for ${pathname}.`,
+      error_description: 'No Mondo auth route is configured for this path.',
     },
-    { status: 404 },
+    {
+      status: 404,
+      headers: { 'cache-control': NO_STORE_CACHE_CONTROL },
+    },
   );
 }

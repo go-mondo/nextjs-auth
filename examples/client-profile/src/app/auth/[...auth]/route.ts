@@ -1,4 +1,6 @@
 import { auth } from '@/lib/auth';
 
-export const GET = auth.handleAuth();
-export const POST = auth.handleAuth();
+const handler = auth.handleAuth({ accessToken: false });
+
+export const GET = handler;
+export const POST = handler;

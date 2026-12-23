@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { AccessTokenErrorCode } from '../errors/access-token';
 import { Session } from '../session/model';
+import {
+  computeOverlayBinding,
+  forgetOverlay,
+} from '../session/stores/overlay-state';
 import { epoch } from '../session/utils';
 import { createTestConfig } from '../test-utils';
 
@@ -387,6 +391,305 @@ describe('getAccessTokenFactory', () => {
         code: AccessTokenErrorCode.MISSING_REFRESH_TOKEN,
       });
       expect(mocks.refreshTokenGrant).not.toHaveBeenCalled();
+    });
+
+    it('rejects resource refresh when returned scopes are insufficient while persisting rotated refresh token', async () => {
+      const session = createSession();
+      const store = mockStore(session);
+      mocks.refreshTokenGrant.mockResolvedValue({
+        access_token: 'under-scoped-resource-token',
+        expires_in: 600,
+        refresh_token: 'rotated-after-scope-denial',
+        scope: 'openid',
+      });
+
+      await expect(
+        getToken({ resource: RESOURCE, scopes: ['openid', 'admin:write'] }),
+      ).rejects.toMatchObject({
+        code: AccessTokenErrorCode.INSUFFICIENT_SCOPE,
+      });
+
+      expect(store.set).toHaveBeenCalledWith(session);
+      expect(session.authorization?.refreshToken).toBe(
+        'rotated-after-scope-denial',
+      );
+      expect(session.authorization?.accessToken).toBe('access-token');
+    });
+  });
+
+  it('checks required scopes after a standard refresh while preserving refresh-token rotation', async () => {
+    const session = createSession({
+      authorization: {
+        accessToken: 'expired-token',
+        expiresAt: epoch() - 10,
+        scope: 'openid',
+        refreshToken: 'refresh-1',
+      },
+    });
+    const store = mockStore(session);
+    mocks.refreshTokenGrant.mockResolvedValue({
+      access_token: 'refreshed-but-under-scoped',
+      expires_in: 600,
+      refresh_token: 'refresh-2',
+      scope: 'openid',
+    });
+
+    await expect(
+      getToken({ scopes: ['openid', 'billing:write'] }),
+    ).rejects.toMatchObject({
+      code: AccessTokenErrorCode.INSUFFICIENT_SCOPE,
+    });
+
+    expect(store.set).toHaveBeenCalledWith(session);
+    expect(session.authorization?.refreshToken).toBe('refresh-2');
+    expect(session.authorization?.accessToken).toBe('expired-token');
+  });
+
+  it('rejects already-expired and invalid-lifetime refresh results (ordinary and resource) while preserving refresh-token rotation', async () => {
+    // 1. Stored session with NaN expiresAt triggers a refresh; invalid expires_in from provider is rejected.
+    const badLifetimeSession = createSession({
+      authorization: {
+        accessToken: 'bad-lifetime-token',
+        expiresAt: Number.NaN,
+        scope: 'openid',
+        refreshToken: 'refresh-1',
+      },
+    });
+    const store1 = mockStore(badLifetimeSession);
+    mocks.refreshTokenGrant.mockResolvedValueOnce({
+      access_token: 'invalid-expiry-token',
+      expires_in: 'invalid-number',
+      refresh_token: 'refresh-2',
+      scope: 'openid',
+    });
+
+    await expect(getToken()).rejects.toMatchObject({
+      code: AccessTokenErrorCode.FAILED_REFRESH_GRANT,
+    });
+    expect(store1.set).toHaveBeenCalledWith(badLifetimeSession);
+    expect(badLifetimeSession.authorization?.refreshToken).toBe('refresh-2');
+    expect(badLifetimeSession.authorization?.accessToken).toBe(
+      'bad-lifetime-token',
+    );
+
+    // 2. Forced ordinary refresh returning expires_in: 0 rejects and does NOT overwrite a valid sign-in token.
+    const validSession = createSession({
+      authorization: {
+        accessToken: 'still-valid-sign-in-token',
+        expiresAt: epoch() + 1800,
+        scope: 'openid email',
+        refreshToken: 'refresh-a',
+      },
+    });
+    const store2 = mockStore(validSession);
+    mocks.refreshTokenGrant.mockResolvedValueOnce({
+      access_token: 'expired-on-arrival',
+      expires_in: 0,
+      refresh_token: 'refresh-b',
+      scope: 'openid email',
+    });
+
+    await expect(getToken({ refresh: true })).rejects.toMatchObject({
+      code: AccessTokenErrorCode.FAILED_REFRESH_GRANT,
+    });
+    expect(store2.set).toHaveBeenCalledWith(validSession);
+    expect(validSession.authorization?.accessToken).toBe(
+      'still-valid-sign-in-token',
+    );
+    expect(validSession.authorization?.refreshToken).toBe('refresh-b');
+
+    // 3. Resource grant returning expires_in: 0 rejects while preserving rotated refresh token.
+    const resourceSession = createSession();
+    const store3 = mockStore(resourceSession);
+    mocks.refreshTokenGrant.mockResolvedValueOnce({
+      access_token: 'expired-resource-token',
+      expires_in: 0,
+      refresh_token: 'refresh-resource-rotated',
+    });
+
+    await expect(getToken({ resource: RESOURCE })).rejects.toMatchObject({
+      code: AccessTokenErrorCode.FAILED_REFRESH_GRANT,
+    });
+    expect(store3.set).toHaveBeenCalledWith(resourceSession);
+    expect(resourceSession.authorization?.refreshToken).toBe(
+      'refresh-resource-rotated',
+    );
+  });
+
+  it('rejects getAccessToken when the session overlay was tombstoned by logout', async () => {
+    const config = createTestConfig();
+    const session = createSession({ sid: 'tombstoned-sid' });
+    mockStore(session);
+    forgetOverlay(
+      config,
+      computeOverlayBinding(config, 'Refresh', 'tombstoned-sid'),
+    );
+
+    await expect(
+      getAccessTokenFactory({ config, cookies: vi.fn() })(),
+    ).rejects.toMatchObject({
+      code: AccessTokenErrorCode.MISSING_SESSION,
+    });
+  });
+
+  it('preserves authorization.scope on empty scopes options and uses default config scope as baseline for narrowed refresh', async () => {
+    // 1. Empty string / empty array scopes must NOT clobber authorization.scope when IdP omits scope.
+    const s1 = createSession({
+      authorization: {
+        accessToken: 'initial-token',
+        expiresAt: epoch() + 3600,
+        scope: 'openid profile email',
+        refreshToken: 'rt-empty-1',
+      },
+    });
+    mockStore(s1);
+    mocks.refreshTokenGrant.mockResolvedValueOnce({
+      access_token: 'refreshed-empty-scopes',
+      expires_in: 3600,
+      refresh_token: 'rt-empty-2',
+    });
+
+    const res1 = await getToken({ scopes: '', refresh: true });
+    expect(res1.scope).toBe('openid profile email');
+    expect(s1.authorization?.scope).toBe('openid profile email');
+
+    // 2. When initial login omitted authorization.scope, narrowed refresh must NOT overwrite cached token.
+    const s2 = createSession({
+      authorization: {
+        accessToken: 'full-default-token',
+        expiresAt: epoch() + 3600,
+        scope: undefined,
+        refreshToken: 'rt-narrow-1',
+      },
+    });
+    const store2 = mockStore(s2);
+    mocks.refreshTokenGrant.mockResolvedValueOnce({
+      access_token: 'narrow-token',
+      expires_in: 3600,
+      scope: 'openid',
+      refresh_token: 'rt-narrow-2',
+    });
+
+    const res2 = await getToken({ scopes: ['openid'], refresh: true });
+    expect(res2.accessToken).toBe('narrow-token');
+    expect(res2.scope).toBe('openid');
+    // Cached session token stays full-default-token while rotated refresh token is persisted.
+    expect(store2.set).toHaveBeenCalledWith(s2);
+    expect(s2.authorization?.accessToken).toBe('full-default-token');
+    expect(s2.authorization?.refreshToken).toBe('rt-narrow-2');
+  });
+
+  it('keeps narrowed-scope protection active after a large-token rotation-only overlay (empty accessToken)', async () => {
+    const session = createSession({
+      authorization: {
+        accessToken: '',
+        expiresAt: 0,
+        scope: undefined,
+        refreshToken: 'rt-large-1',
+      },
+    });
+    const store = mockStore(session);
+    mocks.refreshTokenGrant.mockResolvedValueOnce({
+      access_token: 'narrowed-openid-only',
+      expires_in: 3600,
+      scope: 'openid',
+      refresh_token: 'rt-large-2',
+    });
+
+    const res = await getToken({ scopes: 'openid' });
+    expect(res.accessToken).toBe('narrowed-openid-only');
+    expect(res.scope).toBe('openid');
+    // Must persist only the rotated refresh token, leaving accessToken empty so unscoped calls still refresh.
+    expect(store.set).toHaveBeenCalledWith(session);
+    expect(session.authorization?.accessToken).toBe('');
+    expect(session.authorization?.expiresAt).toBe(0);
+    expect(session.authorization?.refreshToken).toBe('rt-large-2');
+  });
+
+  it('invalidates the refresh lineage on invalid_grant so queued concurrent callers fail fast without hitting the IdP again', async () => {
+    const config = createTestConfig();
+    const session = createSession({
+      authorization: {
+        accessToken: 'expired-token',
+        expiresAt: epoch() - 10,
+        scope: 'openid email',
+        refreshToken: 'rt-spent-on-other-worker',
+      },
+    });
+    mockStore(session);
+
+    let rejectGrant!: (err: Error) => void;
+    mocks.refreshTokenGrant.mockImplementationOnce(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectGrant = reject;
+        }),
+    );
+
+    const getAccessToken = getAccessTokenFactory({ config, cookies: vi.fn() });
+    const req1 = getAccessToken();
+    const req2 = getAccessToken();
+    const req3 = getAccessToken();
+
+    await vi.waitFor(() => {
+      expect(mocks.refreshTokenGrant).toHaveBeenCalledTimes(1);
+    });
+
+    rejectGrant(new mocks.ResponseBodyError('invalid_grant'));
+
+    const results = await Promise.allSettled([req1, req2, req3]);
+    for (const outcome of results) {
+      expect(outcome.status).toBe('rejected');
+      if (outcome.status === 'rejected') {
+        expect(outcome.reason).toMatchObject({
+          code: AccessTokenErrorCode.INVALID_REFRESH_TOKEN,
+        });
+      }
+    }
+    expect(mocks.refreshTokenGrant).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not invalidate the session refresh lineage when invalid_grant occurs on a resource- or scope-specific refresh', async () => {
+    const config = createTestConfig();
+    const session = createSession({
+      authorization: {
+        accessToken: 'expired-token',
+        expiresAt: epoch() - 10,
+        scope: 'openid email',
+        refreshToken: 'rt-healthy-default',
+      },
+    });
+    mockStore(session);
+
+    const getAccessToken = getAccessTokenFactory({ config, cookies: vi.fn() });
+
+    // 1. Resource-specific invalid_grant fails that call without poisoning the default lineage.
+    mocks.refreshTokenGrant.mockRejectedValueOnce(
+      new mocks.ResponseBodyError('invalid_grant'),
+    );
+    await expect(getAccessToken({ resource: RESOURCE })).rejects.toMatchObject({
+      code: AccessTokenErrorCode.INVALID_REFRESH_TOKEN,
+    });
+
+    // 2. Scope-specific invalid_grant also does not poison the default lineage.
+    mocks.refreshTokenGrant.mockRejectedValueOnce(
+      new mocks.ResponseBodyError('invalid_grant'),
+    );
+    await expect(
+      getAccessToken({ scopes: 'admin:write' }),
+    ).rejects.toMatchObject({
+      code: AccessTokenErrorCode.INVALID_REFRESH_TOKEN,
+    });
+
+    // 3. Subsequent default refresh on the exact same config and refresh token succeeds!
+    mocks.refreshTokenGrant.mockResolvedValueOnce({
+      access_token: 'healthy-default-token',
+      expires_in: 3600,
+      scope: 'openid email',
+      refresh_token: 'rt-healthy-default-2',
+    });
+    await expect(getAccessToken()).resolves.toMatchObject({
+      accessToken: 'healthy-default-token',
     });
   });
 });

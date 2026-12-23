@@ -17,6 +17,7 @@ export enum FetchAccessTokenErrorCode {
  * parsing the message text.
  */
 export class FetchAccessTokenError extends AuthError {
+  protected static override readonly brandName = 'FetchAccessTokenError';
   /**
    * The HTTP status code returned by the access-token route.
    */
@@ -47,8 +48,8 @@ export class FetchAccessTokenError extends AuthError {
       status,
     });
 
-    Error.captureStackTrace(this, this.constructor);
-    Object.setPrototypeOf(this, FetchAccessTokenError.prototype);
+    Error.captureStackTrace?.(this, this.constructor);
+    Object.setPrototypeOf(this, new.target.prototype);
 
     this.status = status;
     this.rawError = rawError;

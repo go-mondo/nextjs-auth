@@ -6,6 +6,7 @@ export interface SessionStoreInterface<UserClaims extends Claims> {
   set(session: Session<UserClaims>): Promise<void>;
   delete(): Promise<void>;
   touch(): Promise<Session<UserClaims> | undefined>;
+  updateAuthorization?(session: Session<UserClaims>): Promise<void>;
 }
 
 export interface SessionReadOptions {

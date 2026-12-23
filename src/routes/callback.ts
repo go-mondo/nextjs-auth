@@ -1,4 +1,3 @@
-import { redirect } from '../http/url';
 import type * as oidc from 'openid-client';
 import type { MondoInstance } from '../core/instance';
 import {
@@ -10,16 +9,33 @@ import {
   MissingStateCookieError,
   MissingStateParamError,
 } from '../errors/state';
+import {
+  hasControlCharacters,
+  isHttpsOrLoopbackUrl,
+  isTrustedOrigin,
+  NO_STORE_CACHE_CONTROL,
+  redirect,
+  resolveTrustedRequestOrigin,
+  toSafeRedirect,
+} from '../http/url';
 import { discoverOIDC } from '../oauth/oidc';
-import { fromTokenEndpointResponse } from '../session/model';
+import { decodeJwt, fromTokenEndpointResponse } from '../session/model';
+import { overlayState } from '../session/stores/overlay-state';
 import { sessionStoreFactory } from '../session/stores/stateless-store';
 import type { SessionStoreInterface } from '../session/stores/types';
-import type { Claims } from '../session/types';
+import type { Claims, IdTokenClaims } from '../session/types';
+import { epoch } from '../session/utils';
 import {
   type TransactionStore,
   transactionStoreFactory,
 } from '../transactions/store';
 import { redirectToErrorRoute } from './error-route';
+
+/** Maximum body size accepted for `form_post` OIDC callbacks (64 KB). */
+const MAX_CALLBACK_BODY_BYTES = 64 * 1024;
+
+/** Clock tolerance (in seconds) matching openid-client's 30s default when validating `auth_time` against `max_age`. */
+const AUTH_TIME_CLOCK_TOLERANCE_SECONDS = 30;
 
 export interface CallbackOptions {
   /**
@@ -30,7 +46,6 @@ export interface CallbackOptions {
 
 type AuthorizationErrorResponse = {
   error: string;
-  error_description?: string;
 };
 
 /**
@@ -43,8 +58,10 @@ export type CallbackHandler = (
 /**
  * Creates a callback handler bound to one auth client instance.
  *
- * The returned handler verifies PKCE, state, and nonce, exchanges the code for
- * tokens, stores the sealed session cookies, and redirects back to `returnTo`.
+ * The returned handler validates the request host, HTTP method, response mode,
+ * unambiguous parameters, PKCE, state, nonce, and optional `max_age`, exchanges
+ * the code for tokens, stores the bound sealed session cookies, and redirects
+ * back to `returnTo` with `303 See Other`.
  *
  * @param instance - Validated auth client instance.
  */
@@ -52,17 +69,37 @@ export const callbackHandlerFactory =
   <UserClaims extends Claims>(instance: MondoInstance) =>
   (options?: CallbackOptions) =>
   async (req: Request): Promise<Response> => {
-    const redirectStatus = req.method === 'POST' ? 303 : 307;
+    const method = req.method.toUpperCase();
+    if (method !== 'GET' && method !== 'POST') {
+      return new Response(null, {
+        status: 405,
+        headers: {
+          allow: 'GET, POST',
+          'cache-control': NO_STORE_CACHE_CONTROL,
+        },
+      });
+    }
+
     try {
+      const trustedOrigin = resolveTrustedRequestOrigin(
+        instance.config,
+        req.url,
+      );
+      if (!trustedOrigin) {
+        throw badRequest(
+          'Callback request origin is not in the configured trusted hosts.',
+        );
+      }
+
       const cookieStore = await instance.cookies();
-      const requestUrl = await getCallbackRequestUrl(req);
+      const requestUrl = await parseCallbackRequestUrl(req, method);
 
       return await handler<UserClaims>(
         instance,
         requestUrl,
-        redirectStatus,
+        method,
         transactionStoreFactory(instance.config, cookieStore),
-        sessionStoreFactory<UserClaims>(instance.config, instance.cookies),
+        sessionStoreFactory<UserClaims>(instance.config, () => cookieStore),
         options,
       );
     } catch (e) {
@@ -71,7 +108,7 @@ export const callbackHandlerFactory =
           instance.config,
           instance.config.routes.callbackError,
           'callback_error',
-          redirectStatus,
+          req.url,
         );
       }
 
@@ -79,43 +116,150 @@ export const callbackHandlerFactory =
     }
   };
 
-async function getCallbackRequestUrl(req: Request): Promise<URL> {
-  const requestUrl = new URL(req.url);
-  const contentType = req.headers.get('content-type')?.toLowerCase() || '';
+async function parseCallbackRequestUrl(
+  req: Request,
+  method: 'GET' | 'POST',
+): Promise<URL> {
+  const originalUrl = new URL(req.url);
+  const requestUrl = new URL(originalUrl.origin + originalUrl.pathname);
 
-  if (
-    req.method.toUpperCase() !== 'POST' ||
-    !contentType.includes('application/x-www-form-urlencoded')
-  ) {
+  if (method === 'GET') {
+    copyUniqueParams(originalUrl.searchParams, requestUrl.searchParams);
+    assertUnambiguousParams(requestUrl.searchParams);
     return requestUrl;
   }
 
-  const form = await req.formData();
+  // `form_post` callbacks must carry parameters exclusively in the form body.
+  if (originalUrl.search !== '') {
+    throw badRequest(
+      'Callback POST requests must not include query string parameters.',
+    );
+  }
 
-  for (const [key, value] of form) {
-    if (typeof value === 'string') {
-      requestUrl.searchParams.set(key, value);
+  const contentType = req.headers.get('content-type')?.toLowerCase() ?? '';
+  const mime = contentType.split(';', 1)[0]?.trim() ?? '';
+  if (mime !== 'application/x-www-form-urlencoded') {
+    throw badRequest(
+      'Callback POST requests must use application/x-www-form-urlencoded.',
+    );
+  }
+
+  const bodyText = await readBoundedCallbackBody(req, MAX_CALLBACK_BODY_BYTES);
+  const formParams = new URLSearchParams(bodyText);
+  copyUniqueParams(formParams, requestUrl.searchParams);
+  assertUnambiguousParams(requestUrl.searchParams);
+
+  return requestUrl;
+}
+
+function copyUniqueParams(
+  source: URLSearchParams,
+  target: URLSearchParams,
+): void {
+  const seen = new Set<string>();
+  for (const [key, value] of source.entries()) {
+    if (seen.has(key)) {
+      throw badRequest(`Duplicate callback parameter "${key}" is not allowed.`);
+    }
+    seen.add(key);
+    target.set(key, value);
+  }
+}
+
+function assertUnambiguousParams(params: URLSearchParams): void {
+  if (params.has('code') && params.has('error')) {
+    throw badRequest(
+      'Callback response must not include both code and error parameters.',
+    );
+  }
+}
+
+async function readBoundedCallbackBody(
+  req: Request,
+  maxBytes: number,
+): Promise<string> {
+  const declaredLength = req.headers.get('content-length');
+  if (declaredLength !== null) {
+    const parsedLength = Number(declaredLength);
+    if (Number.isFinite(parsedLength) && parsedLength > maxBytes) {
+      throw badRequest(
+        'Callback request body exceeds the maximum allowed size.',
+      );
     }
   }
 
-  return requestUrl;
+  if (!req.body) {
+    return '';
+  }
+
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw badRequest(
+          'Callback request body exceeds the maximum allowed size.',
+        );
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(merged);
 }
 
 async function handler<UserClaims extends Claims>(
   { config }: MondoInstance,
   requestUrl: URL,
-  redirectStatus: 303 | 307,
+  method: 'GET' | 'POST',
   transactionStore: TransactionStore,
   sessionStore: SessionStoreInterface<UserClaims>,
   options?: CallbackOptions,
 ): Promise<Response> {
   const oidc = await import('openid-client');
-  const authVerification = await transactionStore.read();
-  if (!authVerification) {
-    throw new MissingStateCookieError();
+
+  const state = requestUrl.searchParams.get('state');
+  if (!state) {
+    const hasActive = await transactionStore.hasActiveTransactions();
+    if (!hasActive) {
+      transactionStore.destroy();
+      throw new MissingStateCookieError();
+    }
+    throw new MissingStateParamError();
   }
 
-  verifyState(requestUrl, authVerification.state);
+  const consumed = await transactionStore.consume(state);
+  if (consumed.status === 'missing') {
+    throw new MissingStateCookieError();
+  }
+  if (consumed.status === 'mismatch') {
+    throw new MismatchedStateParamError();
+  }
+
+  const authVerification = consumed.transaction;
+  const expectedResponseMode =
+    authVerification.response_mode ?? config.authorization.response_mode;
+  const expectedMethod = expectedResponseMode === 'form_post' ? 'POST' : 'GET';
+  if (method !== expectedMethod) {
+    throw badRequest(
+      `Callback HTTP method ${method} does not match expected response_mode "${expectedResponseMode}".`,
+    );
+  }
+
   const authorizationError = getAuthorizationError(requestUrl);
   if (authorizationError) {
     if (config.routes.authorizationError) {
@@ -123,7 +267,7 @@ async function handler<UserClaims extends Claims>(
         config,
         config.routes.authorizationError,
         authorizationError.error,
-        redirectStatus,
+        requestUrl,
       );
     }
     return authorizationErrorResponse(authorizationError);
@@ -144,12 +288,79 @@ async function handler<UserClaims extends Claims>(
     options?.tokenParameters,
   );
 
-  const session = await fromTokenEndpointResponse<UserClaims>(tokens);
-  if (session) {
-    await sessionStore.set(session);
+  if (authVerification.max_age !== undefined) {
+    validateAuthTime(tokens.id_token, authVerification.max_age);
   }
 
-  return redirect(authVerification.return_to || config.baseURL, redirectStatus);
+  const session = fromTokenEndpointResponse<UserClaims>(tokens);
+  if (authVerification.slots !== undefined) {
+    overlayState(session).loginSlots = authVerification.slots;
+    overlayState(session).previousTag = authVerification.previousTag;
+  }
+  // Configured return paths may be relative. Resolve them on the validated
+  // callback origin, and re-verify absolute destinations against trusted origins.
+  const target = authVerification.return_to || config.baseURL;
+  const destination = resolveCallbackDestination(
+    config,
+    target,
+    requestUrl.origin,
+  );
+  if (!destination) throw badRequest('Invalid login return destination.');
+  const response = redirect(destination, 303);
+  await sessionStore.set(session);
+  return response;
+}
+
+function resolveCallbackDestination(
+  config: MondoInstance['config'],
+  target: string,
+  requestOrigin: string,
+): string | undefined {
+  if (hasControlCharacters(target)) {
+    return undefined;
+  }
+
+  const sameOrigin = toSafeRedirect(target, new URL(requestOrigin));
+  if (sameOrigin) {
+    return sameOrigin;
+  }
+
+  if (!URL.canParse(target)) {
+    return undefined;
+  }
+
+  const parsed = new URL(target);
+  if (
+    !isHttpsOrLoopbackUrl(parsed) ||
+    !isTrustedOrigin(config, parsed.origin)
+  ) {
+    return undefined;
+  }
+
+  return parsed.toString();
+}
+
+function validateAuthTime(idToken: string | undefined, maxAge: number): void {
+  if (!idToken) {
+    throw badRequest('Missing ID token for max_age verification.');
+  }
+
+  const claims = decodeJwt<IdTokenClaims>(idToken);
+  if (
+    typeof claims.auth_time !== 'number' ||
+    !Number.isFinite(claims.auth_time)
+  ) {
+    throw badRequest(
+      'Missing or invalid auth_time claim in ID token when max_age was requested.',
+    );
+  }
+
+  const now = epoch();
+  if (now - claims.auth_time > maxAge + AUTH_TIME_CLOCK_TOLERANCE_SECONDS) {
+    throw badRequest(
+      'ID token auth_time is too old for the requested max_age.',
+    );
+  }
 }
 
 function getAuthorizationError(
@@ -161,29 +372,11 @@ function getAuthorizationError(
     return undefined;
   }
 
-  const errorDescription = requestUrl.searchParams.get('error_description');
-
-  return {
-    error,
-    ...(errorDescription ? { error_description: errorDescription } : {}),
-  };
-}
-
-function verifyState(requestUrl: URL, expectedState: string): void {
-  const state = requestUrl.searchParams.get('state');
-
-  if (!state) {
-    throw new MissingStateParamError();
-  }
-
-  if (state !== expectedState) {
-    throw new MismatchedStateParamError();
-  }
+  return { error };
 }
 
 function authorizationErrorResponse({
   error,
-  error_description,
 }: AuthorizationErrorResponse): Response {
   const message =
     error === 'access_denied'
@@ -193,12 +386,8 @@ function authorizationErrorResponse({
     error === 'access_denied'
       ? 'Sign-in was not completed'
       : 'Sign-in could not be completed';
-  const detail =
-    error === 'access_denied' ? undefined : error_description || error;
   const popupScript =
-    error === 'access_denied'
-      ? authorizationErrorPopupScript({ error, error_description })
-      : '';
+    error === 'access_denied' ? authorizationErrorPopupScript({ error }) : '';
 
   return new Response(
     `<!doctype html>
@@ -212,7 +401,6 @@ function authorizationErrorResponse({
     <main>
       <h1>${escapeHtml(title)}</h1>
       <p>${escapeHtml(message)}</p>
-      ${detail ? `<p>${escapeHtml(detail)}</p>` : ''}
     </main>
     ${popupScript}
   </body>
@@ -220,6 +408,7 @@ function authorizationErrorResponse({
     {
       headers: {
         'content-type': 'text/html; charset=utf-8',
+        'cache-control': NO_STORE_CACHE_CONTROL,
       },
       status: error === 'access_denied' ? 403 : 400,
     },
@@ -228,7 +417,6 @@ function authorizationErrorResponse({
 
 function authorizationErrorPopupScript({
   error,
-  error_description,
 }: AuthorizationErrorResponse): string {
   return `<script>
 (() => {
@@ -236,11 +424,16 @@ function authorizationErrorPopupScript({
   window.opener.postMessage(${escapeScriptJson({
     type: 'mondo-auth:authorization-error',
     error,
-    error_description,
   })}, window.location.origin);
   window.close();
 })();
 </script>`;
+}
+
+function badRequest(
+  message: string,
+): Error & { status: number; statusCode: number } {
+  return Object.assign(new Error(message), { status: 400, statusCode: 400 });
 }
 
 function escapeHtml(value: string): string {

@@ -4,11 +4,14 @@ export const bool = (
   param?: any,
   defaultValue?: boolean,
 ): boolean | undefined => {
-  if (param === undefined || param === '') return defaultValue;
-  if (param && typeof param === 'string')
-    return !FALSEY.includes(param.toLowerCase().trim());
-  return !!param;
+  const normalized = typeof param === 'string' ? param.trim() : param;
+  if (normalized === undefined || normalized === '') return defaultValue;
+  if (normalized && typeof normalized === 'string')
+    return !FALSEY.includes(normalized.toLowerCase());
+  return !!normalized;
 };
 
-export const num = (param?: string): number | undefined =>
-  param === undefined || param === '' ? undefined : +param;
+export const num = (param?: string): number | undefined => {
+  const trimmed = param?.trim();
+  return trimmed === undefined || trimmed === '' ? undefined : +trimmed;
+};
